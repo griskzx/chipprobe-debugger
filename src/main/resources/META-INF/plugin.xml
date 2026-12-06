@@ -1,0 +1,51 @@
+<idea-plugin>
+    <id>io.github.griskzx.chipprobe</id>
+    <name>ChipProbe Debugger</name>
+    <vendor url="https://github.com/griskzx/chipprobe-debugger">Xin (griskzx)</vendor>
+
+    <description><![CDATA[
+        Visual embedded Rust hardware debugger plugin for JetBrains IDEs (such as RustRover), interfacing with a locally installed <code>probe-rs</code> CLI &amp; DAP server.<br/>
+        <p><i>Independent community-crafted plugin, unaffiliated with JetBrains or the official probe-rs project.</i></p>
+        <h3>Key Features</h3>
+        <ul>
+            <li><b>Right-Sidebar ChipProbe Explorer</b>: Auto-detects connected debug probes (ST-Link, J-Link, CMSIS-DAP, ESP USB-JTAG) and embedded Cargo targets (<code>.cargo/config.toml</code> &amp; <code>Embed.toml</code>)</li>
+            <li><b>One-Click Flash &amp; Control</b>: Cargo pre-build, Flash download, hot Attach without reset/erase, Hardware NRST Reset, and Chip Erase with full ANSI color console output</li>
+            <li><b>Native Visual Debugging</b>: Gutter source hardware breakpoints, function breakpoints, DWT data watchpoints, assembly instruction stepping, multi-core call stacks, Dec/Hex/Bin variables, Watches, and live Set Value</li>
+            <li><b>Real-Time RTT &amp; defmt Console</b>: Multi-channel streaming with severity level filtering, clickable <code>file:line</code> source navigation, and host-to-target REPL input</li>
+            <li><b>Peripherals &amp; CMSIS-SVD Bitfields</b>: CPU Core Registers diff view plus interactive SVD peripheral bitfield tree with live hardware read-modify-write and read-side-effect guards</li>
+            <li><b>Memory, Disassembly &amp; Fault Analyzer</b>: Hex + ASCII memory editor with halt-less 500ms Live Watch polling, ARM/RISC-V disassembly view, and one-click Cortex-M HardFault (<code>CFSR</code> / <code>HFSR</code> / <code>MMFAR</code> / <code>BFAR</code>) decoder</li>
+        </ul>
+        <p><b>Prerequisites:</b> Requires <a href="https://probe.rs">probe-rs</a> CLI (<code>&gt;= 0.30</code>) installed on your system <code>PATH</code>.</p>
+    ]]></description>
+
+    <change-notes><![CDATA[
+        <h3>0.1.0 — Initial Public Release</h3>
+        <ul>
+            <li>Right-sidebar <b>ChipProbe</b> Target &amp; Probe Explorer with custom ExpUI light/dark SVG icon suite</li>
+            <li>Full <code>probe-rs dap-server</code> integration compatible with 2026.3+ Split Debugger architecture</li>
+            <li>Source line hardware breakpoints, function breakpoints, DWT watchpoints, instruction stepping, and multi-radix variable inspection</li>
+            <li>Multi-channel <b>RTT / defmt</b> console, <b>CMSIS-SVD Peripherals</b> bitfield viewer/writer, <b>Memory Live Watch</b>, Disassembly, and <b>Cortex-M Fault Analyzer</b></li>
+        </ul>
+    ]]></change-notes>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.xdebugger</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <configurationType implementation="com.probers.debug.run.ProbeRsConfigurationType"/>
+        <runConfigurationProducer implementation="com.probers.debug.run.ProbeRsRunConfigurationProducer"/>
+        <programRunner implementation="com.probers.debug.run.ProbeRsProgramRunner"/>
+        <postStartupActivity implementation="com.probers.debug.run.ProbeRsAutoSetupActivity"/>
+
+        <xdebugger.breakpointType implementation="com.probers.debug.xdebug.ProbeRsLineBreakpointType"/>
+        <xdebugger.breakpointType implementation="com.probers.debug.xdebug.ProbeRsFunctionBreakpointType"/>
+        <xdebugger.breakpointType implementation="com.probers.debug.xdebug.ProbeRsWatchpointType"/>
+
+        <notificationGroup id="probe-rs.notifications" displayType="BALLOON"/>
+
+        <toolWindow id="ChipProbe"
+                    anchor="right"
+                    factoryClass="com.probers.debug.ui.ProbeRsToolWindowFactory"
+                    icon="com.probers.debug.icons.ProbeIcons.ToolWindow"/>
+    </extensions>
+</idea-plugin>

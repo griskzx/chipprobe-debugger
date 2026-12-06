@@ -1,0 +1,670 @@
+package com.probers.debug.xdebug
+
+import com.intellij.execution.process.AnsiEscapeDecoder
+import com.intellij.execution.process.ProcessHandler
+import com.intellij.execution.process.ProcessOutputTypes
+import com.intellij.execution.ui.ConsoleViewContentType
+import com.intellij.execution.ui.RunnerLayoutUi
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.util.Key
+import com.intellij.xdebugger.XDebugProcess
+import com.intellij.xdebugger.XDebugSession
+import com.intellij.xdebugger.XDebuggerManager
+import com.intellij.xdebugger.XSourcePosition
+import com.intellij.xdebugger.breakpoints.XBreakpoint
+import com.intellij.xdebugger.breakpoints.XBreakpointHandler
+import com.intellij.xdebugger.breakpoints.XBreakpointProperties
+import com.intellij.xdebugger.breakpoints.XBreakpointType
+import com.intellij.xdebugger.breakpoints.XLineBreakpoint
+import com.intellij.xdebugger.breakpoints.XLineBreakpointType
+import com.intellij.xdebugger.evaluation.XDebuggerEditorsProvider
+import com.intellij.xdebugger.evaluation.XDebuggerEvaluator
+import com.intellij.xdebugger.frame.XSuspendContext
+import com.intellij.xdebugger.ui.XDebugTabLayouter
+import com.intellij.openapi.fileTypes.FileType
+import com.intellij.openapi.fileTypes.PlainTextFileType
+import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.project.Project
+import com.probers.debug.dap.DapBreakpointResult
+import com.probers.debug.dap.DapDataBreakpoint
+import com.probers.debug.dap.DapFunctionBreakpoint
+import com.probers.debug.dap.DapRttChannelConfigEvent
+import com.probers.debug.dap.DapRttDataEvent
+import com.probers.debug.dap.DapSourceBreakpoint
+import com.probers.debug.dap.DapStackFrame
+import com.probers.debug.dap.DapStoppedEvent
+import com.probers.debug.dap.DapVariable
+import com.probers.debug.dap.ProbeRsDapClient
+import com.probers.debug.dap.ProbeRsDapListener
+import com.probers.debug.icons.ProbeIcons
+import com.probers.debug.model.ProbeRsLaunchSettings
+import com.probers.debug.ui.MemoryAndDiagPanel
+import com.probers.debug.ui.PeripheralRegistersPanel
+import com.probers.debug.ui.RttConsolePanel
+import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class ProbeRsDebugProcess(
+    session: XDebugSession,
+    val settings: ProbeRsLaunchSettings,
+    val dapClient: ProbeRsDapClient
+) : XDebugProcess(session), ProbeRsDapListener {
+
+    private val processHandler = ProbeRsSyntheticProcessHandler { stopSession() }
+    private val initialized = AtomicBoolean(false)
+    private val stoppedFlag = AtomicBoolean(false)
+    private val activeThreadId = AtomicInteger(0)
+    @Volatile
+    private var reportedExitCode: Int = 0
+
+    // Track active breakpoints across ALL XLineBreakpointTypes so RustRover native red dots work out-of-the-box
+    private val lineBreakpointsByFile = ConcurrentHashMap<String, CopyOnWriteArraySet<XLineBreakpoint<*>>>()
+    private val functionBreakpoints = CopyOnWriteArraySet<XBreakpoint<ProbeRsFunctionBreakpointProperties>>()
+    private val watchpoints = CopyOnWriteArraySet<XBreakpoint<ProbeRsWatchpointProperties>>()
+    @Volatile
+    private var temporaryRunToCursorLocation: Pair<String, Int>? = null
+
+    // Embedded visualization panels bound to this debug session
+    val rttConsolePanel = RttConsolePanel(session.project, dapClient, settings.workingDirectory)
+    val peripheralRegistersPanel = PeripheralRegistersPanel(session.project, dapClient, settings.svdFilePath, settings.chip)
+    val memoryAndDiagPanel = MemoryAndDiagPanel(session.project, dapClient)
+
+    private val allBreakpointHandlers: Array<XBreakpointHandler<*>> by lazy {
+        val handlers = mutableListOf<XBreakpointHandler<*>>()
+        // Filter strictly to actual XLineBreakpointType instances (the underlying EP holds all XBreakpointType subclasses!)
+        for (lineType in XBreakpointType.EXTENSION_POINT_NAME.extensionList.filterIsInstance<XLineBreakpointType<*>>()) {
+            handlers.add(UniversalLineBreakpointHandler(lineType.javaClass))
+        }
+        handlers.add(FunctionBreakpointHandler())
+        handlers.add(WatchpointHandler())
+        handlers.toTypedArray()
+    }
+
+    init {
+        dapClient.addListener(this)
+    }
+
+    override fun sessionInitialized() {
+        // Enable native Pause button in RustRover 2026.x Split Debugger toolbar while MCU is running
+        session.setPauseActionSupported(true)
+        // Invoked by IntelliJ AFTER all initial IDE breakpoints have been registered to breakpointHandlers!
+        startDapSession()
+    }
+
+    fun startDapSession() {
+        printConsole(
+            "⚡ 启动嵌入式调试会话 [芯片: ${settings.chip} | 接口: ${settings.wireProtocol.displayName} @ ${settings.speedKhz} kHz | 固件: ${settings.programBinary}]\n",
+            ProcessOutputTypes.SYSTEM
+        )
+        dapClient.initialize()
+            .thenCompose { caps ->
+                printConsole(
+                    "✓ DAP 握手成功 (内存读写=${caps.supportsReadMemoryRequest}, 反汇编=${caps.supportsDisassembleRequest}, 在线改值=${caps.supportsSetVariable})\n",
+                    ProcessOutputTypes.SYSTEM
+                )
+                dapClient.launchOrAttach(settings)
+            }
+            .exceptionally { err ->
+                val causeMsg = err.cause?.message ?: err.message ?: "启动失败"
+                printConsole("✖ probe-rs 会话启动失败: $causeMsg\n", ProcessOutputTypes.STDERR)
+                stopSession()
+                null
+            }
+    }
+
+    override fun doGetProcessHandler(): ProcessHandler = processHandler
+
+    override fun getEditorsProvider(): XDebuggerEditorsProvider = ProbeRsEditorsProvider
+
+    override fun getBreakpointHandlers(): Array<XBreakpointHandler<*>> = allBreakpointHandlers
+
+    override fun registerAdditionalActions(
+        leftToolbar: DefaultActionGroup,
+        topToolbar: DefaultActionGroup,
+        settings: DefaultActionGroup
+    ) {
+        topToolbar.addSeparator()
+        topToolbar.add(object : DumbAwareAction(
+            "Reset MCU",
+            "硬件复位目标单片机并重新同步调试状态",
+            ProbeIcons.HardwareReset
+        ) {
+            override fun actionPerformed(e: AnActionEvent) {
+                dapClient.restart().exceptionally { err ->
+                    printConsole("MCU 复位请求失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+                    null
+                }
+            }
+        })
+        topToolbar.add(object : DumbAwareAction(
+            "Step Instruction",
+            "执行单条 ARM / RISC-V 汇编指令 (Instruction-Level Step)",
+            AllIcons.Actions.TraceInto
+        ) {
+            override fun actionPerformed(e: AnActionEvent) {
+                dapClient.stepIn(activeThreadId.get(), instructionGranularity = true)
+            }
+        })
+    }
+
+    override fun createTabLayouter(): XDebugTabLayouter = object : XDebugTabLayouter() {
+        override fun registerAdditionalContent(ui: RunnerLayoutUi) {
+            val rttContent = ui.createContent(
+                "probe-rs.rtt",
+                rttConsolePanel,
+                "RTT / defmt",
+                ProbeIcons.RttTerminal,
+                null
+            ).apply { isCloseable = false }
+            ui.addContent(rttContent)
+
+            val regContent = ui.createContent(
+                "probe-rs.registers",
+                peripheralRegistersPanel,
+                "Peripherals",
+                ProbeIcons.RegisterBitfield,
+                null
+            ).apply { isCloseable = false }
+            ui.addContent(regContent)
+
+            val memContent = ui.createContent(
+                "probe-rs.memory-diag",
+                memoryAndDiagPanel,
+                "Memory & Faults",
+                ProbeIcons.MemoryMatrix,
+                null
+            ).apply { isCloseable = false }
+            ui.addContent(memContent)
+        }
+    }
+
+    override fun startPausing() {
+        dapClient.pause(activeThreadId.get()).exceptionally { err ->
+            printConsole("暂停失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+            null
+        }
+    }
+
+    override fun resume(context: XSuspendContext?) {
+        dapClient.continueExecution(activeThreadId.get()).exceptionally { err ->
+            printConsole("继续运行失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+            null
+        }
+    }
+
+    override fun startStepOver(context: XSuspendContext?) {
+        dapClient.next(activeThreadId.get(), instructionGranularity = false)
+    }
+
+    override fun startStepInto(context: XSuspendContext?) {
+        dapClient.stepIn(activeThreadId.get(), instructionGranularity = false)
+    }
+
+    override fun startForceStepInto(context: XSuspendContext?) {
+        // Instruction-level assembly step!
+        dapClient.stepIn(activeThreadId.get(), instructionGranularity = true)
+    }
+
+    override fun startStepOut(context: XSuspendContext?) {
+        dapClient.stepOut(activeThreadId.get(), instructionGranularity = false)
+    }
+
+    override fun runToPosition(position: XSourcePosition, context: XSuspendContext?) {
+        val canonicalPath = ProbeRsDapClient.normalizeSourcePathForDap(position.file.path)
+        val oneBasedLine = position.line + 1
+        temporaryRunToCursorLocation = canonicalPath to oneBasedLine
+        syncFileBreakpoints(canonicalPath).whenComplete { results, err ->
+            val tempVerified = err == null && results != null && results.any { it.verified && it.line == oneBasedLine }
+            if (tempVerified || (err == null && results?.lastOrNull()?.verified == true)) {
+                dapClient.continueExecution(activeThreadId.get())
+            } else {
+                temporaryRunToCursorLocation = null
+                syncFileBreakpoints(canonicalPath)
+                printConsole("⚠ 无法运行到光标处 (${canonicalPath}:$oneBasedLine)：目标行未能安装有效硬件断点。\n", ProcessOutputTypes.STDERR)
+            }
+        }
+    }
+
+    override fun stop() {
+        stopSession()
+    }
+
+    private fun stopSession() {
+        if (stoppedFlag.compareAndSet(false, true)) {
+            dapClient.removeListener(this)
+            memoryAndDiagPanel.dispose()
+            Thread({
+                dapClient.close()
+                processHandler.notifyTerminatedCleanly(reportedExitCode)
+            }, "probe-rs-dap-stop").apply { isDaemon = true; start() }
+        }
+    }
+
+    // --- DAP Event Callbacks ---
+
+    override fun onInitialized() {
+        initialized.set(true)
+        val syncFutures = mutableListOf<java.util.concurrent.CompletableFuture<*>>()
+        for (path in lineBreakpointsByFile.keys) {
+            syncFutures.add(syncFileBreakpoints(path))
+        }
+        if (functionBreakpoints.isNotEmpty()) {
+            syncFutures.add(syncFunctionBreakpoints())
+        }
+        if (watchpoints.isNotEmpty()) {
+            syncFutures.add(syncWatchpoints())
+        }
+        java.util.concurrent.CompletableFuture.allOf(*syncFutures.toTypedArray())
+            .whenComplete { _, _ ->
+                dapClient.configurationDone().exceptionally { err ->
+                    printConsole("configurationDone 失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+                    null
+                }
+            }
+    }
+
+    override fun onStopped(event: DapStoppedEvent) {
+        val tid = event.threadId ?: 0
+        activeThreadId.set(tid)
+
+        // Clear any one-shot run-to-cursor breakpoint upon stopping
+        val tempLoc = temporaryRunToCursorLocation
+        if (tempLoc != null) {
+            temporaryRunToCursorLocation = null
+            syncFileBreakpoints(tempLoc.first)
+        }
+
+        val desc = event.description ?: event.text ?: event.reason
+        printConsole("⏸ 目标核心已暂停 [$desc]\n", ProcessOutputTypes.SYSTEM)
+
+        dapClient.threads().thenCompose { threads ->
+            dapClient.stackTracePage(tid, 0, 50).thenApply { trace -> threads to trace }
+        }.whenComplete { pair, err ->
+            if (err != null || pair == null) {
+                val fallbackCtx = ProbeRsSuspendContext(dapClient, emptyList(), tid, null)
+                session.positionReached(fallbackCtx)
+                return@whenComplete
+            }
+            val (threads, trace) = pair
+            val ctx = ProbeRsSuspendContext(dapClient, threads, tid, trace)
+            session.positionReached(ctx)
+            refreshEmbeddedPanelsOnHalt(trace.stackFrames.firstOrNull())
+        }
+    }
+
+    private fun refreshEmbeddedPanelsOnHalt(topFrame: DapStackFrame?) {
+        if (topFrame != null) {
+            dapClient.scopes(topFrame.id).thenCompose { scopes ->
+                val regScope = scopes.firstOrNull {
+                    it.presentationHint.equals("registers", ignoreCase = true) ||
+                        it.name.contains("Register", ignoreCase = true)
+                }
+                if (regScope != null) {
+                    dapClient.variables(regScope.variablesReference).thenApply { regScope.variablesReference to it }
+                } else {
+                    java.util.concurrent.CompletableFuture.completedFuture(0 to emptyList<DapVariable>())
+                }
+            }.whenComplete { pair, _ ->
+                if (pair != null) {
+                    peripheralRegistersPanel.updateCoreRegisters(pair.first, pair.second)
+                }
+            }
+
+            memoryAndDiagPanel.onTargetHalted(topFrame.instructionPointerReference)
+        }
+        peripheralRegistersPanel.onTargetHalted()
+        peripheralRegistersPanel.refreshExpandedPeripherals()
+    }
+
+    override fun onContinued(threadId: Int?, allThreadsContinued: Boolean) {
+        peripheralRegistersPanel.onTargetRunning()
+    }
+
+    override fun onTerminated() {
+        printConsole("⏹ probe-rs 调试会话已结束。\n", ProcessOutputTypes.SYSTEM)
+        stopSession()
+    }
+
+    override fun onExited(exitCode: Int) {
+        reportedExitCode = exitCode
+        printConsole("⏹ 固件已退出 (exitCode=$exitCode)\n", ProcessOutputTypes.SYSTEM)
+        stopSession()
+    }
+
+    override fun onOutput(category: String, output: String) {
+        val key = if (category.equals("stderr", ignoreCase = true)) {
+            ProcessOutputTypes.STDERR
+        } else {
+            ProcessOutputTypes.STDOUT
+        }
+        printConsole(output, key)
+        if (output.contains("Failed to open the debug probe", ignoreCase = true) ||
+            output.contains("reset not supported by WinUSB", ignoreCase = true)
+        ) {
+            printConsole(
+                "💡 提示: 无法打开调试探针（若使用 ST-Link V2-1 遇到 WinUSB 管道挂起，请重新插拔一次开发板 USB 数据线即可恢复）。\n",
+                ProcessOutputTypes.SYSTEM
+            )
+        }
+    }
+
+    override fun onRttChannelConfig(event: DapRttChannelConfigEvent) {
+        rttConsolePanel.ensureChannelTab(event.channelNumber, event.channelName, event.dataFormat)
+    }
+
+    override fun onRttData(event: DapRttDataEvent) {
+        rttConsolePanel.appendChannelData(event.channelNumber, event.data)
+    }
+
+    override fun onShowMessage(severity: String, message: String) {
+        val key = if (severity.contains("error", ignoreCase = true)) {
+            ProcessOutputTypes.STDERR
+        } else {
+            ProcessOutputTypes.SYSTEM
+        }
+        printConsole("[probe-rs] $message\n", key)
+    }
+
+    override fun onProgress(title: String?, message: String?, percentage: Int?) {
+        val pctStr = percentage?.let { " ($it%)" } ?: ""
+        val text = listOfNotNull(title, message).joinToString(": ")
+        if (text.isNotBlank()) {
+            printConsole("⏳ $text$pctStr\n", ProcessOutputTypes.SYSTEM)
+        }
+    }
+
+    override fun onTransportClosed(error: Throwable?) {
+        if (error != null && !stoppedFlag.get()) {
+            printConsole("⚠ DAP 连接断开: ${error.message}\n", ProcessOutputTypes.STDERR)
+        }
+        stopSession()
+    }
+
+    private fun printConsole(text: String, outputType: Key<*>) {
+        processHandler.emitColoredText(text, outputType)
+    }
+
+    // --- Breakpoint Synchronization ---
+
+    private fun syncFileBreakpoints(canonicalPath: String): java.util.concurrent.CompletableFuture<List<DapBreakpointResult>> {
+        val bpList = lineBreakpointsByFile[canonicalPath]?.toList().orEmpty().sortedBy { it.line }
+        val dapBps = bpList.map { bp ->
+            DapSourceBreakpoint(
+                line = bp.line + 1,
+                condition = bp.conditionExpression?.expression,
+                logMessage = bp.logExpressionObject?.expression
+            )
+        }.toMutableList()
+
+        val temp = temporaryRunToCursorLocation
+        if (temp != null && temp.first.equals(canonicalPath, ignoreCase = true)) {
+            if (dapBps.none { it.line == temp.second }) {
+                dapBps.add(DapSourceBreakpoint(line = temp.second))
+            }
+        }
+
+        return dapClient.setBreakpoints(canonicalPath, dapBps)
+            .thenCompose { initialResults ->
+                val fileLines = if (bpList.indices.any { initialResults.getOrNull(it)?.verified != true }) {
+                    runCatching { java.io.File(canonicalPath).readLines() }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                if (fileLines.isEmpty()) {
+                    java.util.concurrent.CompletableFuture.completedFuture(initialResults to emptyMap<Int, Int>())
+                } else {
+                    snapUnverifiedBreakpointsAsync(canonicalPath, bpList, dapBps, initialResults, fileLines)
+                }
+            }
+            .whenComplete { pair, err ->
+                ApplicationManager.getApplication().invokeLater {
+                    if (err != null || pair == null) {
+                        val reason = err?.cause?.message ?: err?.message ?: "硬件断点设置失败"
+                        bpList.forEach { session.setBreakpointInvalid(it, reason) }
+                        return@invokeLater
+                    }
+                    val (results, snappedLines) = pair
+                    val totalActiveHwBps = lineBreakpointsByFile.values.sumOf { it.size }
+                    for (i in bpList.indices) {
+                        val xbp = bpList[i]
+                        val res = results.getOrNull(i)
+                        if (res != null && res.verified) {
+                            session.setBreakpointVerified(xbp)
+                            val snappedTo = snappedLines[i]
+                            if (snappedTo != null && snappedTo != xbp.line + 1) {
+                                printConsole(
+                                    "ℹ 源码第 ${xbp.line + 1} 行已被编译器折叠为常量/无独立指令，硬件断点已自动吸附至第 $snappedTo 行\n",
+                                    ProcessOutputTypes.SYSTEM
+                                )
+                            }
+                        } else {
+                            val msg = res?.message ?: "无法在此行设置硬件断点（可能被内联/优化，或超出芯片 FPB 硬件断点上限，当前启用: $totalActiveHwBps）"
+                            session.setBreakpointInvalid(xbp, msg)
+                            printConsole("⚠ 断点未生效 (${canonicalPath}:${xbp.line + 1}): $msg\n", ProcessOutputTypes.STDERR)
+                        }
+                    }
+                }
+            }
+            .thenApply { it.first }
+    }
+
+    private fun snapUnverifiedBreakpointsAsync(
+        canonicalPath: String,
+        bpList: List<XLineBreakpoint<*>>,
+        workingBps: MutableList<DapSourceBreakpoint>,
+        initialResults: List<DapBreakpointResult>,
+        fileLines: List<String>
+    ): java.util.concurrent.CompletableFuture<Pair<List<DapBreakpointResult>, Map<Int, Int>>> {
+        val snapped = HashMap<Int, Int>()
+
+        fun processIndex(idx: Int, curResults: List<DapBreakpointResult>): java.util.concurrent.CompletableFuture<Pair<List<DapBreakpointResult>, Map<Int, Int>>> {
+            if (idx >= bpList.size) {
+                return java.util.concurrent.CompletableFuture.completedFuture(curResults to snapped)
+            }
+            val curRes = curResults.getOrNull(idx)
+            val msg = curRes?.message.orEmpty()
+            if (curRes?.verified == true || msg.contains("FPB", ignoreCase = true) || msg.contains("limit", ignoreCase = true)) {
+                return processIndex(idx + 1, curResults)
+            }
+
+            val origLine = bpList[idx].line + 1
+            val candidates = mutableListOf<Int>()
+            for (cand in (origLine + 1)..minOf(origLine + 4, fileLines.size)) {
+                val trimmed = fileLines[cand - 1].trim()
+                if (trimmed.startsWith("}")) break
+                if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("#")) continue
+                if (workingBps.none { it.line == cand }) {
+                    candidates.add(cand)
+                }
+            }
+            if (candidates.isEmpty()) {
+                return processIndex(idx + 1, curResults)
+            }
+
+            fun tryCandidate(candIdx: Int, lastResults: List<DapBreakpointResult>): java.util.concurrent.CompletableFuture<Pair<List<DapBreakpointResult>, Map<Int, Int>>> {
+                if (candIdx >= candidates.size) {
+                    workingBps[idx] = workingBps[idx].copy(line = origLine)
+                    return dapClient.setBreakpoints(canonicalPath, workingBps)
+                        .thenCompose { restored -> processIndex(idx + 1, restored) }
+                }
+                val candLine = candidates[candIdx]
+                workingBps[idx] = workingBps[idx].copy(line = candLine)
+                return dapClient.setBreakpoints(canonicalPath, workingBps)
+                    .thenCompose { nextRes ->
+                        if (nextRes.getOrNull(idx)?.verified == true) {
+                            snapped[idx] = candLine
+                            processIndex(idx + 1, nextRes)
+                        } else {
+                            tryCandidate(candIdx + 1, nextRes)
+                        }
+                    }
+            }
+
+            return tryCandidate(0, curResults)
+        }
+
+        return processIndex(0, initialResults)
+    }
+
+    private fun syncFunctionBreakpoints(): java.util.concurrent.CompletableFuture<List<DapBreakpointResult>> {
+        val list = functionBreakpoints.toList()
+        if (!dapClient.capabilities.supportsFunctionBreakpoints) {
+            ApplicationManager.getApplication().invokeLater {
+                val msg = "当前版本 probe-rs dap-server 未声明 supportsFunctionBreakpoints"
+                list.forEach { it.properties?.runtimeStatusNote = "未启用" }
+                if (list.isNotEmpty()) printConsole("⚠ $msg\n", ProcessOutputTypes.STDERR)
+            }
+            return java.util.concurrent.CompletableFuture.completedFuture(emptyList())
+        }
+        val dapList = list.mapNotNull { bp ->
+            val fn = bp.properties?.functionName?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            DapFunctionBreakpoint(name = fn, condition = bp.conditionExpression?.expression)
+        }
+        return dapClient.setFunctionBreakpoints(dapList).whenComplete { results, err ->
+            ApplicationManager.getApplication().invokeLater {
+                for (i in list.indices) {
+                    val bp = list[i]
+                    val res = results?.getOrNull(i)
+                    bp.properties?.runtimeStatusNote = if (err == null && res?.verified == true) {
+                        "已验证"
+                    } else {
+                        err?.cause?.message ?: res?.message ?: "未生效"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun syncWatchpoints(): java.util.concurrent.CompletableFuture<List<DapBreakpointResult>> {
+        val list = watchpoints.toList()
+        if (!dapClient.capabilities.supportsDataBreakpoints) {
+            ApplicationManager.getApplication().invokeLater {
+                val msg = "当前版本 probe-rs dap-server 未声明 supportsDataBreakpoints"
+                list.forEach { it.properties?.runtimeStatusNote = "未启用" }
+                if (list.isNotEmpty()) printConsole("⚠ $msg\n", ProcessOutputTypes.STDERR)
+            }
+            return java.util.concurrent.CompletableFuture.completedFuture(emptyList())
+        }
+        val dapList = list.mapNotNull { bp ->
+            val expr = bp.properties?.targetExpression?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            DapDataBreakpoint(
+                dataId = expr,
+                accessType = bp.properties?.accessType ?: "write",
+                condition = bp.conditionExpression?.expression
+            )
+        }
+        return dapClient.setDataBreakpoints(dapList).whenComplete { results, err ->
+            ApplicationManager.getApplication().invokeLater {
+                for (i in list.indices) {
+                    val bp = list[i]
+                    val res = results?.getOrNull(i)
+                    bp.properties?.runtimeStatusNote = if (err == null && res?.verified == true) {
+                        "已验证"
+                    } else {
+                        err?.cause?.message ?: res?.message ?: "未生效"
+                    }
+                }
+            }
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private inner class UniversalLineBreakpointHandler(
+        breakpointTypeClass: Class<*>
+    ) : XBreakpointHandler<XLineBreakpoint<*>>(
+        breakpointTypeClass as Class<out com.intellij.xdebugger.breakpoints.XBreakpointType<XLineBreakpoint<*>, *>>
+    ) {
+
+        override fun registerBreakpoint(breakpoint: XLineBreakpoint<*>) {
+            val pos = breakpoint.sourcePosition ?: return
+            val canonical = ProbeRsDapClient.normalizeSourcePathForDap(pos.file.path)
+            lineBreakpointsByFile.computeIfAbsent(canonical) { CopyOnWriteArraySet() }.add(breakpoint)
+            if (initialized.get()) {
+                syncFileBreakpoints(canonical)
+            }
+        }
+
+        override fun unregisterBreakpoint(breakpoint: XLineBreakpoint<*>, temporary: Boolean) {
+            val pos = breakpoint.sourcePosition ?: return
+            val canonical = ProbeRsDapClient.normalizeSourcePathForDap(pos.file.path)
+            lineBreakpointsByFile[canonical]?.remove(breakpoint)
+            if (initialized.get() && !stoppedFlag.get()) {
+                syncFileBreakpoints(canonical)
+            }
+        }
+    }
+
+    private inner class FunctionBreakpointHandler :
+        XBreakpointHandler<XBreakpoint<ProbeRsFunctionBreakpointProperties>>(ProbeRsFunctionBreakpointType::class.java) {
+        override fun registerBreakpoint(breakpoint: XBreakpoint<ProbeRsFunctionBreakpointProperties>) {
+            functionBreakpoints.add(breakpoint)
+            if (initialized.get()) syncFunctionBreakpoints()
+        }
+
+        override fun unregisterBreakpoint(breakpoint: XBreakpoint<ProbeRsFunctionBreakpointProperties>, temporary: Boolean) {
+            functionBreakpoints.remove(breakpoint)
+            if (initialized.get() && !stoppedFlag.get()) syncFunctionBreakpoints()
+        }
+    }
+
+    private inner class WatchpointHandler :
+        XBreakpointHandler<XBreakpoint<ProbeRsWatchpointProperties>>(ProbeRsWatchpointType::class.java) {
+        override fun registerBreakpoint(breakpoint: XBreakpoint<ProbeRsWatchpointProperties>) {
+            watchpoints.add(breakpoint)
+            if (initialized.get()) syncWatchpoints()
+        }
+
+        override fun unregisterBreakpoint(breakpoint: XBreakpoint<ProbeRsWatchpointProperties>, temporary: Boolean) {
+            watchpoints.remove(breakpoint)
+            if (initialized.get() && !stoppedFlag.get()) syncWatchpoints()
+        }
+    }
+}
+
+private class ProbeRsSyntheticProcessHandler(
+    private val onDestroyRequested: () -> Unit
+) : ProcessHandler() {
+    private val ansiDecoder = AnsiEscapeDecoder()
+
+    fun emitColoredText(text: String, outputType: Key<*>) {
+        ansiDecoder.escapeText(text, outputType) { chunk, attributes ->
+            super.notifyTextAvailable(chunk, attributes)
+        }
+    }
+
+    override fun destroyProcessImpl() {
+        onDestroyRequested()
+    }
+
+    override fun detachProcessImpl() {
+        onDestroyRequested()
+    }
+
+    override fun detachIsDefault(): Boolean = false
+    override fun getProcessInput(): OutputStream? = null
+
+    fun notifyTerminatedCleanly(exitCode: Int = 0) {
+        if (!isProcessTerminated) {
+            notifyProcessTerminated(exitCode)
+        }
+    }
+}
+
+object ProbeRsEditorsProvider : XDebuggerEditorsProvider() {
+    override fun getFileType(): FileType = PlainTextFileType.INSTANCE
+
+    override fun createDocument(
+        project: Project,
+        expression: com.intellij.xdebugger.XExpression,
+        sourcePosition: XSourcePosition?,
+        mode: com.intellij.xdebugger.evaluation.EvaluationMode
+    ): Document = EditorFactory.getInstance().createDocument(expression.expression)
+}

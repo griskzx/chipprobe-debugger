@@ -1,0 +1,10 @@
+.gradle/
+.idea/
+.intellijPlatform/
+.kotlin/
+.run/
+build/
+local.properties
+/test1
+/test2
+*.iml

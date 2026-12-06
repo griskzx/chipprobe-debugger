@@ -1,0 +1,343 @@
+package com.probers.debug.xdebug
+
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.ui.ColoredTextContainer
+import com.intellij.ui.SimpleTextAttributes
+import com.intellij.xdebugger.XDebuggerUtil
+import com.intellij.xdebugger.XExpression
+import com.intellij.xdebugger.XSourcePosition
+import com.intellij.xdebugger.evaluation.XDebuggerEvaluator
+import com.intellij.xdebugger.frame.XCompositeNode
+import com.intellij.xdebugger.frame.XExecutionStack
+import com.intellij.xdebugger.frame.XNamedValue
+import com.intellij.xdebugger.frame.XStackFrame
+import com.intellij.xdebugger.frame.XSuspendContext
+import com.intellij.xdebugger.frame.XValueChildrenList
+import com.intellij.xdebugger.frame.XValueModifier
+import com.intellij.xdebugger.frame.XValueNode
+import com.intellij.xdebugger.frame.XValuePlace
+import com.probers.debug.dap.DapScope
+import com.probers.debug.dap.DapStackFrame
+import com.probers.debug.dap.DapStackTraceResult
+import com.probers.debug.dap.DapThread
+import com.probers.debug.dap.DapVariable
+import com.probers.debug.dap.ProbeRsDapClient
+import com.probers.debug.icons.ProbeIcons
+import java.io.File
+
+class ProbeRsSuspendContext(
+    private val dapClient: ProbeRsDapClient,
+    threads: List<DapThread>,
+    activeThreadId: Int,
+    preloadedTopTrace: DapStackTraceResult? = null
+) : XSuspendContext() {
+
+    private val stacks: Array<ProbeRsExecutionStack>
+    private val activeStack: ProbeRsExecutionStack?
+
+    init {
+        val effectiveThreads = threads.ifEmpty { listOf(DapThread(activeThreadId, "Core $activeThreadId")) }
+        stacks = effectiveThreads.map { thread ->
+            val preloaded = if (thread.id == activeThreadId) preloadedTopTrace else null
+            ProbeRsExecutionStack(dapClient, thread, preloaded)
+        }.toTypedArray()
+        activeStack = stacks.firstOrNull { it.threadId == activeThreadId } ?: stacks.firstOrNull()
+    }
+
+    override fun getActiveExecutionStack(): XExecutionStack? = activeStack
+    override fun getExecutionStacks(): Array<out XExecutionStack> = stacks
+}
+
+class ProbeRsExecutionStack(
+    private val dapClient: ProbeRsDapClient,
+    private val thread: DapThread,
+    private val initialTrace: DapStackTraceResult? = null
+) : XExecutionStack("MCU ${thread.name}", AllIcons.Debugger.ThreadSuspended) {
+
+    val threadId: Int get() = thread.id
+    private val pageSize = 64
+    private val topFrameCached: ProbeRsStackFrame? =
+        initialTrace?.stackFrames?.firstOrNull()?.let { ProbeRsStackFrame(dapClient, thread.id, it) }
+
+    override fun getTopFrame(): XStackFrame? = topFrameCached
+
+    override fun computeStackFrames(firstFrameIndex: Int, container: XStackFrameContainer) {
+        if (firstFrameIndex == 0 && initialTrace != null) {
+            val frames = initialTrace.stackFrames
+            val isLast = isLastPage(0, frames.size, initialTrace.totalFrames, 50)
+            // Reuse topFrameCached for index 0 so Split-Debugger FrontendXStackFrame matches current frame identity
+            val mapped = frames.mapIndexed { idx, frame ->
+                if (idx == 0 && topFrameCached != null) topFrameCached else ProbeRsStackFrame(dapClient, thread.id, frame)
+            }
+            container.addStackFrames(mapped, isLast)
+            return
+        }
+        dapClient.stackTracePage(thread.id, startFrame = firstFrameIndex, levels = pageSize)
+            .whenComplete { res, err ->
+                if (err != null || res == null) {
+                    container.errorOccurred(err?.message ?: "读取调用栈失败")
+                } else {
+                    val isLast = isLastPage(firstFrameIndex, res.stackFrames.size, res.totalFrames, pageSize)
+                    val mapped = res.stackFrames.mapIndexed { idx, frame ->
+                        if (firstFrameIndex == 0 && idx == 0 && topFrameCached != null) {
+                            topFrameCached
+                        } else {
+                            ProbeRsStackFrame(dapClient, thread.id, frame)
+                        }
+                    }
+                    container.addStackFrames(mapped, isLast)
+                }
+            }
+    }
+
+    private fun isLastPage(startIndex: Int, fetchedCount: Int, totalFrames: Int?, requestedPageSize: Int): Boolean {
+        if (fetchedCount == 0) return true
+        return if (totalFrames != null && totalFrames > 0) {
+            startIndex + fetchedCount >= totalFrames
+        } else {
+            fetchedCount < requestedPageSize
+        }
+    }
+}
+
+class ProbeRsStackFrame(
+    private val dapClient: ProbeRsDapClient,
+    val threadId: Int,
+    val dapFrame: DapStackFrame
+) : XStackFrame() {
+
+    private val resolvedPosition: XSourcePosition? by lazy {
+        val rawPath = dapFrame.source?.path?.takeIf { it.isNotBlank() } ?: return@lazy null
+        val normalized = rawPath.replace('\\', '/')
+        val vFile = LocalFileSystem.getInstance().findFileByPath(normalized)
+            ?: LocalFileSystem.getInstance().refreshAndFindFileByIoFile(File(rawPath))
+            ?: return@lazy null
+        val zeroBasedLine = (dapFrame.line - 1).coerceAtLeast(0)
+        XDebuggerUtil.getInstance().createPosition(vFile, zeroBasedLine)
+    }
+
+    private val evaluator by lazy { ProbeRsDebuggerEvaluator(dapClient, dapFrame.id) }
+
+    override fun getSourcePosition(): XSourcePosition? = resolvedPosition
+
+    override fun getEvaluator(): XDebuggerEvaluator = evaluator
+
+    override fun getEqualityObject(): Any = "${threadId}:${dapFrame.id}:${dapFrame.name}"
+
+    override fun customizePresentation(component: ColoredTextContainer) {
+        val isInline = dapFrame.name.contains("#[inline]")
+        val fnAttrs = if (resolvedPosition != null) {
+            SimpleTextAttributes.REGULAR_ATTRIBUTES
+        } else {
+            SimpleTextAttributes.GRAYED_ATTRIBUTES
+        }
+        component.append(dapFrame.name, fnAttrs)
+
+        val srcName = dapFrame.source?.name
+        if (srcName != null && dapFrame.line > 0) {
+            component.append("  ($srcName:${dapFrame.line})", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
+        }
+        dapFrame.instructionPointerReference?.let { pc ->
+            component.append("  @ $pc", SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
+        }
+        component.setIcon(AllIcons.Debugger.Frame)
+    }
+
+    override fun computeChildren(node: XCompositeNode) {
+        dapClient.scopes(dapFrame.id).whenComplete { scopes, err ->
+            if (err != null) {
+                node.setErrorMessage(err.message ?: "读取变量作用域失败")
+                return@whenComplete
+            }
+            if (scopes.isEmpty()) {
+                node.addChildren(XValueChildrenList.EMPTY, true)
+                return@whenComplete
+            }
+
+            // Inline Locals directly at top level for fast inspection; group Registers/Statics/Peripherals cleanly
+            val localScopes = scopes.filter {
+                it.presentationHint.equals("locals", ignoreCase = true) ||
+                    it.name.contains("Local", ignoreCase = true) ||
+                    it.name.contains("Arg", ignoreCase = true)
+            }
+            val groupScopes = scopes - localScopes.toSet()
+
+            if (localScopes.isEmpty()) {
+                val list = XValueChildrenList()
+                groupScopes.forEach { scope ->
+                    list.addTopGroup(ProbeRsScopeValueGroup(dapClient, scope))
+                }
+                node.addChildren(list, true)
+            } else {
+                val futures = localScopes.map { dapClient.variables(it.variablesReference).thenApply { vars -> it to vars } }
+                java.util.concurrent.CompletableFuture.allOf(*futures.toTypedArray()).whenComplete { _, varErr ->
+                    val list = XValueChildrenList()
+                    if (varErr == null) {
+                        for (f in futures) {
+                            val (scope, vars) = f.join()
+                            for (v in vars) {
+                                list.add(ProbeRsNamedValue(dapClient, scope.variablesReference, v))
+                            }
+                        }
+                    }
+                    groupScopes.forEach { scope ->
+                        list.addTopGroup(ProbeRsScopeValueGroup(dapClient, scope))
+                    }
+                    node.addChildren(list, true)
+                }
+            }
+        }
+    }
+}
+
+class ProbeRsScopeValueGroup(
+    private val dapClient: ProbeRsDapClient,
+    private val scope: DapScope
+) : com.intellij.xdebugger.frame.XValueGroup(scope.name) {
+
+    override fun isAutoExpand(): Boolean = false
+
+    override fun getIcon() = when {
+        scope.presentationHint.equals("registers", ignoreCase = true) ||
+            scope.name.contains("Register", ignoreCase = true) -> ProbeIcons.RegisterBitfield
+        scope.name.contains("Static", ignoreCase = true) -> AllIcons.Nodes.Static
+        else -> AllIcons.Nodes.Folder
+    }
+
+    override fun computeChildren(node: XCompositeNode) {
+        dapClient.variables(scope.variablesReference).whenComplete { vars, err ->
+            if (err != null) {
+                node.setErrorMessage(err.message ?: "无法展开 ${scope.name}")
+                return@whenComplete
+            }
+            val list = XValueChildrenList()
+            // Filter noisy compiler vtable debug symbols in Static scope while keeping real statics
+            val filtered = if (scope.name.contains("Static", ignoreCase = true)) {
+                vars.filterNot { it.name.contains("::{vtable}") }
+            } else {
+                vars
+            }
+            filtered.forEach { v ->
+                list.add(ProbeRsNamedValue(dapClient, scope.variablesReference, v))
+            }
+            node.addChildren(list, true)
+        }
+    }
+}
+
+class ProbeRsNamedValue(
+    private val dapClient: ProbeRsDapClient,
+    private val parentVariablesReference: Int,
+    private val variable: DapVariable
+) : XNamedValue(variable.name) {
+
+    override fun computePresentation(node: XValueNode, place: XValuePlace) {
+        val hasChildren = variable.variablesReference > 0
+        val icon = when {
+            variable.type?.contains("Register", ignoreCase = true) == true -> ProbeIcons.RegisterBitfield
+            hasChildren -> AllIcons.Debugger.Value
+            else -> AllIcons.Debugger.Db_primitive
+        }
+        val formattedValue = MultiRadixFormatter.enrichNumericDisplay(variable.value, variable.type)
+        node.setPresentation(icon, variable.type, formattedValue, hasChildren)
+    }
+
+    override fun computeChildren(node: XCompositeNode) {
+        if (variable.variablesReference <= 0) {
+            node.addChildren(XValueChildrenList.EMPTY, true)
+            return
+        }
+        dapClient.variables(variable.variablesReference).whenComplete { children, err ->
+            if (err != null) {
+                node.setErrorMessage(err.message ?: "读取子字段失败")
+                return@whenComplete
+            }
+            val list = XValueChildrenList()
+            children.forEach { child ->
+                list.add(ProbeRsNamedValue(dapClient, variable.variablesReference, child))
+            }
+            node.addChildren(list, true)
+        }
+    }
+
+    override fun getEvaluationExpression(): String? = variable.evaluateName ?: variable.name
+
+    override fun getModifier(): XValueModifier? {
+        if (!dapClient.capabilities.supportsSetVariable || parentVariablesReference <= 0) return null
+        return object : XValueModifier() {
+            override fun getInitialValueEditorText(): String = variable.value
+
+            override fun setValue(expression: XExpression, callback: XModificationCallback) {
+                dapClient.setVariable(parentVariablesReference, variable.name, expression.expression.trim())
+                    .whenComplete { _, err ->
+                        ApplicationManager.getApplication().invokeLater {
+                            if (err != null) {
+                                callback.errorOccurred(err.cause?.message ?: err.message ?: "修改变量值失败")
+                            } else {
+                                callback.valueModified()
+                            }
+                        }
+                    }
+            }
+        }
+    }
+}
+
+class ProbeRsDebuggerEvaluator(
+    private val dapClient: ProbeRsDapClient,
+    private val frameId: Int
+) : XDebuggerEvaluator() {
+
+    override fun evaluate(
+        expression: String,
+        callback: XEvaluationCallback,
+        expressionPosition: XSourcePosition?
+    ) {
+        val trimmed = expression.trim()
+        if (trimmed.isEmpty()) {
+            callback.errorOccurred("表达式为空")
+            return
+        }
+        dapClient.evaluate(trimmed, frameId, context = "watch").whenComplete { res, err ->
+            if (err != null) {
+                callback.errorOccurred(err.cause?.message ?: err.message ?: "表达式求值失败")
+            } else {
+                val syntheticVar = DapVariable(
+                    name = trimmed,
+                    value = res.result,
+                    type = res.type,
+                    variablesReference = res.variablesReference,
+                    evaluateName = trimmed,
+                    memoryReference = res.memoryReference
+                )
+                callback.evaluated(ProbeRsNamedValue(dapClient, 0, syntheticVar))
+            }
+        }
+    }
+}
+
+object MultiRadixFormatter {
+    private val DEC_INT_REGEX = Regex("""^-?\d+$""")
+    private val HEX_INT_REGEX = Regex("""^0[xX]([0-9a-fA-F_]+)$""")
+
+    fun enrichNumericDisplay(rawValue: String, typeName: String?): String {
+        val trimmed = rawValue.trim()
+        if (DEC_INT_REGEX.matches(trimmed)) {
+            val num = trimmed.toLongOrNull() ?: return rawValue
+            if (num in 0..0xFFFF_FFFFL) {
+                val hex = "0x" + num.toString(16).uppercase()
+                val bin = if (num <= 0xFF) " | 0b" + num.toString(2).padStart(8, '0') else ""
+                return "$trimmed  [$hex$bin]"
+            }
+        } else {
+            val hexMatch = HEX_INT_REGEX.matchEntire(trimmed)
+            if (hexMatch != null && typeName?.contains("Register", ignoreCase = true) != true) {
+                val parsed = hexMatch.groupValues[1].replace("_", "").toULongOrNull(16) ?: return rawValue
+                return "$trimmed  ($parsed)"
+            }
+        }
+        return rawValue
+    }
+}
