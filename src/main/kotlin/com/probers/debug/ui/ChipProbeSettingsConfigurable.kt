@@ -18,7 +18,6 @@ import com.intellij.ui.ToolbarDecorator
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBRadioButton
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.FormBuilder
@@ -26,31 +25,18 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.probers.debug.cli.ProbeRsToolchainManager
 import com.probers.debug.cli.ProbeRsToolchainSettings
-import com.probers.debug.env.ChipProbeEnvMode
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.model.ProbeRsToolchainMode
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.io.File
-import javax.swing.ButtonGroup
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.table.DefaultTableModel
 
-/**
- * Unified Project & Toolchain Settings page (`Settings -> Tools -> ChipProbe Debugger`):
- * 1. Aligns environment variables across the entire IDE (Terminal, Rust, Rust External Linters, Rustfmt, and ChipProbe)
- *    with explicit mode & priority control (`手动输入 > .env`, `仅手动输入 (.env 无效)`, `仅 .env 文件`, `关闭全局同步`).
- * 2. Provides Node.js-style `probe-rs` toolchain management (Auto-detect, 1-click IDE Managed Download, or Custom Path).
- */
 class ChipProbeSettingsConfigurable(private val project: Project) : SearchableConfigurable {
-
-    private val modeMergeRadio = JBRadioButton("合并使用（手动输入 > .env 文件，手动输入优先生效）", true)
-    private val modeManualOnlyRadio = JBRadioButton("仅使用手动输入环境变量（此时 .env 文件无效）")
-    private val modeDotEnvOnlyRadio = JBRadioButton("仅使用 .env 文件（忽略下方手动输入表格）")
-    private val modeDisabledRadio = JBRadioButton("关闭全局环境同步（不修改 IDE 终端与 Rust 全局环境）")
 
     private val dotEnvFileField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
@@ -58,20 +44,20 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
             FileChooserDescriptorFactory.singleFile()
                 .withTitle("选择工程 .env 环境变量文件")
         )
-        (textField as? JBTextField)?.emptyText?.text = "留空则自动读取工程 / Cargo 工作区根目录下的 .env 文件"
+        (textField as? JBTextField)?.emptyText?.text = "留空则自动读取工程 / Cargo 工作区下的 .env 文件；也可指定额外 .env 文件"
     }
 
     private val envTableModel = object : DefaultTableModel(arrayOf("变量名 (Key)", "变量值 (Value)"), 0) {
         override fun isCellEditable(row: Int, column: Int): Boolean = true
     }
     private val envTable = JBTable(envTableModel).apply {
-        emptyText.text = "点击 + 添加手动环境变量（优先级高于 .env 文件）"
+        emptyText.text = "点击 + 添加环境变量（与 .env 共存，同名冲突时覆盖 .env）"
         rowHeight = JBUI.scale(24)
         putClientProperty("terminateEditOnFocusLost", java.lang.Boolean.TRUE)
     }
 
     private val terminalGuideCheck = JBCheckBox(
-        "启动 IDE 终端时自动生成并提示环境说明文件 (.idea/chipprobe/terminal-env-guide.md)",
+        "启动终端时提示并提供环境说明快捷入口",
         true
     )
 
@@ -94,18 +80,6 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
     override fun getDisplayName(): String = "ChipProbe Debugger"
 
     override fun createComponent(): JComponent {
-        val group = ButtonGroup()
-        group.add(modeMergeRadio)
-        group.add(modeManualOnlyRadio)
-        group.add(modeDotEnvOnlyRadio)
-        group.add(modeDisabledRadio)
-
-        val modeListener: (java.awt.event.ActionEvent) -> Unit = { updateModeComponentStates() }
-        modeMergeRadio.addActionListener(modeListener)
-        modeManualOnlyRadio.addActionListener(modeListener)
-        modeDotEnvOnlyRadio.addActionListener(modeListener)
-        modeDisabledRadio.addActionListener(modeListener)
-
         toolchainModeCombo.addActionListener {
             updateToolchainComponentStates()
             refreshToolchainStatusAsync()
@@ -163,26 +137,19 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
         }
 
         val helpLabel = JBLabel(
-            "<html>提示：应用后会将计算出的环境变量无损追加同步至 <b>IDE 终端 (Terminal)</b>、" +
-                "<b>Rust 全局工程</b>、<b>External Linters (check/clippy)</b>、<b>Rustfmt</b> 及 <b>ChipProbe</b>，" +
-                "不会覆盖或丢失您原有的系统与其他自定义环境变量。</html>"
+            "<html>自动读取工程 .env 并与下方手动输入变量共存，无损追加至 IDE 终端、Cargo、Rust Check/Fmt 与 ChipProbe；同名冲突时手动输入优先。</html>"
         ).apply {
             foreground = UIUtil.getContextHelpForeground()
         }
 
         val form = FormBuilder.createFormBuilder()
-            .addComponent(TitledSeparator("全局 IDE 与终端环境变量对齐"))
-            .addComponent(modeMergeRadio)
-            .addComponent(modeManualOnlyRadio)
-            .addComponent(modeDotEnvOnlyRadio)
-            .addComponent(modeDisabledRadio)
+            .addComponent(TitledSeparator("全局 IDE 与终端环境变量统一追加 (手动输入 > .env)"))
+            .addComponent(helpLabel)
             .addVerticalGap(4)
-            .addLabeledComponent(".env 文件路径:", dotEnvFileField)
+            .addLabeledComponent(".env 文件 (可选):", dotEnvFileField)
             .addLabeledComponent("手动输入环境:", tablePanel)
             .addComponent(terminalGuideCheck)
             .addComponent(openGuideLink)
-            .addVerticalGap(4)
-            .addComponent(helpLabel)
             .addVerticalGap(10)
             .addComponent(TitledSeparator("probe-rs 工具链来源 (支持 IDE 自动下载或自定义独立安装)"))
             .addLabeledComponent("工具链方案:", toolchainTopRow)
@@ -203,15 +170,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
         }
     }
 
-    private fun selectedEnvMode(): ChipProbeEnvMode = when {
-        modeManualOnlyRadio.isSelected -> ChipProbeEnvMode.MANUAL_ONLY
-        modeDotEnvOnlyRadio.isSelected -> ChipProbeEnvMode.DOTENV_ONLY
-        modeDisabledRadio.isSelected -> ChipProbeEnvMode.DISABLED
-        else -> ChipProbeEnvMode.MANUAL_OVERRIDES_DOTENV
-    }
-
     private fun collectTableEnvs(): Map<String, String> {
-        stopTableEditing()
         val out = LinkedHashMap<String, String>()
         for (i in 0 until envTableModel.rowCount) {
             val k = (envTableModel.getValueAt(i, 0) as? String)?.trim().orEmpty()
@@ -221,14 +180,6 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
             }
         }
         return out
-    }
-
-    private fun updateModeComponentStates() {
-        val mode = selectedEnvMode()
-        val enabled = mode != ChipProbeEnvMode.DISABLED
-        dotEnvFileField.isEnabled = enabled && mode != ChipProbeEnvMode.MANUAL_ONLY
-        envTable.isEnabled = enabled && mode != ChipProbeEnvMode.DOTENV_ONLY
-        terminalGuideCheck.isEnabled = enabled
     }
 
     private fun updateToolchainComponentStates() {
@@ -265,9 +216,12 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
 
     override fun isModified(): Boolean {
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
-        if (selectedEnvMode() != envSvc.mode) return true
         if (dotEnvFileField.text.trim() != envSvc.dotEnvFilePath) return true
         if (terminalGuideCheck.isSelected != envSvc.showTerminalGuideNotice) return true
+        if (envTable.isEditing) {
+            val original = envTable.getValueAt(envTable.editingRow, envTable.editingColumn)
+            if (envTable.cellEditor.cellEditorValue != original) return true
+        }
         if (collectTableEnvs() != envSvc.manualEnvs) return true
 
         val tcSvc = ProbeRsToolchainSettings.getInstanceOrNull()
@@ -280,9 +234,9 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
     }
 
     override fun apply() {
+        stopTableEditing()
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
         envSvc.updateConfiguration(
-            mode = selectedEnvMode(),
             dotEnvFilePath = dotEnvFileField.text.trim(),
             manualEnvs = collectTableEnvs(),
             showTerminalGuideNotice = terminalGuideCheck.isSelected
@@ -297,12 +251,6 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
 
     override fun reset() {
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
-        when (envSvc.mode) {
-            ChipProbeEnvMode.MANUAL_OVERRIDES_DOTENV -> modeMergeRadio.isSelected = true
-            ChipProbeEnvMode.MANUAL_ONLY -> modeManualOnlyRadio.isSelected = true
-            ChipProbeEnvMode.DOTENV_ONLY -> modeDotEnvOnlyRadio.isSelected = true
-            ChipProbeEnvMode.DISABLED -> modeDisabledRadio.isSelected = true
-        }
         dotEnvFileField.text = envSvc.dotEnvFilePath
         terminalGuideCheck.isSelected = envSvc.showTerminalGuideNotice
 
@@ -311,7 +259,6 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
         for ((k, v) in envSvc.manualEnvs) {
             envTableModel.addRow(arrayOf(k, v))
         }
-        updateModeComponentStates()
 
         val tcSvc = ProbeRsToolchainSettings.getInstanceOrNull()
         toolchainModeCombo.selectedItem = tcSvc?.toolchainMode ?: ProbeRsToolchainMode.AUTO_OR_MANAGED

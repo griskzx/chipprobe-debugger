@@ -1,6 +1,7 @@
 package com.probers.debug.env
 
 import com.intellij.util.xmlb.XmlSerializer
+import org.jdom.Element
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -17,7 +18,7 @@ class ChipProbeProjectEnvServiceTest {
     @get:Rule val folder = TemporaryFolder()
 
     @Test
-    fun fileAndManualSourcesFollowTheSelectedMode() {
+    fun mergesProjectMemberExtraFileAndManualValuesInOrder() {
         val root = folder.newFolder("workspace")
         val member = root.resolve("app").apply { mkdir() }
         root.resolve(".env").writeText("ROOT=workspace\nMEMBER=workspace\nLEVEL=workspace\nPATH=/wrong")
@@ -25,17 +26,53 @@ class ChipProbeProjectEnvServiceTest {
         root.resolve("custom.env").writeText("LEVEL=custom\nFILE=custom\nPATH=/also-wrong")
         val env = ChipProbeEnvState(dotEnvFilePath = "custom.env", manualEnvs = mapOf("LEVEL" to "manual", "UI" to "1"))
         val files = mapOf("ROOT" to "workspace", "MEMBER" to "app", "LEVEL" to "custom", "FILE" to "custom")
-        assertEquals(files + env.manualEnvs, env.overlay(root, member))
-        assertEquals(files, env.copy(mode = ChipProbeEnvMode.DOTENV_ONLY).overlay(root, member))
-        assertEquals("workspace", env.copy(mode = ChipProbeEnvMode.DOTENV_ONLY, dotEnvFilePath = ".env")
-            .overlay(root, member)["LEVEL"])
-        assertEquals(env.manualEnvs, env.copy(mode = ChipProbeEnvMode.MANUAL_ONLY).overlay(root, member))
-        assertTrue(env.copy(mode = ChipProbeEnvMode.DISABLED).overlay(root, member).isEmpty())
-        assertEquals("/my-tools", env.copy(manualEnvs = mapOf("PATH" to "/my-tools")).overlay(root, member)["PATH"])
+        fun resolve(state: ChipProbeEnvState): Map<String, String> = state.overlay(state.envFiles(root, member))
+        assertEquals(files + env.manualEnvs, resolve(env))
+        assertEquals(files, resolve(env.copy(manualEnvs = emptyMap())))
+        for (invalid in listOf("missing.env", "invalid\u0000path")) {
+            assertEquals(mapOf("ROOT" to "workspace", "MEMBER" to "app") + env.manualEnvs, resolve(env.copy(dotEnvFilePath = invalid)))
+        }
+        assertEquals("workspace", resolve(env.copy(dotEnvFilePath = ".env", manualEnvs = emptyMap()))["LEVEL"])
+        assertEquals("/my-tools", resolve(env.copy(manualEnvs = mapOf("PATH" to "/my-tools")))["PATH"])
 
         root.resolve(".env").writeText("CHANGED=1")
-        assertEquals("1", env.overlay(root, member)["CHANGED"])
-        assertFalse(env.overlay(root, member).containsKey("ROOT"))
+        assertEquals("1", resolve(env)["CHANGED"])
+        assertFalse(resolve(env).containsKey("ROOT"))
+    }
+
+    @Test
+    fun discoversWorkspaceDotEnvWhenTheIdeOpensAMember() {
+        val workspace = folder.newFolder("workspace")
+        val member = workspace.resolve("app").apply { mkdir() }
+        workspace.resolve("Cargo.toml").writeText("[workspace]\nmembers = ['app']")
+        member.resolve("Cargo.toml").writeText("[package]\nname = 'app'")
+        workspace.resolve(".env").writeText("SHARED=workspace\nOVERRIDE=workspace")
+        member.resolve(".env").writeText("OVERRIDE=member")
+        member.resolve("extra.env").writeText("EXTRA=relative-to-ide-project")
+        val state = ChipProbeEnvState(dotEnvFilePath = "extra.env")
+        val env = state.overlay(state.envFiles(member, null))
+        assertEquals(mapOf("SHARED" to "workspace", "OVERRIDE" to "member", "EXTRA" to "relative-to-ide-project"), env)
+    }
+
+    @Test
+    fun readsLegacyModeXmlWithoutDisablingEitherEnvironmentSource() {
+        val root = folder.newFolder("migrated")
+        root.resolve(".env").writeText("DOTENV=on\nPRIORITY=file")
+        val oldConfig = ChipProbeEnvState(
+            manualEnvs = mapOf("MANUAL" to "on", "PRIORITY" to "manual"),
+            showTerminalGuideNotice = false,
+            managedKeysByTarget = mapOf("terminal" to listOf("PRIORITY")),
+            backedUpValuesByTarget = mapOf("terminal" to mapOf("PRIORITY" to "original"))
+        )
+        for (mode in listOf("MANUAL_ONLY", "DOTENV_ONLY", "DISABLED", "MANUAL_OVERRIDES_DOTENV")) {
+            val xml = XmlSerializer.serialize(oldConfig).apply {
+                setAttribute("mode", mode)
+                addContent(Element("option").setAttribute("name", "mode").setAttribute("value", mode))
+            }
+            val state = XmlSerializer.deserialize(xml, ChipProbeEnvState::class.java)
+            assertEquals(oldConfig, state)
+            assertEquals(mapOf("DOTENV" to "on") + oldConfig.manualEnvs, state.overlay(state.envFiles(root, null)))
+        }
     }
 
     @Test
@@ -74,9 +111,14 @@ class ChipProbeProjectEnvServiceTest {
         val root = folder.newFolder("quoted project")
         val secret = "do not show ' apostrophe\n\$(touch BAD) `touch BAD` \";echo should-not-run"
         val vars = mapOf("BUS_TAP_SK" to secret, "app.with.dots" to "IDE only")
-        val guide = writeTerminalGuide(root, vars, ChipProbeEnvMode.MANUAL_ONLY)
+        val guide = writeTerminalGuide(root, vars)
         val markdown = guide.readText()
         assertTrue(markdown.contains("BUS_TAP_SK"))
+        assertTrue(markdown.contains("插件手动输入 > 工程 .env 文件 > 系统/IDE 原有环境（无损追加）"))
+        assertTrue(markdown.contains("echo \$BUS_TAP_HOST"))
+        assertTrue(markdown.contains("echo \$PATH"))
+        assertTrue(markdown.contains("新建标签页"))
+        assertTrue(markdown.contains(". ./.idea/chipprobe/chipprobe-env.sh"))
         assertFalse(markdown.contains("apostrophe"))
         val script = guide.resolveSibling("chipprobe-env.sh")
         assertFalse(script.readText().contains("app.with.dots"))
@@ -90,7 +132,7 @@ class ChipProbeProjectEnvServiceTest {
             assertEquals(0, process.waitFor())
             assertFalse(root.resolve("BAD").exists())
         }
-        writeTerminalGuide(root, emptyMap(), ChipProbeEnvMode.DISABLED)
+        writeTerminalGuide(root, emptyMap())
         assertFalse(script.readText().contains("BUS_TAP_SK"))
         assertFalse(guide.readText().contains("BUS_TAP_SK"))
     }
@@ -99,12 +141,12 @@ class ChipProbeProjectEnvServiceTest {
     fun neverWritesSecretsThroughExistingSymlinks() {
         assumeTrue(File.separatorChar == '/')
         val root = folder.newFolder("project")
-        val guide = writeTerminalGuide(root, emptyMap(), ChipProbeEnvMode.MANUAL_ONLY)
+        val guide = writeTerminalGuide(root, emptyMap())
         val script = guide.resolveSibling("chipprobe-env.sh").toPath()
         val outside = folder.newFile("unrelated").apply { writeText("keep this") }.toPath()
         Files.delete(script)
         Files.createSymbolicLink(script, outside)
-        writeTerminalGuide(root, mapOf("SECRET" to "test"), ChipProbeEnvMode.MANUAL_ONLY)
+        writeTerminalGuide(root, mapOf("SECRET" to "test"))
         assertFalse(Files.isSymbolicLink(script))
         assertEquals("keep this", Files.readString(outside))
     }

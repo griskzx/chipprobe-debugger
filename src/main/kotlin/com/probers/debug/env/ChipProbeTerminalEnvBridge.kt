@@ -83,9 +83,7 @@ internal class ChipProbeTerminalSessions(private val project: Project) : Disposa
     private fun onSession(session: Any) {
         if (!seen.add(session)) return
         service.refresh { guide ->
-            if (!project.isDisposed && !noticeShown && service.showTerminalGuideNotice &&
-                service.mode != ChipProbeEnvMode.DISABLED
-            ) {
+            if (!project.isDisposed && !noticeShown && service.showTerminalGuideNotice) {
                 noticeShown = true
                 showGuideNotification(guide)
             }
@@ -98,12 +96,28 @@ internal class ChipProbeTerminalSessions(private val project: Project) : Disposa
     }
 
     private fun showGuideNotification(guide: File) {
+        val keys = service.managedKeysForTarget("terminal")
+        val shellName = Regex("[A-Za-z_][A-Za-z0-9_]*")
+        val example = keys.firstOrNull { it == "BUS_TAP_HOST" }
+            ?: keys.firstOrNull { !it.equals("PATH", ignoreCase = true) && shellName.matches(it) }
+        val message = if (keys.isEmpty()) {
+            "当前已同步 0 项环境变量。可在工程 .env 文件或 ChipProbe 设置中添加变量。"
+        } else {
+            val verify = if (example == null) "可用 env 查看。" else "可用 echo \$$example 验证。"
+            "已为新终端同步 ${keys.size} 项环境变量。$verify 已打开的终端请新建标签页，或在工程根目录执行 . ./.idea/chipprobe/chipprobe-env.sh。"
+        }
         NotificationGroupManager.getInstance().getNotificationGroup("probe-rs.notifications")
             .createNotification(
-                "ChipProbe 终端环境已对齐",
-                "已将插件与 .env 环境变量同步至当前终端，并生成终端环境使用说明文件。",
+                "ChipProbe 终端环境",
+                message,
                 NotificationType.INFORMATION
             )
+            .addAction(NotificationAction.createSimpleExpiring("新建终端标签页") {
+                if (!project.isDisposed) {
+                    val manager = TerminalToolWindowManager.getInstance(project)
+                    manager.createNewSession(manager.terminalRunner)
+                }
+            })
             .addAction(NotificationAction.createSimpleExpiring("查看终端环境说明") {
                 if (!project.isDisposed) {
                     val file = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(guide)

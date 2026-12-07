@@ -2,7 +2,9 @@ package com.probers.debug.env
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.RoamingType
 import com.intellij.openapi.components.Service
@@ -18,10 +20,13 @@ import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileMoveEvent
 import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.project.CargoEmbeddedDetector
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
@@ -36,10 +41,6 @@ import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.CancellationException
 
-enum class ChipProbeEnvMode {
-    MANUAL_OVERRIDES_DOTENV, MANUAL_ONLY, DOTENV_ONLY, DISABLED
-}
-
 interface ChipProbeEnvSyncTarget {
     val targetId: String
 
@@ -53,30 +54,39 @@ interface ChipProbeEnvSyncTarget {
 
 @JvmSuppressWildcards
 data class ChipProbeEnvState(
-    var mode: ChipProbeEnvMode = ChipProbeEnvMode.MANUAL_OVERRIDES_DOTENV,
     var dotEnvFilePath: String = "",
     var manualEnvs: Map<String, String> = emptyMap(),
     var showTerminalGuideNotice: Boolean = true,
     var managedKeysByTarget: Map<String, List<String>> = emptyMap(),
     var backedUpValuesByTarget: Map<String, Map<String, String>> = emptyMap()
 ) {
-    internal fun configuredFile(root: File?): File? =
-        dotEnvFilePath.trim().takeIf { it.isNotEmpty() }?.let {
-            val file = File(it)
-            if (file.isAbsolute) file else root?.resolve(it)
+    internal fun envFiles(root: File?, packageDir: File?): List<File> {
+        val projectDir = root?.normalizedPath()
+        val member = packageDir?.normalizedPath() ?: projectDir
+        val workspace = member?.let(CargoEmbeddedDetector::workspaceRootFor)
+        // The IDE can open a workspace, a directory containing it, or an individual member.
+        val roots = if (workspace != null && projectDir?.startsWith(workspace) == true) {
+            listOfNotNull(workspace, projectDir, member)
+        } else listOfNotNull(projectDir, workspace, member)
+        val extra = dotEnvFilePath.trim().takeIf(String::isNotEmpty)?.let(::File)?.let { file ->
+            (if (file.isAbsolute) file else projectDir?.toFile()?.resolve(file))?.normalizedPath()
         }
-
-    internal fun overlay(root: File?, packageDir: File?): Map<String, String> {
-        if (mode == ChipProbeEnvMode.DISABLED) return emptyMap()
-        val env = linkedMapOf<String, String>()
-        if (mode != ChipProbeEnvMode.MANUAL_ONLY) {
-            val defaults = listOfNotNull(root?.resolve(".env"), packageDir?.resolve(".env")).distinct()
-            val files = (defaults + listOfNotNull(configuredFile(root))).map { it.absolutePath }
-            env.putAll(ProbeRsCliService.loadEnvFiles(files).filterKeys { !it.equals("PATH", ignoreCase = true) })
-        }
-        if (mode != ChipProbeEnvMode.DOTENV_ONLY) env.putAll(manualEnvs)
-        return env.filter { (key, value) -> key.isNotEmpty() && '=' !in key && '\u0000' !in key && '\u0000' !in value }
+        return (roots.distinct().map { it.resolve(".env") } + listOfNotNull(extra)).map(Path::toFile)
     }
+
+    internal fun overlay(files: List<File>): Map<String, String> {
+        val fromFiles = ProbeRsCliService.loadEnvFiles(files.map { it.absolutePath })
+            .filterKeys { !it.equals("PATH", ignoreCase = true) }
+        return (fromFiles + manualEnvs).filter { (key, value) ->
+            key.isNotEmpty() && '=' !in key && '\u0000' !in key && '\u0000' !in value
+        }
+    }
+}
+
+private fun File.normalizedPath(): Path? = try {
+    toPath().toAbsolutePath().normalize()
+} catch (_: InvalidPathException) {
+    null
 }
 
 private val SHELL_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
@@ -119,32 +129,34 @@ class ChipProbeProjectEnvService(
     @Volatile private var settings = ChipProbeEnvState()
     private data class RefreshRequest(val revision: Long, val modality: ModalityState)
     private val refreshRequests = Channel<RefreshRequest>(Channel.CONFLATED)
+    private val guideRequests = Channel<Pair<RefreshRequest, Map<String, String>>>(Channel.CONFLATED)
+    private val firstSync = CompletableDeferred<Unit>()
     private val guideCallbacks = mutableListOf<(File) -> Unit>()
+    @Volatile private var watchedFiles: Set<Path> = emptySet()
     @Volatile private var revision = 0L
     @Volatile private var disposed = false
 
     private val root: File? get() = project.basePath?.let(::File)
     val guideFile: File? get() = root?.resolve(".idea/chipprobe/terminal-env-guide.md")
-    val mode: ChipProbeEnvMode get() = settings.mode
     val dotEnvFilePath: String get() = settings.dotEnvFilePath
     val manualEnvs: Map<String, String> get() = settings.manualEnvs.toMap()
     val showTerminalGuideNotice: Boolean get() = settings.showTerminalGuideNotice
 
     init {
         scope.launch(Dispatchers.IO) {
-            for (request in refreshRequests) {
-                val snapshot = settings
-                val env = snapshot.overlay(root, null)
-                if (request.revision != revision || disposed) continue
+            for (request in refreshRequests) syncEnvironment(request)
+        }
+        scope.launch(Dispatchers.IO) {
+            for ((request, env) in guideRequests) {
+                if (!isCurrent(request)) continue
                 val guide = try {
-                    root?.let { writeTerminalGuide(it, env, snapshot.mode) }
+                    root?.let { writeTerminalGuide(it, env) }
                 } catch (_: IOException) {
                     log.warn("Could not write the ChipProbe terminal environment guide")
                     null
                 }
                 ApplicationManager.getApplication().invokeLater({
-                    if (disposed || project.isDisposed || request.revision != revision) return@invokeLater
-                    syncTargets(env)
+                    if (!isCurrent(request)) return@invokeLater
                     val callbacks = synchronized(this@ChipProbeProjectEnvService) {
                         if (request.revision == revision) guideCallbacks.toList().also { guideCallbacks.clear() } else emptyList()
                     }
@@ -152,6 +164,37 @@ class ChipProbeProjectEnvService(
                 }, request.modality)
             }
         }
+    }
+
+    private fun isCurrent(request: RefreshRequest): Boolean =
+        !disposed && !project.isDisposed && request.revision == revision
+
+    /** Read files on IO, then apply settings before any guide or notification work. */
+    private suspend fun syncEnvironment(request: RefreshRequest) {
+        if (!isCurrent(request)) return
+        val snapshot = settings
+        val files = snapshot.envFiles(root, null)
+        synchronized(this) {
+            if (!isCurrent(request)) return
+            watchedFiles = files.mapTo(mutableSetOf(), File::toPath)
+        }
+        val env = snapshot.overlay(files)
+        withContext(Dispatchers.EDT + request.modality.asContextElement()) {
+            if (!isCurrent(request)) return@withContext
+            syncTargets(env)
+            firstSync.complete(Unit)
+            guideRequests.trySend(request to env)
+        }
+    }
+
+    internal suspend fun syncAtStartup() {
+        val request = synchronized(this) {
+            if (disposed || firstSync.isCompleted) return
+            newRefreshRequest()
+        }
+        withContext(Dispatchers.IO) { syncEnvironment(request) }
+        // Opening a terminal concurrently can supersede this read. Wait for the winning sync.
+        firstSync.await()
     }
 
     override fun getState(): ChipProbeEnvState = settings.copy()
@@ -162,20 +205,23 @@ class ChipProbeProjectEnvService(
         refresh()
     }
 
-    fun isIgnoringDotEnv(): Boolean = mode == ChipProbeEnvMode.MANUAL_ONLY
+    fun isIgnoringDotEnv(): Boolean = false
 
-    fun resolveIdeOverlay(workspaceRoot: File? = null, packageDir: File? = null): Map<String, String> =
-        settings.overlay(workspaceRoot ?: root, packageDir)
+    fun managedKeysForTarget(targetId: String): List<String> = settings.managedKeysByTarget[targetId].orEmpty().toList()
+
+    fun resolveIdeOverlay(workspaceRoot: File? = null, packageDir: File? = null): Map<String, String> {
+        val snapshot = settings
+        return snapshot.overlay(snapshot.envFiles(workspaceRoot ?: root, packageDir))
+    }
 
     @Synchronized
     fun updateConfiguration(
-        mode: ChipProbeEnvMode,
         dotEnvFilePath: String,
         manualEnvs: Map<String, String>,
         showTerminalGuideNotice: Boolean = this.showTerminalGuideNotice
     ) {
         settings = settings.copy(
-            mode = mode, dotEnvFilePath = dotEnvFilePath, manualEnvs = manualEnvs.toMap(),
+            dotEnvFilePath = dotEnvFilePath, manualEnvs = manualEnvs.toMap(),
             showTerminalGuideNotice = showTerminalGuideNotice
         )
         refresh()
@@ -186,15 +232,15 @@ class ChipProbeProjectEnvService(
     fun refresh(onReady: ((File) -> Unit)? = null) {
         if (disposed) return
         if (onReady != null) guideCallbacks.add(onReady)
-        refreshRequests.trySend(RefreshRequest(++revision, ModalityState.defaultModalityState()))
+        refreshRequests.trySend(newRefreshRequest())
     }
 
+    private fun newRefreshRequest(): RefreshRequest = RefreshRequest(++revision, ModalityState.defaultModalityState())
+
     internal fun filesChanged(events: List<VFileEvent>) {
-        val snapshot = settings
-        if (snapshot.mode == ChipProbeEnvMode.MANUAL_ONLY || snapshot.mode == ChipProbeEnvMode.DISABLED) return
         val projectRoot = root ?: return
-        val configured = snapshot.configuredFile(projectRoot)
-        if (events.any { it.affectsEnvironment(projectRoot, configured) }) refresh()
+        val paths = watchedFiles
+        if (events.any { it.affectsEnvironment(projectRoot, paths) }) refresh()
     }
 
     private fun syncTargets(env: Map<String, String>) {
@@ -232,16 +278,18 @@ class ChipProbeProjectEnvService(
         disposed = true
         guideCallbacks.clear()
         refreshRequests.close()
+        guideRequests.close()
+        firstSync.cancel()
     }
 }
 
-private fun VFileEvent.affectsEnvironment(projectRoot: File, configured: File?): Boolean {
+private fun VFileEvent.affectsEnvironment(projectRoot: File, watchedFiles: Set<Path>): Boolean {
     fun watches(path: String): Boolean {
-        if (!path.endsWith("/.env") && !path.substringAfterLast('/').equals(configured?.name, ignoreCase = true)) return false
+        if (!path.endsWith("/.env") && watchedFiles.none { path.substringAfterLast('/').equals(it.fileName.toString(), ignoreCase = true) }) return false
         return try {
             val changed = Path.of(path).normalize()
             (changed.fileName?.toString() == ".env" && changed.startsWith(projectRoot.toPath().normalize())) ||
-                (configured != null && changed == configured.toPath().normalize())
+                changed in watchedFiles
         } catch (_: InvalidPathException) {
             false
         }
@@ -255,7 +303,7 @@ private fun VFileEvent.affectsEnvironment(projectRoot: File, configured: File?):
 
 class ChipProbeEnvStartupActivity : ProjectActivity {
     override suspend fun execute(project: Project) {
-        project.getService(ChipProbeProjectEnvService::class.java).refresh()
+        project.getService(ChipProbeProjectEnvService::class.java).syncAtStartup()
     }
 }
 
@@ -266,7 +314,7 @@ class ChipProbeEnvFileListener(private val project: Project) : BulkFileListener 
     }
 }
 
-internal fun writeTerminalGuide(projectRoot: File, env: Map<String, String>, mode: ChipProbeEnvMode): File {
+internal fun writeTerminalGuide(projectRoot: File, env: Map<String, String>): File {
     var directory = projectRoot.toPath()
     for (name in listOf(".idea", "chipprobe")) {
         directory = directory.resolve(name)
@@ -283,38 +331,28 @@ internal fun writeTerminalGuide(projectRoot: File, env: Map<String, String>, mod
             append("export ").append(key).append("='").append(value.replace("'", "'\\''")).appendLine("'")
         }
     }
-    val modeSummary = when (mode) {
-        ChipProbeEnvMode.MANUAL_OVERRIDES_DOTENV -> "合并使用（插件手动输入 > .env 文件）"
-        ChipProbeEnvMode.MANUAL_ONLY -> "仅使用插件手动输入（.env 文件已忽略）"
-        ChipProbeEnvMode.DOTENV_ONLY -> "仅使用 .env 文件"
-        ChipProbeEnvMode.DISABLED -> "已关闭全局环境变量同步"
-    }
     val guide = buildString {
         appendLine("# ChipProbe 终端与 IDE 环境变量说明")
         appendLine()
-        appendLine("- **当前生效模式**: $modeSummary")
+        appendLine("插件手动输入 > 工程 .env 文件 > 系统/IDE 原有环境（无损追加）")
         appendLine()
-        if (mode == ChipProbeEnvMode.DISABLED) {
-            appendLine("当前已关闭 IDE 全局环境变量同步。可在 `设置 (Settings) -> 工具 (Tools) -> ChipProbe Debugger` 中重新开启。")
-        } else {
-            appendLine("## 1. 环境变量统一与覆盖规则")
-            appendLine("- 新打开的 **IDE 终端 (Terminal)**、**Rust 工程构建**、**External Linters (check/clippy)**、**Rustfmt** 与 **ChipProbe 编译/调试** 均已自动追加以下环境变量，原有系统与 IDE 变量保持不变。")
-            appendLine("- **在当前终端临时修改变量**: 直接在终端手动输入 `export 变量名=\"新值\"` 即可覆盖当前会话中的值。")
-            appendLine("- **在已打开的终端热重载最新 `.env` / 插件配置**: 在工程根目录执行以下命令即可立即生效：")
-            appendLine()
-            appendLine("```sh")
-            appendLine(". ./.idea/chipprobe/chipprobe-env.sh")
-            appendLine("```")
-            appendLine()
-            appendLine("- **切换策略**: 可在 `Settings -> Tools -> ChipProbe Debugger` 中随时切换「手动输入 > .env」、「仅手动输入（.env 无效）」或「仅使用 .env 文件」。")
-            appendLine()
-            appendLine("## 2. 当前已同步的变量名列表（出于安全考虑隐藏具体值）")
-            appendLine()
-            if (env.isEmpty()) appendLine("当前暂无已配置的环境变量（可在工程根目录创建 `.env` 或在插件设置中手动添加）。")
-            else {
-                for (key in entries.keys) append("- `").append(key).appendLine("`")
-                if (entries.size < env.size) appendLine("- 另有部分变量名不符合 POSIX Shell 标识符规范，仅对 IDE 进程生效。")
-            }
+        appendLine("变量会追加到 IDE 终端、Cargo、Rust Check/Fmt 和 ChipProbe。官方 Cargo 运行配置显式填写的变量优先。")
+        appendLine("在终端中输入 `env` 或 `echo \$变量名`（例如 `echo \$BUS_TAP_HOST`）即可查看已注入的变量；注意 `echo \$PATH` 仅显示可执行程序搜索路径。")
+        appendLine()
+        appendLine("若终端标签页在修改前已打开，请点击终端工具栏 **+** 新建标签页，或在当前 POSIX 终端的工程根目录执行以下命令立即加载新增或更新的变量。")
+        appendLine()
+        appendLine("```sh")
+        appendLine(". ./.idea/chipprobe/chipprobe-env.sh")
+        appendLine("```")
+        appendLine()
+        appendLine("移除变量后，请新建标签页以使用恢复后的环境。")
+        appendLine()
+        appendLine("## 当前同步的变量名")
+        appendLine()
+        if (env.isEmpty()) appendLine("可在工程根目录创建 `.env` 或在 ChipProbe 设置中手动添加环境变量。")
+        else {
+            for (key in entries.keys) append("- `").append(key).appendLine("`")
+            if (entries.size < env.size) appendLine("部分变量名不符合 POSIX Shell 标识符规范，仅对 IDE 进程生效。")
         }
     }
     writePrivateFile(directory.resolve("chipprobe-env.sh"), script)

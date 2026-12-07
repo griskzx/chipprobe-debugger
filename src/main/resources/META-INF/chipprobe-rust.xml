@@ -1,4 +1,11 @@
 <idea-plugin>
+    <extensions defaultExtensionNs="org.rust">
+        <runConfigurationExtension implementation="com.probers.debug.env.ChipProbeCargoRunEnvExtension"/>
+    </extensions>
+    <extensions defaultExtensionNs="com.intellij">
+        <projectService serviceInterface="com.probers.debug.run.ProbeRsTestContext"
+                        serviceImplementation="com.probers.debug.run.ProbeRsRustTestContext"/>
+    </extensions>
     <extensions defaultExtensionNs="io.github.griskzx.chipprobe">
         <envSyncTarget implementation="com.probers.debug.env.ChipProbeRustEnvBridge"/>
         <envSyncTarget implementation="com.probers.debug.env.ChipProbeExternalLinterEnvBridge"/>

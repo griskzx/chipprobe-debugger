@@ -55,8 +55,8 @@
         <executionTargetProvider implementation="com.probers.debug.run.ProbeRsBuildProfileExecutionTargetProvider"/>
         <projectTaskRunner implementation="com.probers.debug.run.ProbeRsProjectTaskRunner" order="first"/>
         <programRunner implementation="com.probers.debug.run.ProbeRsProgramRunner"/>
+        <postStartupActivity implementation="com.probers.debug.env.ChipProbeEnvStartupActivity" order="first"/>
         <postStartupActivity implementation="com.probers.debug.run.ProbeRsAutoSetupActivity"/>
-        <postStartupActivity implementation="com.probers.debug.env.ChipProbeEnvStartupActivity"/>
 
         <projectConfigurable parentId="tools"
                              instance="com.probers.debug.ui.ChipProbeSettingsConfigurable"

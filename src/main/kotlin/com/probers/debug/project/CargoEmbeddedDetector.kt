@@ -92,14 +92,16 @@ object CargoEmbeddedDetector {
     internal fun isPackageDirectory(dir: Path): Boolean =
         tables(dir.resolve("Cargo.toml")).value("package", "name") != null
 
+    internal fun workspaceRootFor(dir: Path): Path? =
+        owningWorkspace(dir.toAbsolutePath().normalize())?.root
+
     internal fun binaryForSource(dir: Path, source: Path): String? {
         val base = dir.toAbsolutePath().normalize()
         val file = base.resolve(source).normalize()
         val manifest = tables(base.resolve("Cargo.toml"))
         val bins = binaries(base, manifest)
+        if (file == base.resolve("Cargo.toml")) return defaultBinary(manifest, bins.keys)
         return bins.entries.firstOrNull { it.value == file }?.key
-            ?: defaultBinary(manifest, bins.keys)
-            ?: manifest.value("package", "name")
     }
 
     private data class Workspace(val root: Path, val members: List<Path>)
