@@ -360,10 +360,21 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         }
     }
 
-    private fun currentSelectedProbeRsConfig(): ProbeRsRunConfiguration? =
-        RunManager.getInstance(project).selectedConfiguration?.configuration as? ProbeRsRunConfiguration
+    private fun toolConfigurationSnapshot(
+        target: Pair<EmbeddedCargoProject, String>? = null,
+        useSelected: Boolean = true
+    ): ProbeRsRunConfiguration? {
+        val matching = target?.let { (proj, bin) -> findMatchingRunConfiguration(proj, bin) }
+        val cfg = matching ?: if (useSelected) {
+            RunManager.getInstance(project).selectedConfiguration?.configuration as? ProbeRsRunConfiguration
+        } else null
+        return cfg?.clone() as? ProbeRsRunConfiguration
+    }
 
-    private fun resolveToolContext(matchingCfg: ProbeRsRunConfiguration? = currentSelectedProbeRsConfig()): ToolEnvironmentContext {
+    private fun resolveToolContext(
+        matchingCfg: ProbeRsRunConfiguration?,
+        target: EmbeddedCargoProject? = null
+    ): ToolEnvironmentContext {
         if (matchingCfg != null) {
             val workDir = matchingCfg.workingDirectory.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isDirectory }
                 ?: project.basePath?.let(::File)
@@ -376,15 +387,22 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
             )
             return ToolEnvironmentContext(exe, env, matchingCfg.envData.isPassParentEnvs, workDir)
         }
-        val baseDir = project.basePath?.let(::File)
-        val env = ProbeRsCliService.buildEffectiveEnvironment(passParentEnvs = true)
-        val exe = ProbeRsCliService.resolveExecutable("probe-rs", env, true, baseDir)
-        return ToolEnvironmentContext(exe, env, true, baseDir)
+        val projectDir = project.basePath?.let(::File)
+        val workDir = target?.projectDir?.let(::File) ?: projectDir
+        val env = ProbeRsCliService.resolveProjectEnvironment(
+            baseDir = workDir,
+            projectDir = target?.workspaceRoot?.let(::File) ?: projectDir,
+            binaryName = target?.defaultBinary.orEmpty()
+        )
+        val exe = ProbeRsCliService.resolveExecutable("probe-rs", env, true, workDir)
+        return ToolEnvironmentContext(exe, env, true, workDir)
     }
 
     private fun refreshAll() {
-        val toolCtx = resolveToolContext()
+        val configuration = toolConfigurationSnapshot()
+        val target = (resolveSelectedTarget() ?: fallbackDefaultTarget())?.first
         Thread({
+            val toolCtx = resolveToolContext(configuration, target)
             val probes = ProbeRsCliService.scanProbes(
                 probeRsExecutable = toolCtx.probeRsExecutable,
                 customEnv = toolCtx.env,
@@ -505,7 +523,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
     }
 
     private fun runFlashDownloadInConsole(proj: EmbeddedCargoProject, bin: String) {
-        val matchingCfg = findMatchingRunConfiguration(proj, bin)
+        val matchingCfg = toolConfigurationSnapshot(proj to bin, useSelected = false)
         val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: proj.chip ?: run {
             Messages.showWarningDialog(project, "工程 ${proj.name} 未指定芯片型号 (--chip)，请先在运行配置中选择目标芯片。", "无法烧录")
             return
@@ -518,14 +536,8 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         val releaseBuild = matchingCfg?.cargoReleaseBuild ?: false
         val extraArgs = matchingCfg?.cargoExtraArgs.orEmpty()
         val explicitProgramBinary = matchingCfg?.programBinary?.takeIf { it.isNotBlank() }
-        val toolCtx = resolveToolContext(matchingCfg)
-        val effectiveEnv = if (matchingCfg != null) {
-            toolCtx.env
-        } else {
-            ProbeRsCliService.mergeConfiguredEnvironment(cargoDefaults = proj.cargoEnv, passParentEnvs = true, baseDir = File(workDirStr))
-        }
-
         Thread({
+            val toolCtx = resolveToolContext(matchingCfg, proj)
             var builtExe: String? = null
             if (explicitProgramBinary == null) {
                 val buildRes = ProbeRsCargoBuildRunner.runCargoBuild(
@@ -537,7 +549,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                         cargoTargetTriple = targetTriple,
                         cargoReleaseBuild = releaseBuild,
                         cargoExtraArgs = extraArgs,
-                        effectiveEnv = effectiveEnv,
+                        effectiveEnv = toolCtx.env,
                         passParentEnvs = toolCtx.passParentEnvs
                     )
                 )
@@ -560,31 +572,24 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                     }
                 }
 
-            val resolvedProbeExe = ProbeRsCliService.resolveExecutable(
-                toolCtx.probeRsExecutable,
-                effectiveEnv,
-                toolCtx.passParentEnvs,
-                File(workDirStr)
-            )
             val args = buildList {
-                add(resolvedProbeExe); add("download"); add("--chip"); add(chip); add("--verify")
+                add("download"); add("--chip"); add(chip); add("--verify")
                 capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
                 add(elfPath)
             }
-            runColoredCliInRunToolWindow("Flash: $bin ($chip)", args, File(workDirStr), effectiveEnv)
+            runColoredCliInRunToolWindow("Flash: $bin ($chip)", args) { toolCtx }
         }, "probe-rs-flash-task").apply { isDaemon = true; start() }
     }
 
     private fun runHardwareReset() {
         val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
-        val matchingCfg = sel?.let { findMatchingRunConfiguration(it.first, it.second) } ?: currentSelectedProbeRsConfig()
+        val matchingCfg = toolConfigurationSnapshot(sel)
         val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: sel?.first?.chip
         val capturedProbe = pinnedProbeSelector
             ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
             ?: activeProbeSelector()
-        val toolCtx = resolveToolContext(matchingCfg)
-
         Thread({
+            val toolCtx = resolveToolContext(matchingCfg, sel?.first)
             val cmdArgs = buildList {
                 add(toolCtx.probeRsExecutable); add("reset")
                 if (!chip.isNullOrBlank()) { add("--chip"); add(chip) }
@@ -609,7 +614,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
 
     private fun runChipEraseInConsole() {
         val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
-        val matchingCfg = sel?.let { findMatchingRunConfiguration(it.first, it.second) } ?: currentSelectedProbeRsConfig()
+        val matchingCfg = toolConfigurationSnapshot(sel)
         val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: sel?.first?.chip ?: run {
             Messages.showWarningDialog(project, "请先在列表中选中含芯片型号的嵌入式目标或在运行配置中指定芯片", "提示")
             return
@@ -617,8 +622,6 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         val capturedProbe = pinnedProbeSelector
             ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
             ?: activeProbeSelector()
-        val toolCtx = resolveToolContext(matchingCfg)
-
         val ok = Messages.showYesNoDialog(
             project,
             "确定要全片擦除目标芯片 $chip 的全部 Flash 存储器吗？",
@@ -627,39 +630,38 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         )
         if (ok != Messages.YES) return
         val args = buildList {
-            add(toolCtx.probeRsExecutable); add("erase"); add("--chip"); add(chip)
+            add("erase"); add("--chip"); add(chip)
             capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
         }
-        runColoredCliInRunToolWindow("Erase: $chip", args, toolCtx.workDir, toolCtx.env)
+        runColoredCliInRunToolWindow("Erase: $chip", args) { resolveToolContext(matchingCfg, sel?.first) }
     }
 
     private fun runProbeInfoInConsole() {
         val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
-        val matchingCfg = sel?.let { findMatchingRunConfiguration(it.first, it.second) } ?: currentSelectedProbeRsConfig()
+        val matchingCfg = toolConfigurationSnapshot(sel)
         val capturedProbe = pinnedProbeSelector
             ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
             ?: activeProbeSelector()
-        val toolCtx = resolveToolContext(matchingCfg)
-
         val args = buildList {
-            add(toolCtx.probeRsExecutable); add("info"); add("--verbose"); add("--protocol"); add("swd")
+            add("info"); add("--verbose"); add("--protocol"); add("swd")
             capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
         }
-        runColoredCliInRunToolWindow("probe-rs SWD Info", args, toolCtx.workDir, toolCtx.env)
+        runColoredCliInRunToolWindow("probe-rs SWD Info", args) { resolveToolContext(matchingCfg, sel?.first) }
     }
 
     private fun runColoredCliInRunToolWindow(
         tabTitle: String,
         args: List<String>,
-        workDir: File?,
-        effectiveEnv: Map<String, String>
+        context: () -> ToolEnvironmentContext
     ) {
         Thread({
             try {
-                val cmd = GeneralCommandLine(args)
+                val toolCtx = context()
+                val workDir = toolCtx.workDir
+                val cmd = GeneralCommandLine(listOf(toolCtx.probeRsExecutable) + args)
                     .withCharset(StandardCharsets.UTF_8)
                     .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.NONE)
-                cmd.environment.putAll(effectiveEnv)
+                cmd.environment.putAll(toolCtx.env)
                 cmd.withEnvironment("CLICOLOR_FORCE", "1")
                 if (workDir != null && workDir.isDirectory) {
                     cmd.withWorkDirectory(workDir)

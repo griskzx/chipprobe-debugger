@@ -52,9 +52,24 @@ object CargoEmbeddedDetector {
         val workspace = owningWorkspace(base)
         val candidates = if (workspace != null && base == workspace.root) workspace.members
             else listOf(base) + workspace?.members.orEmpty()
-        return candidates.distinct().firstOrNull { dir ->
+        return binaryOwner(candidates.distinct(), binaryName)
+    }
+
+    private fun binaryOwner(candidates: List<Path>, binaryName: String): Path? =
+        candidates.firstOrNull { dir ->
             binaryName in binaries(dir, tables(dir.resolve("Cargo.toml"))).keys
         }
+
+    internal data class CargoEnvironment(val workspaceRoot: Path?, val packageDir: Path, val defaults: Map<String, String>)
+
+    internal fun environmentForBinary(baseDir: Path, binaryName: String): CargoEnvironment {
+        val base = baseDir.toAbsolutePath().normalize()
+        val workspace = owningWorkspace(base)
+        val member = if (workspace != null && base == workspace.root && binaryName.isNotBlank()) {
+            binaryOwner(workspace.members, binaryName) ?: base
+        } else base
+        val defaults = cargoEnvironment(cargoConfig(configDirectories(member, workspace)))
+        return CargoEnvironment(workspace?.root, member, defaults)
     }
 
     internal fun isPackageDirectory(dir: Path): Boolean =
@@ -154,9 +169,7 @@ object CargoEmbeddedDetector {
             ?: embed.firstOrNull { it.table == "default.general" && it.key == "chip" }?.raw?.let(::string)
             ?: embed.firstNotNullOfOrNull { if (it.key == "chip") string(it.raw) else null }
             ?: deps.firstNotNullOfOrNull(::featureChip)
-        val env = config.filter { it.table == "env" }.mapNotNull { setting ->
-            environmentValue(setting)?.let { setting.key to it }
-        }.toMap()
+        val env = cargoEnvironment(config)
         val defmtConfig = "DEFMT_LOG" in env || config.any { it.key == "rustflags" && "-Tdefmt.x" in it.raw }
         if (chip == null && embedFiles.isEmpty() && triple?.matches(bareMetal) != true && !defmtConfig &&
             runners.none { "probe-rs" in it.raw || "probe-run" in it.raw } &&
@@ -185,6 +198,11 @@ object CargoEmbeddedDetector {
             cargoEnv = env
         )
     }
+
+    private fun cargoEnvironment(config: List<Setting>): Map<String, String> =
+        config.filter { it.table == "env" }.mapNotNull { setting ->
+            environmentValue(setting)?.let { setting.key to it }
+        }.toMap()
 
     private fun environmentValue(setting: Setting): String? {
         string(setting.raw)?.let { return it }

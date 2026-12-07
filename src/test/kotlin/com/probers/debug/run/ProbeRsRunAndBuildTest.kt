@@ -38,7 +38,7 @@ class ProbeRsRunAndBuildTest {
             cargoDefaults = mapOf("DEFMT_LOG" to "info", "CARGO_ONLY" to "from_cargo"),
             envFilePaths = listOf(".env"),
             userEnvs = mapOf("BUS_TAP_PORT" to "9999"),
-            passParentEnvs = false,
+            passParentEnvs = true,
             baseDir = folder.root
         )
 
@@ -48,6 +48,73 @@ class ProbeRsRunAndBuildTest {
         assertEquals("9999", merged["BUS_TAP_PORT"])
         assertEquals("ak_live_123", merged["BUS_TAP_AK"])
         assertEquals("sk_raw_value", merged["BUS_TAP_SK"])
+    }
+
+    @Test
+    fun discoversDotEnvInTheCargoWorkspaceAndSelectedMemberOnEveryBuild() {
+        val project = folder.root
+        val workspace = folder.newFolder("firmware")
+        workspace.resolve("Cargo.toml").writeText("[workspace]\nmembers = ['app', 'boot']")
+        workspace.resolve(".cargo").mkdir()
+        workspace.resolve(".cargo/config.toml").writeText(
+            "[build]\ntarget = 'thumbv6m-none-eabi'\n[env]\nCHIPPROBE_LAYER = 'cargo'"
+        )
+        for (name in listOf("app", "boot")) {
+            val member = workspace.resolve(name)
+            member.resolve("src").mkdirs()
+            member.resolve("Cargo.toml").writeText("[package]\nname = '$name'")
+            member.resolve("src/main.rs").writeText("fn main() {}")
+        }
+        project.resolve(".env").writeText("CHIPPROBE_OUTSIDE=other-project")
+        val workspaceEnv = workspace.resolve(".env")
+        workspaceEnv.writeText("CHIPPROBE_ROOT=workspace\nCHIPPROBE_LAYER=workspace\nPATH=/fixture-only")
+        val app = workspace.resolve("app")
+        app.resolve(".env").writeText("CHIPPROBE_LAYER=member\nCHIPPROBE_MEMBER=app")
+        workspace.resolve("boot/.env").writeText("CHIPPROBE_MEMBER=boot")
+        app.resolve("explicit.env").writeText("CHIPPROBE_LAYER=file\nCHIPPROBE_EXPLICIT=file")
+
+        fun resolve(dir: File, bin: String, files: List<String> = emptyList(), values: Map<String, String> = emptyMap()) =
+            ProbeRsCliService.resolveProjectEnvironment(
+                baseDir = dir, projectDir = project, binaryName = bin, envFilePaths = files, userEnvs = values
+            )
+
+        val inherited = resolve(app, "app")
+        assertEquals("workspace", inherited["CHIPPROBE_ROOT"])
+        assertEquals("member", inherited["CHIPPROBE_LAYER"])
+        assertNull(inherited["CHIPPROBE_OUTSIDE"])
+        val parentPath = ProbeRsCliService.buildEffectiveEnvironment()["PATH"].orEmpty()
+        assertTrue(parentPath.split(File.pathSeparatorChar).filter(String::isNotEmpty).all {
+            it in inherited["PATH"].orEmpty().split(File.pathSeparatorChar)
+        })
+        val boot = resolve(workspace, "boot")
+        assertEquals("boot", boot["CHIPPROBE_MEMBER"])
+        assertEquals("workspace", boot["CHIPPROBE_LAYER"])
+        val explicit = resolve(app, "app", listOf("explicit.env"), mapOf("CHIPPROBE_EXPLICIT" to "user"))
+        assertEquals("file", explicit["CHIPPROBE_LAYER"])
+        assertEquals("user", explicit["CHIPPROBE_EXPLICIT"])
+
+        workspaceEnv.writeText("CHIPPROBE_ROOT=edited")
+        assertEquals("edited", resolve(app, "app")["CHIPPROBE_ROOT"])
+    }
+
+    @Test
+    fun isolatedEnvironmentReadsOnlyExplicitFilesAndVariables() {
+        val workspace = folder.root
+        val member = folder.newFolder("app")
+        workspace.resolve(".env").writeText("CHIPPROBE_WORKSPACE=hidden")
+        member.resolve(".env").writeText("CHIPPROBE_MEMBER=explicit-only")
+        member.resolve("chosen.env").writeText("CHIPPROBE_OVERRIDE=file")
+        val isolated = ProbeRsCliService.mergeConfiguredEnvironment(
+            cargoDefaults = mapOf("CHIPPROBE_CARGO" to "hidden"),
+            envFilePaths = listOf(".env", "chosen.env"),
+            userEnvs = mapOf("CHIPPROBE_OVERRIDE" to "user"),
+            passParentEnvs = false,
+            baseDir = member,
+            workspaceRoot = workspace
+        )
+        assertEquals(setOf("CHIPPROBE_MEMBER", "CHIPPROBE_OVERRIDE"), isolated.keys)
+        assertEquals("explicit-only", isolated["CHIPPROBE_MEMBER"])
+        assertEquals("user", isolated["CHIPPROBE_OVERRIDE"])
     }
 
     @Test

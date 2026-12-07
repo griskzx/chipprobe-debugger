@@ -3,8 +3,10 @@ package com.probers.debug.cli
 import com.intellij.util.EnvironmentUtil
 import com.probers.debug.model.ProbeChipTarget
 import com.probers.debug.model.ProbeInfo
+import com.probers.debug.project.CargoEmbeddedDetector
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.InvalidPathException
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -46,14 +48,17 @@ object ProbeRsCliService {
         customEnv: Map<String, String> = emptyMap(),
         passParentEnvs: Boolean = true
     ): Map<String, String> {
-        val env: MutableMap<String, String> = if (isWindows) TreeMap(String.CASE_INSENSITIVE_ORDER) else linkedMapOf()
-        if (passParentEnvs) {
-            env.putAll(runCatching { EnvironmentUtil.getEnvironmentMap() }.getOrNull() ?: System.getenv())
-        }
+        val env = parentEnvironment(passParentEnvs)
         env.putAll(customEnv)
         if (passParentEnvs) {
             enrichPathWithUserBins(env)
         }
+        return env
+    }
+
+    private fun parentEnvironment(inherit: Boolean): MutableMap<String, String> {
+        val env: MutableMap<String, String> = if (isWindows) TreeMap(String.CASE_INSENSITIVE_ORDER) else linkedMapOf()
+        if (inherit) env.putAll(runCatching { EnvironmentUtil.getEnvironmentMap() }.getOrNull() ?: System.getenv())
         return env
     }
 
@@ -125,15 +130,18 @@ object ProbeRsCliService {
         envFilePaths: List<String> = emptyList(),
         userEnvs: Map<String, String> = emptyMap(),
         passParentEnvs: Boolean = true,
-        baseDir: File? = null
+        baseDir: File? = null,
+        workspaceRoot: File? = null,
+        packageDir: File? = baseDir
     ): Map<String, String> {
-        val env: MutableMap<String, String> = if (isWindows) TreeMap(String.CASE_INSENSITIVE_ORDER) else linkedMapOf()
+        val env = parentEnvironment(passParentEnvs)
         if (passParentEnvs) {
-            env.putAll(runCatching { EnvironmentUtil.getEnvironmentMap() }.getOrNull() ?: System.getenv())
-        }
-        for ((k, v) in cargoDefaults) {
-            if (k !in env) {
-                env[k] = v
+            cargoDefaults.forEach { (key, value) -> env.putIfAbsent(key, value) }
+            val discovered = listOfNotNull(workspaceRoot, packageDir)
+                .map { File(it, ".env").absoluteFile.normalize().path }.distinct()
+            for ((key, value) in loadEnvFiles(discovered)) {
+                // Keep tool discovery stable. Explicit env files and user overrides may set PATH below.
+                if (!key.equals("PATH", ignoreCase = isWindows)) env[key] = value
             }
         }
         env.putAll(loadEnvFiles(envFilePaths, baseDir))
@@ -142,6 +150,33 @@ object ProbeRsCliService {
             enrichPathWithUserBins(env)
         }
         return env
+    }
+
+    fun resolveProjectEnvironment(
+        baseDir: File?,
+        projectDir: File?,
+        binaryName: String,
+        envFilePaths: List<String> = emptyList(),
+        userEnvs: Map<String, String> = emptyMap(),
+        passParentEnvs: Boolean = true
+    ): Map<String, String> {
+        val workDir = baseDir ?: projectDir
+        val cargo = if (passParentEnvs && workDir != null) {
+            try {
+                CargoEmbeddedDetector.environmentForBinary(workDir.toPath(), binaryName)
+            } catch (_: InvalidPathException) {
+                null
+            }
+        } else null
+        return mergeConfiguredEnvironment(
+            cargoDefaults = cargo?.defaults.orEmpty(),
+            envFilePaths = envFilePaths,
+            userEnvs = userEnvs,
+            passParentEnvs = passParentEnvs,
+            baseDir = workDir,
+            workspaceRoot = cargo?.workspaceRoot?.toFile() ?: projectDir,
+            packageDir = cargo?.packageDir?.toFile() ?: workDir
+        )
     }
 
     fun resolveExecutable(

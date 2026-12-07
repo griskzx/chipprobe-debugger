@@ -89,10 +89,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     }
     private val chipComboModel = DefaultComboBoxModel<String>()
     private val chipSeriesMap = LinkedHashMap<String, String>()
-    @Volatile
     private var cachedChipTargets: List<ProbeChipTarget> = emptyList()
-    @Volatile
-    private var cachedChipExecutableKey: String = ""
 
     private val chipCombo = ComboBox(chipComboModel).apply {
         isEditable = true
@@ -379,36 +376,34 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private fun currentProbeRsExecutable(): String =
         probeExeField.text.trim().ifEmpty { "probe-rs" }
 
-    private fun currentEffectiveEditorEnv(): Pair<Map<String, String>, Boolean> {
+    private fun withEditorEnvironment(threadName: String, action: (String, Map<String, String>, Boolean) -> Unit) {
+        val exe = currentProbeRsExecutable()
         val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
             .takeIf { it.isNotEmpty() }?.let(::File)
+        val projectDir = project.basePath?.let(::File)
+        val binary = cargoBinField.text.trim()
         val passParent = envComponent.isPassParentEnvs
-        val merged = ProbeRsCliService.mergeConfiguredEnvironment(
-            envFilePaths = envComponent.envFilePaths,
-            userEnvs = HashMap(envComponent.envs),
-            passParentEnvs = passParent,
-            baseDir = workDir
-        )
-        return merged to passParent
+        val files = (envComponent.envFilePaths + listOfNotNull(envComponent.envData.environmentFile)).distinct()
+        val overrides = HashMap(envComponent.envs)
+        Thread({
+            val env = ProbeRsCliService.resolveProjectEnvironment(workDir, projectDir, binary, files, overrides, passParent)
+            val executable = ProbeRsCliService.resolveExecutable(exe, env, passParent, workDir)
+            action(executable, env, passParent)
+        }, threadName).apply { isDaemon = true; start() }
     }
 
-    private fun loadChipCatalogAsync(forceRefresh: Boolean = false, onLoaded: ((List<ProbeChipTarget>) -> Unit)? = null) {
-        val exe = currentProbeRsExecutable()
-        val (effectiveEnv, passParent) = currentEffectiveEditorEnv()
+    private fun loadChipCatalogAsync(onLoaded: ((List<ProbeChipTarget>) -> Unit)? = null) {
         val seq = chipLoadSeq.incrementAndGet()
-        Thread({
-            val resolvedKey = ProbeRsCliService.resolveExecutable(exe, effectiveEnv, passParent)
+        withEditorEnvironment("chipprobe-chip-catalog-loader") { exe, effectiveEnv, passParent ->
             val chips = ProbeRsCliService.listChips(
-                probeRsExecutable = resolvedKey,
+                probeRsExecutable = exe,
                 customEnv = effectiveEnv,
-                passParentEnvs = passParent,
-                forceRefresh = forceRefresh
+                passParentEnvs = passParent
             )
             runOnEdtModalSafe {
                 if (seq != chipLoadSeq.get()) return@runOnEdtModalSafe
-                cachedChipTargets = chips
-                cachedChipExecutableKey = resolvedKey
-                if (chips.isNotEmpty()) {
+                if (chips !== cachedChipTargets) {
+                    cachedChipTargets = chips
                     val savedText = chipEditorField.text
                     chipSeriesMap.clear()
                     chipComboModel.removeAllElements()
@@ -420,20 +415,13 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                 }
                 onLoaded?.invoke(chips)
             }
-        }, "chipprobe-chip-catalog-loader").apply { isDaemon = true; start() }
+        }
     }
 
     private fun openChipSearchPopup(anchor: Component) {
         val exe = currentProbeRsExecutable()
-        val (effectiveEnv, passParent) = currentEffectiveEditorEnv()
-        val resolvedKey = ProbeRsCliService.resolveExecutable(exe, effectiveEnv, passParent)
-        val existing = cachedChipTargets
-        if (existing.isNotEmpty() && cachedChipExecutableKey == resolvedKey) {
-            showChipChooserPopup(anchor, existing)
-            return
-        }
         chipSearchButton.isEnabled = false
-        loadChipCatalogAsync(forceRefresh = true) { chips ->
+        loadChipCatalogAsync { chips ->
             chipSearchButton.isEnabled = true
             if (!anchor.isShowing) return@loadChipCatalogAsync
             if (chips.isEmpty()) {
@@ -604,13 +592,11 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     }
 
     private fun refreshProbeListAsync(userInitiated: Boolean) {
-        val exe = currentProbeRsExecutable()
-        val (effectiveEnv, passParent) = currentEffectiveEditorEnv()
         val seq = probeScanSeq.incrementAndGet()
         if (userInitiated) {
             refreshProbeButton.isEnabled = false
         }
-        Thread({
+        withEditorEnvironment("chipprobe-ui-probe-scan") { exe, effectiveEnv, passParent ->
             val scanResult = ProbeRsCliService.scanProbes(
                 probeRsExecutable = exe,
                 customEnv = effectiveEnv,
@@ -657,7 +643,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                     }
                 }
             }
-        }, "chipprobe-ui-probe-scan").apply { isDaemon = true; start() }
+        }
     }
 
     private fun updateProbeEmptyTextPlaceholder() {
@@ -719,7 +705,8 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         rttTimestampCheck.isSelected = s.rttShowTimestamps
 
         refreshProbeListAsync(userInitiated = false)
-        loadChipCatalogAsync(forceRefresh = false)
+        chipSearchButton.isEnabled = true
+        loadChipCatalogAsync()
     }
 
     override fun applyEditorTo(s: ProbeRsRunConfiguration) {

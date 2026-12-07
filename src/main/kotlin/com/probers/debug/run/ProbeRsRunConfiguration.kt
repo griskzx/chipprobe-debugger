@@ -284,40 +284,18 @@ class ProbeRsRunConfiguration(
         svdFilePath = detected.svdCandidatePath.orEmpty()
     }
 
-    /**
-     * Computes the full effective environment map in order of precedence:
-     * 1. Login shell / parent environment (when `envData.isPassParentEnvs == true`)
-     * 2. `.cargo/config(.toml)` `[env]` defaults (only if not already defined)
-     * 3. `.env` files configured in `envFilePaths` / `envData.environmentFile`
-     * 4. Explicit user overrides in `envData.envs`
-     */
     fun resolveEffectiveEnvironment(): Map<String, String> {
-        val workDirPath = workingDirectory.trim().ifBlank { project.basePath.orEmpty() }
-        val baseDir = workDirPath.takeIf { it.isNotEmpty() }?.let(::File)
-            ?: project.basePath?.let(::File)
-        val cargoDefaults = if (workDirPath.isNotEmpty()) {
-            runCatching {
-                val p = Paths.get(workDirPath)
-                val pkgDir = if (cargoBinaryName.isNotBlank()) {
-                    CargoEmbeddedDetector.findPackageDirectoryForBinary(p, cargoBinaryName) ?: p
-                } else {
-                    p
-                }
-                CargoEmbeddedDetector.detectProjects(pkgDir).firstOrNull()?.cargoEnv.orEmpty()
-            }.getOrDefault(emptyMap())
-        } else {
-            emptyMap()
-        }
         val allEnvFiles = buildList {
             addAll(envFilePaths)
             envData.environmentFile?.takeIf { it.isNotBlank() }?.let { add(it) }
         }.distinct()
-        return ProbeRsCliService.mergeConfiguredEnvironment(
-            cargoDefaults = cargoDefaults,
+        return ProbeRsCliService.resolveProjectEnvironment(
+            baseDir = workingDirectory.trim().takeIf { it.isNotEmpty() }?.let(::File),
+            projectDir = project.basePath?.let(::File),
+            binaryName = cargoBinaryName,
             envFilePaths = allEnvFiles,
             userEnvs = envData.envs,
-            passParentEnvs = envData.isPassParentEnvs,
-            baseDir = baseDir
+            passParentEnvs = envData.isPassParentEnvs
         )
     }
 
