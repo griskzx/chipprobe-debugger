@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.intellij.execution.DefaultExecutionTarget
 import com.intellij.execution.configurations.ConfigurationType
 import com.intellij.execution.configurations.RunConfiguration
 import com.intellij.openapi.project.Project
@@ -41,7 +42,9 @@ class ProbeRsBuildProfileExecutionTargetTest {
         val provider = ProbeRsBuildProfileExecutionTargetProvider()
         val targets = provider.getTargets(project, cfg)
         assertEquals(listOf("dev", "release", "release-lto"), targets.map { it.displayName })
-        assertTrue(targets.all { it.canRun(cfg) })
+        assertTrue(targets.all { it.canRun(cfg) && cfg.canRunOn(it) })
+        assertFalse("DefaultExecutionTarget must be rejected so '默认' never hides the toolbar profile selector",
+            cfg.canRunOn(DefaultExecutionTarget.INSTANCE))
         assertFalse(targets.first().canRun(stub<RunConfiguration>()))
 
         assertEquals("dev", cfg.effectiveCargoProfileName())

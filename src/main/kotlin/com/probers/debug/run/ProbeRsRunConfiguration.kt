@@ -1,6 +1,7 @@
 package com.probers.debug.run
 
 import com.intellij.execution.BeforeRunTaskProvider
+import com.intellij.execution.ExecutionTarget
 import com.intellij.execution.Executor
 import com.intellij.execution.RunManagerEx
 import com.intellij.execution.configuration.EnvironmentVariablesData
@@ -14,6 +15,7 @@ import com.intellij.execution.configurations.LocatableRunConfigurationOptions
 import com.intellij.execution.configurations.RunConfiguration
 import com.intellij.execution.configurations.RunProfileState
 import com.intellij.execution.configurations.RuntimeConfigurationError
+import com.intellij.execution.configurations.TargetAwareRunProfile
 import com.intellij.execution.process.KillableColoredProcessHandler
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.process.ProcessTerminatedListener
@@ -102,7 +104,10 @@ class ProbeRsRunConfiguration(
     project: Project,
     factory: ConfigurationFactory,
     name: String
-) : LocatableConfigurationBase<ProbeRsRunConfigurationOptions>(project, factory, name) {
+) : LocatableConfigurationBase<ProbeRsRunConfigurationOptions>(project, factory, name), TargetAwareRunProfile {
+
+    override fun canRunOn(target: ExecutionTarget): Boolean =
+        target is ProbeRsBuildProfileExecutionTarget
 
     var envData: EnvironmentVariablesData = EnvironmentVariablesData.DEFAULT
     var envFilePaths: List<String> = emptyList()

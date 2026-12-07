@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.intellij.execution.ExecutionTargetManager
 import com.intellij.execution.RunManager
 import com.intellij.execution.RunnerAndConfigurationSettings
 import com.intellij.execution.configurations.ConfigurationTypeUtil
@@ -31,7 +32,18 @@ class ProbeRsAutoSetupActivity : ProjectActivity {
                 (s.configuration as? ProbeRsRunConfiguration)?.ensureLegacyBeforeRunTaskMigrated()
             }
 
-            if (detected.isEmpty()) return@invokeLater
+            fun syncSelectedProfileTarget() {
+                val activeCfg = runManager.selectedConfiguration?.configuration as? ProbeRsRunConfiguration ?: return
+                val desired = ProbeRsBuildProfileExecutionTarget(activeCfg.effectiveCargoProfileName())
+                if (ExecutionTargetManager.getActiveTarget(project) != desired) {
+                    ExecutionTargetManager.setActiveTarget(project, desired)
+                }
+            }
+
+            if (detected.isEmpty()) {
+                syncSelectedProfileTarget()
+                return@invokeLater
+            }
 
             // If there is an empty/unconfigured placeholder (e.g. v0.1.0 "未命名" created when workspace detection failed),
             // populate it in-place with the primary detected project!
@@ -83,6 +95,7 @@ class ProbeRsAutoSetupActivity : ProjectActivity {
             if (runManager.selectedConfiguration == null && firstPreferred != null) {
                 runManager.selectedConfiguration = firstPreferred
             }
+            syncSelectedProfileTarget()
         }
     }
 }
