@@ -34,6 +34,7 @@
     <extensions defaultExtensionNs="com.intellij">
         <configurationType implementation="com.probers.debug.run.ProbeRsConfigurationType"/>
         <runConfigurationProducer implementation="com.probers.debug.run.ProbeRsRunConfigurationProducer"/>
+        <stepsBeforeRunProvider implementation="com.probers.debug.run.ProbeRsCargoBuildBeforeRunTaskProvider"/>
         <programRunner implementation="com.probers.debug.run.ProbeRsProgramRunner"/>
         <postStartupActivity implementation="com.probers.debug.run.ProbeRsAutoSetupActivity"/>
 

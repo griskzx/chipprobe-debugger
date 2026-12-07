@@ -33,6 +33,7 @@ dependencies {
         }
 
         testFramework(TestFrameworkType.Platform)
+        bundledModule("intellij.platform.buildView")
         bundledModule("intellij.platform.debugger")
         bundledModule("intellij.platform.debugger.impl")
         bundledModule("intellij.platform.debugger.impl.ui")

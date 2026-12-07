@@ -19,11 +19,8 @@ import com.intellij.xdebugger.XDebugProcess
 import com.intellij.xdebugger.XDebugProcessStarter
 import com.intellij.xdebugger.XDebugSession
 import com.intellij.xdebugger.XDebuggerManager
-import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.dap.ProbeRsDapClient
 import com.probers.debug.model.DebugSessionMode
-import com.probers.debug.model.ProbeRsLaunchSettings
-import com.probers.debug.project.DefmtLogParser
 import com.probers.debug.xdebug.ProbeRsDebugProcess
 import org.jetbrains.concurrency.AsyncPromise
 import org.jetbrains.concurrency.Promise
@@ -42,26 +39,45 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
     override fun execute(environment: ExecutionEnvironment, state: RunProfileState): Promise<RunContentDescriptor?> {
         FileDocumentManager.getInstance().saveAllDocuments()
         val config = environment.runProfile as ProbeRsRunConfiguration
-        val settings = config.toLaunchSettings()
+        val justMigratedLegacyTask = config.ensureLegacyBeforeRunTaskMigrated()
         val promise = AsyncPromise<RunContentDescriptor?>()
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             environment.project,
-            "准备嵌入式固件与调试会话 (${settings.chip})",
+            "启动嵌入式调试会话 (${config.chip})",
             true
         ) {
             override fun run(indicator: ProgressIndicator) {
                 try {
-                    if (settings.buildBeforeLaunch && settings.mode == DebugSessionMode.LAUNCH) {
-                        runCargoBuildIfConfigured(settings, indicator)
+                    // If a pre-v0.1.1 config with empty <method v="2"/> was launched before opening settings,
+                    // run the migrated Cargo Build once for this launch too so the fresh ELF exists!
+                    if (justMigratedLegacyTask && config.sessionMode != DebugSessionMode.ATTACH) {
+                        val buildRes = ProbeRsCargoBuildRunner.runCargoBuild(environment.project, config, environment)
+                        if (!buildRes.success) {
+                            promise.setResult(null)
+                            return
+                        }
+                        if (!buildRes.executablePath.isNullOrBlank()) {
+                            environment.putUserData(
+                                ProbeRsCargoBuildBeforeRunTaskProvider.BUILT_EXECUTABLE_PATH_KEY,
+                                buildRes.executablePath
+                            )
+                        }
                     }
+
                     if (indicator.isCanceled || environment.project.isDisposed) {
                         promise.setResult(null)
                         return
                     }
+
+                    val builtExe = environment.getUserData(ProbeRsCargoBuildBeforeRunTaskProvider.BUILT_EXECUTABLE_PATH_KEY)
+                    val settings = config.toLaunchSettings(builtExe)
                     val binaryFile = File(settings.programBinary)
                     if (!binaryFile.isFile) {
-                        throw ExecutionException("未找到固件 ELF 文件: ${settings.programBinary}")
+                        throw ExecutionException(
+                            "未找到固件 ELF 文件: ${settings.programBinary}\n" +
+                                "请确认已在「执行前(B)」启用 Cargo Build (ChipProbe)，或检查工程目录 / Bin / Target 配置。"
+                        )
                     }
 
                     // Spawn OS processes on background thread (avoids IntelliJ EDT SlowOperations warnings!)
@@ -115,38 +131,5 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
         })
 
         return promise
-    }
-
-    private fun runCargoBuildIfConfigured(settings: ProbeRsLaunchSettings, indicator: ProgressIndicator) {
-        if (settings.workingDirectory.isBlank()) return
-        val workDir = File(settings.workingDirectory)
-        if (!File(workDir, "Cargo.toml").isFile) return
-
-        indicator.text = "正在编译嵌入式固件 (cargo build)..."
-        val cmd = mutableListOf("cargo", "build")
-        if (settings.cargoBinaryName.isNotBlank()) {
-            cmd.addAll(listOf("--bin", settings.cargoBinaryName))
-        }
-        if (settings.cargoTargetTriple.isNotBlank()) {
-            cmd.addAll(listOf("--target", settings.cargoTargetTriple))
-        }
-        if (settings.cargoReleaseBuild) {
-            cmd.add("--release")
-        }
-        if (settings.cargoExtraArgs.isNotBlank()) {
-            cmd.addAll(settings.cargoExtraArgs.trim().split(Regex("""\s+""")))
-        }
-
-        val buildRes = ProbeRsCliService.runCommand(
-            cmd,
-            workingDir = workDir,
-            timeoutSeconds = 300,
-            isCancelled = { indicator.isCanceled }
-        )
-        if (indicator.isCanceled) return
-        if (!buildRes.isSuccess) {
-            val cleanErr = DefmtLogParser.stripAnsi(buildRes.combinedOutput)
-            throw ExecutionException("cargo build 失败 (exit=${buildRes.exitCode}):\n$cleanErr")
-        }
     }
 }
