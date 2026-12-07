@@ -18,6 +18,7 @@ import com.intellij.ui.ToolbarDecorator
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.FormBuilder
@@ -28,7 +29,6 @@ import com.probers.debug.cli.ProbeRsToolchainSettings
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.model.ProbeRsToolchainMode
 import java.awt.BorderLayout
-import java.awt.Dimension
 import java.awt.FlowLayout
 import java.io.File
 import javax.swing.JButton
@@ -72,7 +72,11 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
         (textField as? JBTextField)?.emptyText?.text = "例如 /home/user/.cargo/bin/probe-rs"
     }
     private val toolchainStatusLabel = JBLabel("正在检测当前 probe-rs 工具链状态...")
-    private val downloadManagedButton = JButton("一键下载 / 更新到 IDE...", AllIcons.Actions.Download)
+    private val effectivePathField = JBTextField(20).apply {
+        isEditable = false
+        accessibleContext.accessibleName = "生效的 probe-rs 路径"
+    }
+    private val downloadManagedButton = JButton("下载 / 更新...", AllIcons.Actions.Download)
     private val refreshToolchainButton = JButton("刷新状态", AllIcons.Actions.Refresh)
 
     override fun getId(): String = ID
@@ -111,7 +115,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
             }
             .disableUpDownActions()
             .createPanel().apply {
-                preferredSize = Dimension(JBUI.scale(520), JBUI.scale(150))
+                preferredSize = JBUI.size(260, 150)
             }
 
         val openGuideLink = ActionLink("打开终端环境说明文件 (terminal-env-guide.md)") {
@@ -126,35 +130,43 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
             }
         }
 
-        val toolchainTopRow = JPanel(BorderLayout(8, 0)).apply {
-            add(toolchainModeCombo, BorderLayout.CENTER)
-            val actions = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
-                border = JBUI.Borders.empty()
-                add(downloadManagedButton)
-                add(refreshToolchainButton)
-            }
-            add(actions, BorderLayout.EAST)
+        val toolchainActions = JPanel(FlowLayout(FlowLayout.LEADING, JBUI.scale(6), 0)).apply {
+            add(downloadManagedButton)
+            add(refreshToolchainButton)
         }
 
-        val helpLabel = JBLabel(
-            "<html>自动读取工程 .env 并与下方手动输入变量共存，无损追加至 IDE 终端、Cargo、Rust Check/Fmt 与 ChipProbe；同名冲突时手动输入优先。</html>"
+        val helpLabel = JBTextArea(
+            "工程 .env 与手动变量将同步至终端、Cargo、Rust Check/Fmt 和 ChipProbe。同名时手动变量优先。"
         ).apply {
+            isEditable = false
+            isFocusable = false
+            isOpaque = false
+            lineWrap = true
+            wrapStyleWord = true
+            columns = 24
+            font = UIUtil.getLabelFont()
             foreground = UIUtil.getContextHelpForeground()
         }
 
         val form = FormBuilder.createFormBuilder()
-            .addComponent(TitledSeparator("全局 IDE 与终端环境变量统一追加 (手动输入 > .env)"))
+            .addComponent(TitledSeparator("IDE 与终端环境变量"))
             .addComponent(helpLabel)
             .addVerticalGap(4)
             .addLabeledComponent(".env 文件 (可选):", dotEnvFileField)
-            .addLabeledComponent("手动输入环境:", tablePanel)
+            .addComponent(tablePanel)
             .addComponent(terminalGuideCheck)
             .addComponent(openGuideLink)
             .addVerticalGap(10)
-            .addComponent(TitledSeparator("probe-rs 工具链来源 (支持 IDE 自动下载或自定义独立安装)"))
-            .addLabeledComponent("工具链方案:", toolchainTopRow)
+            .addComponent(TitledSeparator("probe-rs 工具链"))
+            .addLabeledComponent("工具链方案:", toolchainModeCombo)
             .addLabeledComponent("自定义可执行文件:", customProbePathField)
             .addLabeledComponent("当前生效状态:", toolchainStatusLabel)
+            // FormBuilder leaves a text field with a column count at its preferred width.
+            // The panel fills the row while the field's preferred width stays independent of the path.
+            .addLabeledComponent(JBLabel("生效路径:").apply { labelFor = effectivePathField }, JPanel(BorderLayout()).apply {
+                add(effectivePathField, BorderLayout.CENTER)
+            })
+            .addComponent(toolchainActions)
             .panel
 
         form.border = JBUI.Borders.empty(8)
@@ -195,6 +207,9 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
             ProbeRsToolchainMode.AUTO_OR_MANAGED -> "probe-rs"
         }
         toolchainStatusLabel.text = "正在检测 probe-rs 状态..."
+        toolchainStatusLabel.icon = null
+        effectivePathField.text = ""
+        effectivePathField.toolTipText = null
         toolchainStatusLabel.foreground = UIUtil.getLabelForeground()
         val baseDir = project.basePath?.let(::File)
         Thread({
@@ -204,11 +219,14 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
                     val ver = status.versionText ?: "可执行文件就绪"
                     toolchainStatusLabel.icon = AllIcons.General.InspectionsOK
                     toolchainStatusLabel.foreground = JBColor(0x1E7E34, 0x57A64A)
-                    toolchainStatusLabel.text = "$ver  [${status.sourceLabel}: ${status.resolvedPath}]"
+                    toolchainStatusLabel.text = "$ver (${status.sourceLabel})"
+                    effectivePathField.text = status.resolvedPath
+                    effectivePathField.caretPosition = 0
+                    effectivePathField.toolTipText = status.resolvedPath
                 } else {
                     toolchainStatusLabel.icon = AllIcons.General.Warning
                     toolchainStatusLabel.foreground = JBColor(0xB36B00, 0xE0A82E)
-                    toolchainStatusLabel.text = "未找到 probe-rs（可点击上方「一键下载 / 更新到 IDE...」自动安装）"
+                    toolchainStatusLabel.text = "未找到 probe-rs"
                 }
             }, ModalityState.any())
         }, "chipprobe-settings-toolchain-check").apply { isDaemon = true; start() }

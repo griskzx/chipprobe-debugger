@@ -58,6 +58,32 @@ import javax.swing.JSpinner
 import javax.swing.SpinnerNumberModel
 import javax.swing.plaf.basic.BasicComboBoxEditor
 
+internal fun cargoBuildFields(bin: JComponent, target: JComponent, extraArgs: JComponent, profile: JComponent): JPanel {
+    val fields = JPanel(GridBagLayout())
+    val constraints = GridBagConstraints().apply {
+        gridy = 0
+        anchor = GridBagConstraints.WEST
+        insets = JBUI.insets(2, 0, 2, 6)
+    }
+    fields.add(JBLabel("Bin:"), constraints)
+    constraints.fill = GridBagConstraints.HORIZONTAL
+    constraints.weightx = 0.4
+    fields.add(bin, constraints)
+    constraints.weightx = 0.0
+    fields.add(JBLabel("Target:"), constraints)
+    constraints.weightx = 0.6
+    fields.add(target, constraints)
+    constraints.weightx = 0.0
+    fields.add(profile, constraints)
+
+    constraints.gridy = 1
+    fields.add(JBLabel("额外参数:"), constraints)
+    constraints.gridwidth = GridBagConstraints.REMAINDER
+    constraints.weightx = 1.0
+    fields.add(extraArgs, constraints)
+    return fields
+}
+
 class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<ProbeRsRunConfiguration>() {
 
     private data class AutoFillCandidate(
@@ -238,7 +264,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private val speedSpinner = JSpinner(SpinnerNumberModel(4000, 50, 50000, 500))
     private val coreSpinner = JSpinner(SpinnerNumberModel(0, 0, 15, 1))
 
-    private val activeProfileBadge = JBLabel("Profile: dev (主工具栏切换)").apply {
+    private val activeProfileBadge = JBLabel("Profile: dev").apply {
         foreground = UIUtil.getContextHelpForeground()
         toolTipText = "构建 Profile (dev / release / 自定义) 已外置到 IDE 右上角主工具栏，与官方 Cargo 一致"
     }
@@ -325,49 +351,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             add(coreSpinner)
         }
 
-        val buildRow = JPanel(GridBagLayout()).apply {
-            border = JBUI.Borders.empty()
-            val gbc = GridBagConstraints().apply {
-                gridy = 0
-                insets = JBUI.insetsRight(8)
-                anchor = GridBagConstraints.WEST
-            }
-            gbc.gridx = 0
-            gbc.weightx = 0.0
-            gbc.fill = GridBagConstraints.NONE
-            add(JBLabel("Bin:"), gbc)
-
-            gbc.gridx = 1
-            gbc.weightx = 0.26
-            gbc.fill = GridBagConstraints.HORIZONTAL
-            add(cargoBinField, gbc)
-
-            gbc.gridx = 2
-            gbc.weightx = 0.0
-            gbc.fill = GridBagConstraints.NONE
-            add(JBLabel("Target:"), gbc)
-
-            gbc.gridx = 3
-            gbc.weightx = 0.40
-            gbc.fill = GridBagConstraints.HORIZONTAL
-            add(cargoTargetField, gbc)
-
-            gbc.gridx = 4
-            gbc.weightx = 0.0
-            gbc.fill = GridBagConstraints.NONE
-            add(JBLabel("额外参数:"), gbc)
-
-            gbc.gridx = 5
-            gbc.weightx = 0.34
-            gbc.fill = GridBagConstraints.HORIZONTAL
-            add(cargoExtraArgsField, gbc)
-
-            gbc.gridx = 6
-            gbc.weightx = 0.0
-            gbc.insets = JBUI.emptyInsets()
-            gbc.fill = GridBagConstraints.NONE
-            add(activeProfileBadge, gbc)
-        }
+        val buildRow = cargoBuildFields(cargoBinField, cargoTargetField, cargoExtraArgsField, activeProfileBadge)
 
         val envRow = JPanel(BorderLayout(6, 0)).apply {
             add(envComponent.component, BorderLayout.CENTER)
@@ -947,7 +931,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         protocolCombo.selectedItem = s.wireProtocol
         speedSpinner.value = s.speedKhz
         coreSpinner.value = s.coreIndex
-        activeProfileBadge.text = "Profile: ${s.effectiveCargoProfileName()} (主工具栏切换)"
+        activeProfileBadge.text = "Profile: ${s.effectiveCargoProfileName()}"
         cargoTargetField.text = s.cargoTargetTriple
         cargoBinField.text = s.cargoBinaryName
         cargoExtraArgsField.text = s.cargoExtraArgs

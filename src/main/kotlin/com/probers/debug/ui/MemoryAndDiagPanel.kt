@@ -11,6 +11,7 @@ import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.table.JBTable
+import com.intellij.util.ui.JBUI
 import com.probers.debug.dap.DapDisassembledInstruction
 import com.probers.debug.dap.ProbeRsDapClient
 import com.probers.debug.icons.ProbeIcons
@@ -44,6 +45,7 @@ class MemoryAndDiagPanel(
     private val memoryModel = HexMemoryTableModel()
     private val memoryTable = JBTable(memoryModel).apply {
         font = Font(Font.MONOSPACED, Font.PLAIN, 12)
+        sizeMemoryAddressColumn(this, 0L, 0)
     }
     private val disposed = AtomicBoolean(false)
     private val liveWatchInFlight = AtomicBoolean(false)
@@ -199,6 +201,7 @@ class MemoryAndDiagPanel(
                     }
                     return@invokeLater
                 }
+                sizeMemoryAddressColumn(memoryTable, baseAddr, res.data.size)
                 memoryModel.updateMemory(baseAddr, res.data)
                 memStatusLabel.text = "✓ 已读取 ${res.data.size} 字节 @ ${PeripheralRegistersPanel.formatHexAddress(baseAddr)} (双击字节可在线写内存)"
             }
@@ -387,5 +390,15 @@ class MemoryAndDiagPanel(
                 else -> ""
             }
         }
+    }
+}
+
+internal fun sizeMemoryAddressColumn(table: JTable, base: Long, byteCount: Int) {
+    val last = base + (byteCount - 1).coerceAtLeast(0)
+    val chars = maxOf(8, base.toULong().toString(16).length, last.toULong().toString(16).length)
+    val measure = table.getFontMetrics(table.font).stringWidth("0x" + "F".repeat(chars))
+    table.columnModel.getColumn(0).apply {
+        minWidth = measure + JBUI.scale(12)
+        if (preferredWidth < minWidth) preferredWidth = minWidth
     }
 }

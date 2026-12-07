@@ -35,14 +35,36 @@ import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.io.File
 import javax.swing.ButtonGroup
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JLabel
 import javax.swing.JPanel
 
 object ProbeRsHardwareDialogs {
+
+    internal fun readbackFields(start: JComponent, size: JComponent, format: JComponent, path: JComponent): JPanel =
+        JPanel(GridBagLayout()).apply {
+            val rows = listOf("起始地址:" to start, "读取长度:" to size, "导出格式:" to format, "保存文件路径:" to path)
+            for ((row, entry) in rows.withIndex()) {
+                val (name, field) = entry
+                val c = GridBagConstraints().apply {
+                    gridx = 0
+                    gridy = row
+                    anchor = GridBagConstraints.LINE_START
+                    insets = JBUI.insets(2, 0, 2, 6)
+                }
+                add(JLabel(name).apply { labelFor = field }, c)
+                c.gridx = 1
+                c.weightx = 1.0
+                c.fill = GridBagConstraints.HORIZONTAL
+                add(field, c)
+            }
+        }
 
     /**
      * Runs the IDE-managed `probe-rs` GitHub Release download inside a cancellable modal progress dialog
@@ -409,21 +431,11 @@ class ProbeRsEraseAndDumpDialog(
             .addComponent(allowEraseAllCheck)
             .panel.apply { border = JBUI.Borders.empty(8) }
 
-        val dumpRangeRow = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
-            border = JBUI.Borders.empty()
-            add(JBLabel("起始地址:"))
-            add(dumpStartField)
-            add(JBLabel("读取长度:"))
-            add(dumpSizeField)
-            add(JBLabel("导出格式:"))
-            add(dumpFormatCombo)
-        }
         val dumpPanel = FormBuilder.createFormBuilder()
             .addComponent(TitledSeparator("片上 Flash 数据回读备份 (不修改芯片内容)"))
-            .addComponent(dumpRangeRow)
-            .addLabeledComponent("保存文件路径:", dumpOutputField)
+            .addComponent(ProbeRsHardwareDialogs.readbackFields(dumpStartField, dumpSizeField, dumpFormatCombo, dumpOutputField))
             .addComponent(
-                JBLabel("提示：可用于导出整片固件镜像、比对 Bootloader + App 分区布局或备份出厂校准参数。").apply {
+                JBLabel("支持原始二进制和 Intel HEX 格式。").apply {
                     foreground = UIUtil.getContextHelpForeground()
                 }
             )

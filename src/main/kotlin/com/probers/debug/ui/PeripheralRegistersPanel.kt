@@ -42,10 +42,13 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.swing.JButton
 import javax.swing.JPanel
+import javax.swing.JTable
 import javax.swing.JTree
+import javax.swing.SwingConstants
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
 import javax.swing.table.AbstractTableModel
+import javax.swing.table.DefaultTableCellRenderer
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 
@@ -72,6 +75,7 @@ class PeripheralRegistersPanel(
     private val coreTableModel = CoreRegisterTableModel()
     private val coreTable = JBTable(coreTableModel).apply {
         font = Font(Font.MONOSPACED, Font.PLAIN, 12)
+        setDefaultRenderer(Any::class.java, CoreRegisterRenderer())
     }
 
     private var currentSvdDevice: SvdDevice? = null
@@ -84,9 +88,8 @@ class PeripheralRegistersPanel(
     private val filterField = SearchTextField(false).apply {
         textEditor.emptyText.text = "筛选外设或寄存器 (如 GPIOB, ODR, SCB)..."
     }
-    private val statusLabel = JBLabel("Ready").apply {
-        foreground = JBColor.GRAY
-    }
+    private val statusLine = PeripheralStatusLine()
+    private val statusLabel = statusLine.lastOperation
     private val writeValueField = JBTextField(14).apply {
         emptyText.text = "0x... / 0b... / 十进制"
     }
@@ -306,8 +309,8 @@ class PeripheralRegistersPanel(
                     addActionListener { writeSelectedRegisterOrField() }
                 })
             }
-            add(editControls, BorderLayout.WEST)
-            add(statusLabel, BorderLayout.EAST)
+            add(editControls, BorderLayout.CENTER)
+            add(statusLine, BorderLayout.SOUTH)
         }
         writeValueField.addActionListener { writeSelectedRegisterOrField() }
 
@@ -374,7 +377,7 @@ class PeripheralRegistersPanel(
 
     fun onTargetHalted() {
         ApplicationManager.getApplication().invokeLater {
-            statusLabel.text = "Target halted"
+            statusLine.setRunning(false)
         }
     }
 
@@ -402,7 +405,7 @@ class PeripheralRegistersPanel(
 
     fun onTargetRunning() {
         ApplicationManager.getApplication().invokeLater {
-            statusLabel.text = "Target running"
+            statusLine.setRunning(true)
         }
     }
 
@@ -585,7 +588,7 @@ class PeripheralRegistersPanel(
     }
 
     private inner class CoreRegisterTableModel : AbstractTableModel() {
-        private val cols = arrayOf("Register", "Value", "")
+        private val cols = arrayOf("Register", "Value", "Change")
         private var rows: List<DapVariable> = emptyList()
 
         fun setRegisters(list: List<DapVariable>) {
@@ -658,5 +661,36 @@ class PeripheralRegistersPanel(
             }
             return out
         }
+    }
+}
+
+internal class PeripheralStatusLine : JPanel(BorderLayout()) {
+    val target = JBLabel("Target connecting").apply { font = font.deriveFont(Font.BOLD) }
+    val lastOperation = JBLabel("Ready").apply { horizontalAlignment = SwingConstants.TRAILING }
+
+    init {
+        add(target, BorderLayout.WEST)
+        add(lastOperation, BorderLayout.CENTER)
+    }
+
+    fun setRunning(running: Boolean) {
+        target.text = if (running) "Target running" else "Target halted"
+        target.foreground = if (running) JBColor(0x166534, 0x81CB8B) else JBColor(0x895A00, 0xF1C76A)
+    }
+}
+
+internal class CoreRegisterRenderer : DefaultTableCellRenderer() {
+    override fun getTableCellRendererComponent(
+        table: JTable, value: Any?, isSelected: Boolean, hasFocus: Boolean, row: Int, column: Int
+    ): Component {
+        super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
+        val changed = table.model.getValueAt(table.convertRowIndexToModel(row), 2) == "changed"
+        foreground = when {
+            isSelected -> table.selectionForeground
+            changed -> JBColor(0xAF2635, 0xFF838C)
+            else -> table.foreground
+        }
+        font = if (changed) table.font.deriveFont(Font.BOLD) else table.font
+        return this
     }
 }
