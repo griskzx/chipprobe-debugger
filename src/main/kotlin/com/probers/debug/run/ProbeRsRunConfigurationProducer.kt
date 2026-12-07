@@ -8,8 +8,8 @@ import com.intellij.openapi.util.Ref
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiElement
 import com.probers.debug.project.CargoEmbeddedDetector
-import java.io.File
-import java.nio.file.Paths
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
 
 /**
  * Enables right-clicking any `.rs` binary (`src/main.rs`, `src/bin/hello.rs`) or `Cargo.toml`
@@ -27,15 +27,13 @@ class ProbeRsRunConfigurationProducer : LazyRunConfigurationProducer<ProbeRsRunC
         sourceElement: Ref<PsiElement>
     ): Boolean {
         val vFile = context.location?.virtualFile ?: return false
-        val resolved = resolveTargetFromVirtualFile(vFile) ?: return false
-        val (cargoDir, binName) = resolved
-        val embedded = runCatching { CargoEmbeddedDetector.detectProjects(cargoDir.toPath()) }
-            .getOrNull()?.firstOrNull() ?: return false
-        if (embedded.chip.isNullOrBlank()) return false
-
-        val effectiveBin = binName ?: embedded.binaryTargets.firstOrNull() ?: embedded.name
-        configuration.name = "$effectiveBin (${embedded.chip})"
-        configuration.applyDetectedProject(embedded, effectiveBin)
+        val cargoDir = packageDirectory(vFile) ?: return false
+        val embedded = CargoEmbeddedDetector.detectProjects(cargoDir)
+            .firstOrNull { it.projectDir == cargoDir.toString() } ?: return false
+        val bin = CargoEmbeddedDetector.binaryForSource(cargoDir, vFile.toNioPath())
+            ?: embedded.defaultBinary ?: embedded.name
+        configuration.name = embedded.chip?.let { "$bin ($it)" } ?: bin
+        configuration.applyDetectedProject(embedded, bin)
         configuration.haltAfterReset = false
         return true
     }
@@ -45,36 +43,20 @@ class ProbeRsRunConfigurationProducer : LazyRunConfigurationProducer<ProbeRsRunC
         context: ConfigurationContext
     ): Boolean {
         val vFile = context.location?.virtualFile ?: return false
-        val (cargoDir, binName) = resolveTargetFromVirtualFile(vFile) ?: return false
-        val sameDir = runCatching {
-            Paths.get(configuration.workingDirectory).toAbsolutePath().normalize() ==
-                cargoDir.toPath().toAbsolutePath().normalize()
-        }.getOrDefault(false)
-        if (!sameDir) return false
-        return binName == null || configuration.cargoBinaryName == binName
+        val cargoDir = packageDirectory(vFile) ?: return false
+        val workingDir = try {
+            Path.of(configuration.workingDirectory).toAbsolutePath().normalize()
+        } catch (_: InvalidPathException) {
+            return false
+        }
+        if (workingDir != cargoDir) return false
+        return configuration.cargoBinaryName == CargoEmbeddedDetector.binaryForSource(cargoDir, vFile.toNioPath())
     }
 
-    private fun resolveTargetFromVirtualFile(vFile: VirtualFile): Pair<File, String?>? {
-        val ext = vFile.extension?.lowercase()
-        val isCargoToml = vFile.name.equals("Cargo.toml", ignoreCase = true)
-        if (ext != "rs" && !isCargoToml) return null
-
-        var dir = if (vFile.isDirectory) File(vFile.path) else File(vFile.path).parentFile
-        var steps = 0
-        while (dir != null && steps < 5) {
-            if (File(dir, "Cargo.toml").isFile &&
-                (File(dir, ".cargo/config.toml").isFile || File(dir, ".cargo/config").isFile || File(dir, "Embed.toml").isFile)
-            ) {
-                val binName = if (ext == "rs" && vFile.parent?.name == "bin") {
-                    vFile.nameWithoutExtension
-                } else {
-                    null
-                }
-                return dir to binName
-            }
-            dir = dir.parentFile
-            steps++
-        }
-        return null
+    private fun packageDirectory(vFile: VirtualFile): Path? {
+        if (!vFile.isInLocalFileSystem || vFile.isDirectory) return null
+        if (!vFile.extension.equals("rs", true) && !vFile.name.equals("Cargo.toml", true)) return null
+        val parent = vFile.toNioPath().toAbsolutePath().normalize().parent
+        return generateSequence(parent) { it.parent }.firstOrNull(CargoEmbeddedDetector::isPackageDirectory)
     }
 }

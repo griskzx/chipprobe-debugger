@@ -62,6 +62,7 @@ class CargoEmbeddedDetectorTest {
         assertEquals("STM32F439ZI", result.chip)
         assertEquals("thumbv7em-none-eabihf", result.targetTriple)
         assertEquals(listOf("blink", "firmware"), result.binaryTargets)
+        assertEquals("firmware", result.defaultBinary)
         assertEquals(root.resolve("app/target/thumbv7em-none-eabihf/debug/firmware").toString(), result.defaultElfPath)
         assertEquals(svd.toString(), result.svdCandidatePath)
         assertTrue(result.usesDefmt)
@@ -117,7 +118,159 @@ class CargoEmbeddedDetectorTest {
         write("dep/Embed.toml")
         write("host/Cargo.toml", "[package]\nname='host'\ndescription='defmt'\n# defmt = '1'")
         write("host/.cargo/config.toml", "# rustflags=['-Tdefmt.x']\n# DEFMT_LOG='trace'")
+        manifest("quiet/", "quiet")
+        write("quiet/.cargo/config.toml", "[build]\ntarget='thumbv6m-none-eabi'\n# DEFMT_LOG='trace'")
         val projects = CargoEmbeddedDetector.detectProjects(root).associate { it.name to it.usesDefmt }
-        assertEquals(mapOf("env" to true, "dep" to true, "host" to false), projects)
+        assertEquals(mapOf("env" to true, "dep" to true, "quiet" to false), projects)
+    }
+
+    @Test
+    fun detectsWorkspaceFromRootOrMemberAndResolvesBinariesInSharedTarget() {
+        write("Cargo.toml", """
+            [workspace]
+            members = ["boot", "app"]
+            default-members = ["app"]
+        """)
+        write(".cargo/config.toml", """
+            [target.other]
+            runner = "probe-rs run --chip OTHER"
+            [target.'cfg(all(target_arch = "arm", target_os = "none"))']
+            runner = "probe-rs run --chip STM32G071GB"
+            [build]
+            target = "thumbv6m-none-eabi"
+            [env]
+            DEFMT_LOG = "info"
+        """)
+        write("app/Cargo.toml", """
+            [package]
+            name = "app"
+            default-run = "app"
+            [[bin]]
+            name = "adc_probe"
+            path = "src/bin/adc_probe.rs"
+            [[bin]]
+            name = "app"
+            path = "src/bin/app.rs"
+            [dependencies]
+            stm32-metapac = { version = "21.0.0", features = ["stm32g071gb", "rt"] }
+        """)
+        write("app/src/bin/app.rs")
+        write("app/src/bin/adc_probe.rs")
+        write("boot/Cargo.toml", """
+            [package]
+            name = "bootstrap"
+            [[bin]]
+            name = "boot"
+            path = "src/bin/boot_nanox.rs"
+        """)
+        val bootSource = write("boot/src/bin/boot_nanox.rs")
+
+        val projects = CargoEmbeddedDetector.detectProjects(root)
+        assertEquals(listOf("app", "bootstrap"), projects.map { it.name })
+        val app = projects.first()
+        val memberDir = root.resolve("app")
+        assertEquals(app, CargoEmbeddedDetector.detectProjects(memberDir).single())
+        assertEquals(listOf("adc_probe", "app"), app.binaryTargets)
+        assertEquals("app", app.defaultBinary)
+        assertEquals("boot", projects.last().defaultBinary)
+        for (project in projects) {
+            assertEquals(root.toString(), project.workspaceRoot)
+            assertEquals(root.resolve("target").toString(), project.targetDirectory)
+            assertEquals("thumbv6m-none-eabi", project.targetTriple)
+            assertEquals("STM32G071GB", project.chip)
+            assertEquals(mapOf("DEFMT_LOG" to "info"), project.cargoEnv)
+            assertEquals(root.resolve("target/thumbv6m-none-eabi/debug/${project.defaultBinary}").toString(),
+                project.defaultElfPath)
+        }
+        assertEquals(root.resolve("target"), CargoEmbeddedDetector.resolveTargetDirectory(memberDir))
+        assertEquals(memberDir, CargoEmbeddedDetector.findPackageDirectoryForBinary(root, "adc_probe"))
+        assertEquals(root.resolve("boot"), CargoEmbeddedDetector.findPackageDirectoryForBinary(root, "boot"))
+        assertNull(CargoEmbeddedDetector.findPackageDirectoryForBinary(root, "missing"))
+        assertEquals("app", CargoEmbeddedDetector.binaryForSource(memberDir, memberDir.resolve("Cargo.toml")))
+        assertEquals("adc_probe", CargoEmbeddedDetector.binaryForSource(memberDir, memberDir.resolve("src/bin/adc_probe.rs")))
+        assertEquals("boot", CargoEmbeddedDetector.binaryForSource(root.resolve("boot"), bootSource))
+    }
+
+    @Test
+    fun resolvesGlobMembersAndMergesConfigAtItsDeclaringDirectory() {
+        write("Cargo.toml", """
+            [workspace]
+            members = ["crates/*"]
+            default-members = ["crates/zeta"]
+        """)
+        write(".cargo/config", """
+            [build]
+            target = 'thumbv6m-none-eabi'
+            target-dir = 'artifacts'
+            [env]
+            DEFMT_LOG = 'info'
+            BOARD_FILES = { value = "boards", force = true, relative = true }
+        """)
+        write("Embed.toml", "[default.general]\nchip = 'ROOT'")
+        manifest("crates/alpha/", "alpha")
+        manifest("crates/zeta/", "zeta")
+        write("crates/zeta/src/main.rs")
+        write("crates/zeta/.cargo/config.toml", """
+            [build]
+            target-dir = 'out'
+            [env]
+            DEFMT_LOG = { value = 'trace', force = true }
+        """)
+        write("crates/zeta/Embed.toml", "[default.general]\nchip = 'MEMBER'")
+
+        val projects = CargoEmbeddedDetector.detectProjects(root)
+        assertEquals(listOf("zeta", "alpha"), projects.map { it.name })
+        val zeta = projects.first()
+        val alpha = projects.last()
+        assertEquals("ROOT", alpha.chip)
+        assertEquals("MEMBER", zeta.chip)
+        assertEquals(mapOf("DEFMT_LOG" to "trace", "BOARD_FILES" to root.resolve("boards").toString()), zeta.cargoEnv)
+        assertEquals("info", alpha.cargoEnv["DEFMT_LOG"])
+        assertEquals(root.resolve("artifacts").toString(), alpha.targetDirectory)
+        assertEquals(root.resolve("crates/zeta/out").toString(), zeta.targetDirectory)
+        assertEquals(root.resolve("crates/zeta/out/thumbv6m-none-eabi/debug/zeta").toString(), zeta.defaultElfPath)
+        assertEquals(root.resolve("artifacts"), CargoEmbeddedDetector.resolveTargetDirectory(root))
+    }
+
+    @Test
+    fun infersChipsFromDependencyFeatures() {
+        val features = listOf(
+            Triple("stm32-metapac", "stm32g071gb", "STM32G071GB"),
+            Triple("embassy-nrf", "nrf52840", "nRF52840_xxAA"),
+            Triple("esp-hal", "esp32c3", "esp32c3"),
+            Triple("embassy-rp", "rp2040", "RP2040")
+        )
+        for ((dependency, feature, _) in features) {
+            write("$feature/Cargo.toml", """
+                [package]
+                name = "$feature"
+                [dependencies]
+                $dependency = { version = "1", features = ["$feature"] }
+            """)
+            write("$feature/Embed.toml")
+        }
+        val chips = CargoEmbeddedDetector.detectProjects(root).associate { it.name to it.chip }
+        assertEquals(features.associate { it.second to it.third }, chips)
+    }
+
+    @Test
+    fun detectsRuntimeWithAncestorMemoryScriptAndIgnoresCommentedDependencies() {
+        write("memory.x")
+        write("device/Cargo.toml", """
+            [package]
+            name = "device"
+            [dependencies]
+            cortex-m-rt = "0.7"
+        """)
+        write("host/Cargo.toml", """
+            [package]
+            name = "host"
+            [dependencies]
+            # cortex-m-rt = "0.7"
+            # stm32-metapac = { version = "1", features = ["stm32g071gb"] }
+        """)
+        val device = CargoEmbeddedDetector.detectProjects(root).single()
+        assertEquals("device", device.name)
+        assertNull(device.chip)
     }
 }

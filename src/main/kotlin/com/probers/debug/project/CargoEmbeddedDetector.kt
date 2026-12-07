@@ -2,106 +2,281 @@ package com.probers.debug.project
 
 import com.probers.debug.model.EmbeddedCargoProject
 import java.io.IOException
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.util.regex.PatternSyntaxException
 
 object CargoEmbeddedDetector {
     private val ignoredDirectories = setOf("target", ".git", ".gradle", ".intellijPlatform", "build")
     private val quoted = Regex(""""(?:\\.|[^"\\])*"|'[^']*'""")
     private val runnerWord = Regex(""""[^"]*"|'[^']*'|[^\s"']+""")
-    private val dependencyTable = Regex("""(?:^|\.)(?:dependencies|dev-dependencies|build-dependencies)$""")
-    private val defmtPackage = Regex("""\bpackage\s*=\s*["']defmt["']""")
+    private val dependencyTable = Regex("""(?:(?:target\..+|workspace)\.)?(?:dependencies|dev-dependencies|build-dependencies)""")
+    private val bareMetal = Regex("""(?:(?:thumbv|riscv|xtensa)[\w.-]*-none(?:-[\w.-]+)?|avr-[\w.-]+)""")
+    private val runtimes = setOf("cortex-m-rt", "riscv-rt", "esp-hal")
+    private val espChips = setOf("esp32", "esp32c3", "esp32s3", "esp32c6", "esp32h2")
 
     fun detectProjects(workspaceRoot: Path): List<EmbeddedCargoProject> {
         val root = workspaceRoot.toAbsolutePath().normalize()
         if (!Files.isDirectory(root)) return emptyList()
         return buildList {
             fun scan(dir: Path, depth: Int) {
-                readProject(dir)?.let { add(it) }
+                val manifest = tables(dir.resolve("Cargo.toml"))
+                val workspace = workspaceAt(dir, manifest)
+                if (workspace != null) {
+                    for (member in workspace.members) {
+                        val memberManifest = if (member == dir) manifest else tables(member.resolve("Cargo.toml"))
+                        readProject(member, memberManifest, workspace)?.let(::add)
+                    }
+                    return
+                }
+                if (manifest.any { it.name == "package" }) {
+                    readProject(dir, manifest, owningWorkspace(dir))?.let(::add)
+                }
                 if (depth < 3) children(dir).filter(::isProjectDirectory).forEach { scan(it, depth + 1) }
             }
             scan(root, 0)
         }
     }
 
-    private fun readProject(dir: Path): EmbeddedCargoProject? {
-        val manifestPath = dir.resolve("Cargo.toml")
-        if (!Files.isRegularFile(manifestPath)) return null
-        val configPath = listOf(".cargo/config.toml", ".cargo/config")
-            .map(dir::resolve).firstOrNull { Files.isRegularFile(it) }
-        val embedPath = dir.resolve("Embed.toml").takeIf { Files.isRegularFile(it) }
-        if (configPath == null && embedPath == null) return null
+    fun resolveTargetDirectory(projectOrWorkspaceDir: Path): Path {
+        val dir = projectOrWorkspaceDir.toAbsolutePath().normalize()
+        val workspace = owningWorkspace(dir)
+        return targetDirectory(dir, workspace, cargoConfig(configDirectories(dir, workspace)))
+    }
 
-        val manifest = entries(manifestPath)
-        val name = manifest.value("package", "name") ?: return null
-        val config = configPath?.let(::entries).orEmpty()
-        val embed = embedPath?.let(::entries).orEmpty()
-        val triple = config.value("build", "target")
-        val bins = manifest.filter { it.table == "[bin]" && it.key == "name" }
-            .mapNotNull { it.stringValue() }.distinct()
-            .ifEmpty { if (Files.isRegularFile(dir.resolve("src/main.rs"))) listOf(name) else emptyList() }
-        val defaultBin = manifest.value("package", "default-run")?.takeIf { it in bins } ?: bins.firstOrNull()
-        val elf = try {
-            defaultBin?.let { dir.resolve("target").resolve(triple.orEmpty()).resolve("debug").resolve(it) }
-        } catch (_: InvalidPathException) {
-            null
+    fun findPackageDirectoryForBinary(baseDir: Path, binaryName: String): Path? {
+        val base = baseDir.toAbsolutePath().normalize()
+        val workspace = owningWorkspace(base)
+        val candidates = if (workspace != null && base == workspace.root) workspace.members
+            else listOf(base) + workspace?.members.orEmpty()
+        return candidates.distinct().firstOrNull { dir ->
+            binaryName in binaries(dir, tables(dir.resolve("Cargo.toml"))).keys
         }
-        val runners = config.filter { it.key == "runner" && it.table.startsWith("target.") }
-        val targetRunner = runners.firstOrNull { unquote(it.table.removePrefix("target.")) == triple }
-        val chip = targetRunner?.let(::runnerChip)
-            ?: runners.firstNotNullOfOrNull { runner ->
-                val selector = unquote(runner.table.removePrefix("target."))
-                if (triple == null || selector.startsWith("cfg(")) runnerChip(runner) else null
-            }
-            ?: embed.value("default.general", "chip")
-            ?: embed.firstOrNull { it.key == "chip" }?.stringValue()
+    }
 
+    internal fun isPackageDirectory(dir: Path): Boolean =
+        tables(dir.resolve("Cargo.toml")).value("package", "name") != null
+
+    internal fun binaryForSource(dir: Path, source: Path): String? {
+        val base = dir.toAbsolutePath().normalize()
+        val file = base.resolve(source).normalize()
+        val manifest = tables(base.resolve("Cargo.toml"))
+        val bins = binaries(base, manifest)
+        return bins.entries.firstOrNull { it.value == file }?.key
+            ?: defaultBinary(manifest, bins.keys)
+            ?: manifest.value("package", "name")
+    }
+
+    private data class Workspace(val root: Path, val members: List<Path>)
+
+    private fun owningWorkspace(dir: Path): Workspace? =
+        generateSequence(dir) { it.parent }.take(5).mapNotNull { ancestor ->
+            workspaceAt(ancestor, tables(ancestor.resolve("Cargo.toml")))
+        }.firstOrNull { it.root == dir || dir in it.members }
+
+    private fun workspaceAt(dir: Path, manifest: List<Table>): Workspace? {
+        val workspace = manifest.firstOrNull { it.name == "workspace" } ?: return null
+        fun paths(key: String) = strings(workspace.fields[key]).flatMap { expandMember(dir, it) }
+        val members = paths("members").toMutableSet()
+        val rootPackage = manifest.any { it.name == "package" }
+        if (rootPackage) members.add(dir)
+        members.removeAll(paths("exclude").toSet())
+        val defaults = if (rootPackage && "default-members" !in workspace.fields) listOf(dir) else paths("default-members")
+        return Workspace(dir, (defaults.filter { it in members } + members).distinct())
+    }
+
+    // Expand only the requested path components to avoid traversing generated build trees.
+    private fun expandMember(root: Path, pattern: String): List<Path> {
+        // Glob characters are invalid in Windows Paths. Resolve a component only after expanding its glob.
+        val relative = pattern.replace(root.fileSystem.separator, "/")
+        if (relative.startsWith('/') || relative.getOrNull(1) == ':') return emptyList()
+        var dirs = listOf(root)
+        for (text in relative.split('/').filter { it.isNotEmpty() }) {
+            dirs = if (text.any { it in "*?[{" }) {
+                val matcher = try {
+                    root.fileSystem.getPathMatcher("glob:$text")
+                } catch (_: PatternSyntaxException) {
+                    return emptyList()
+                }
+                dirs.flatMap(::children).filter { isProjectDirectory(it) && matcher.matches(it.fileName) }
+            } else {
+                dirs.mapNotNull { resolvePath(it, text) }.filter { Files.isDirectory(it) }
+            }
+        }
+        return dirs.filter { Files.isRegularFile(it.resolve("Cargo.toml")) }
+    }
+
+    private fun configDirectories(dir: Path, workspace: Workspace?): List<Path> {
+        val root = workspace?.root
+        val ancestors = generateSequence(dir) { if (it == root) null else it.parent }
+        return if (root != null && dir.startsWith(root)) ancestors.toList() else ancestors.take(5).toList()
+    }
+
+    private data class Setting(val table: String, val key: String, val raw: String, val baseDir: Path)
+
+    private fun cargoConfig(dirs: List<Path>): List<Setting> = dirs.flatMap { dir ->
+        val file = listOf(".cargo/config.toml", ".cargo/config").map(dir::resolve).firstOrNull(Files::isRegularFile)
+        settings(dir, file)
+    }.distinctBy { it.table to it.key }
+
+    private fun settings(dir: Path, file: Path?): List<Setting> =
+        file?.let(::tables).orEmpty().flatMap { table ->
+            table.fields.map { (key, raw) -> Setting(table.name, key, raw, dir) }
+        }
+
+    private fun targetDirectory(dir: Path, workspace: Workspace?, config: List<Setting>): Path {
+        val setting = config.firstOrNull { it.table == "build" && it.key == "target-dir" }
+        return setting?.raw?.let(::string)?.let { resolvePath(setting.baseDir, it) }
+            ?: (workspace?.root ?: dir).resolve("target")
+    }
+
+    private fun readProject(dir: Path, manifest: List<Table>, workspace: Workspace?): EmbeddedCargoProject? {
+        val name = manifest.value("package", "name") ?: return null
+        val dirs = configDirectories(dir, workspace)
+        val config = cargoConfig(dirs)
+        val embedFiles = dirs.map { it.resolve("Embed.toml") }.filter(Files::isRegularFile)
+        val embed = embedFiles.flatMap { settings(it.parent, it) }.distinctBy { it.table to it.key }
+        val triple = config.firstOrNull { it.table == "build" && it.key == "target" }?.raw?.let(::string)
+            ?: manifest.value("build", "target")
+        val runners = config.filter { it.key == "runner" && it.table.startsWith("target.") }
+        val deps = dependencies(manifest, workspace)
+        val chip = runners.sortedBy {
+            val selector = it.table.removePrefix("target.")
+            when {
+                selector == triple -> 0
+                selector.startsWith("cfg(") -> 1
+                else -> 2
+            }
+        }.firstNotNullOfOrNull { runnerChip(it.raw) }
+            ?: embed.firstOrNull { it.table == "default.general" && it.key == "chip" }?.raw?.let(::string)
+            ?: embed.firstNotNullOfOrNull { if (it.key == "chip") string(it.raw) else null }
+            ?: deps.firstNotNullOfOrNull(::featureChip)
+        val env = config.filter { it.table == "env" }.mapNotNull { setting ->
+            environmentValue(setting)?.let { setting.key to it }
+        }.toMap()
+        val defmtConfig = "DEFMT_LOG" in env || config.any { it.key == "rustflags" && "-Tdefmt.x" in it.raw }
+        if (chip == null && embedFiles.isEmpty() && triple?.matches(bareMetal) != true && !defmtConfig &&
+            runners.none { "probe-rs" in it.raw || "probe-run" in it.raw } &&
+            !(deps.any { it.name in runtimes } && dirs.any { Files.isRegularFile(it.resolve("memory.x")) })
+        ) return null
+
+        val bins = binaries(dir, manifest).keys.toList()
+        val defaultBin = defaultBinary(manifest, bins)
+        val targetDir = targetDirectory(dir, workspace, config)
+        val elf = resolvePath(targetDir, triple.orEmpty())?.resolve("debug")?.let { debug ->
+            defaultBin?.let { resolvePath(debug, it) }
+        }
         return EmbeddedCargoProject(
             name = name,
             projectDir = dir.toString(),
-            manifestPath = manifestPath.toString(),
+            manifestPath = dir.resolve("Cargo.toml").toString(),
             chip = chip,
             targetTriple = triple,
             binaryTargets = bins,
             defaultElfPath = elf?.toString(),
-            usesDefmt = manifest.any(::isDefmtDependency) || config.any {
-                (it.table == "env" && it.key == "DEFMT_LOG") ||
-                    (it.key == "rustflags" && "-Tdefmt.x" in it.raw)
-            },
-            svdCandidatePath = findSvd(dir)?.toString()
+            usesDefmt = defmtConfig || deps.any { it.name == "defmt" || it.name == "defmt-rtt" },
+            svdCandidatePath = findSvd(dir, targetDir)?.toString(),
+            defaultBinary = defaultBin,
+            targetDirectory = targetDir.toString(),
+            workspaceRoot = workspace?.root?.toString(),
+            cargoEnv = env
         )
     }
 
-    private fun runnerChip(entry: Entry): String? {
-        val words = if (entry.raw.startsWith("[")) {
-            quoted.findAll(entry.raw).map { unquote(it.value) }.toList()
-        } else {
-            runnerWord.findAll(entry.stringValue() ?: return null).map { unquote(it.value) }.toList()
+    private fun environmentValue(setting: Setting): String? {
+        string(setting.raw)?.let { return it }
+        val fields = inlineFields(setting.raw)
+        val value = fields["value"]?.let(::string) ?: return null
+        return if (fields["relative"] == "true") resolvePath(setting.baseDir, value)?.toString() else value
+    }
+
+    private fun resolvePath(base: Path, value: String): Path? = try {
+        base.resolve(value).normalize()
+    } catch (_: InvalidPathException) {
+        null
+    }
+
+    private fun binaries(dir: Path, manifest: List<Table>): Map<String, Path?> {
+        val pkg = manifest.firstOrNull { it.name == "package" } ?: return emptyMap()
+        val packageName = pkg.fields["name"]?.let(::string) ?: return emptyMap()
+        val implicit = buildMap<String, Path> {
+            val main = dir.resolve("src/main.rs")
+            if (Files.isRegularFile(main)) put(packageName, main)
+            for (file in children(dir.resolve("src/bin"))) {
+                val name = file.fileName.toString()
+                if (name.endsWith(".rs") && Files.isRegularFile(file)) put(name.removeSuffix(".rs"), file)
+                val nestedMain = file.resolve("main.rs")
+                if (Files.isRegularFile(nestedMain)) put(name, nestedMain)
+            }
         }
+        return buildMap {
+            for (bin in manifest.filter { it.name == "[bin]" }) {
+                val name = bin.fields["name"]?.let(::string) ?: continue
+                val path = bin.fields["path"]?.let(::string)?.let { resolvePath(dir, it) } ?: implicit[name]
+                put(name, path)
+            }
+            if (pkg.fields["autobins"] != "false") {
+                for ((name, path) in implicit) if (name !in keys && path !in values) put(name, path)
+            }
+        }
+    }
+
+    private fun defaultBinary(manifest: List<Table>, bins: Collection<String>): String? =
+        manifest.value("package", "default-run")?.takeIf { it in bins } ?: bins.firstOrNull()
+
+    private fun runnerChip(raw: String): String? {
+        val words = if (raw.startsWith("[")) strings(raw)
+            else runnerWord.findAll(string(raw) ?: return null).map { unquote(it.value) }.toList()
         val index = words.indexOfFirst { it == "--chip" || it.startsWith("--chip=") }
         if (index < 0) return null
         val chip = if (words[index] == "--chip") words.getOrNull(index + 1) else words[index].substringAfter('=')
         return chip?.takeIf { it.isNotBlank() && !it.startsWith('-') }
     }
 
-    private fun isDefmtDependency(entry: Entry): Boolean {
-        if (dependencyTable.containsMatchIn(entry.table)) {
-            return entry.key in setOf("defmt", "defmt-rtt") || defmtPackage.containsMatchIn(entry.raw)
+    private data class Dependency(val name: String, val features: List<String>)
+
+    private fun dependencies(manifest: List<Table>, workspace: Workspace?): List<Dependency> {
+        val inherited by lazy {
+            val rootManifest = workspace?.root?.resolve("Cargo.toml")?.let(::tables).orEmpty()
+            dependencyFields(rootManifest.filter { it.name.startsWith("workspace.") }).toMap()
         }
-        val parent = entry.table.substringBeforeLast('.', "")
-        if (!dependencyTable.containsMatchIn(parent)) return false
-        return unquote(entry.table.substringAfterLast('.')) in setOf("defmt", "defmt-rtt") ||
-            (entry.key == "package" && entry.stringValue() == "defmt")
+        return dependencyFields(manifest.filterNot { it.name.startsWith("workspace.") }).map { (key, fields) ->
+            val defaults = if (fields["workspace"] == "true") inherited[key].orEmpty() else emptyMap()
+            Dependency((fields["package"] ?: defaults["package"])?.let(::string) ?: key,
+                strings(fields["features"]) + strings(defaults["features"]))
+        }
     }
 
-    private fun findSvd(dir: Path): Path? {
+    private fun dependencyFields(tables: List<Table>): List<Pair<String, Map<String, String>>> = buildList {
+        for ((section, fields) in tables) {
+            if (dependencyTable.matches(section)) {
+                fields.forEach { (key, raw) -> add(key to inlineFields(raw)) }
+            } else if (dependencyTable.matches(section.substringBeforeLast('.', ""))) {
+                add(section.substringAfterLast('.') to fields)
+            }
+        }
+    }
+
+    private fun featureChip(dep: Dependency): String? = when (dep.name) {
+        "stm32-metapac", "embassy-stm32" -> dep.features.firstOrNull { it.matches(Regex("stm32[a-z][a-z0-9]+")) }?.uppercase()
+        "embassy-nrf" -> "nRF52840_xxAA".takeIf { "nrf52840" in dep.features }
+        "esp-hal", "esp-backtrace" -> dep.features.firstOrNull { it in espChips }
+        "rp2040-hal" -> "RP2040"
+        "embassy-rp" -> "RP2040".takeIf { "rp2040" in dep.features }
+        else -> null
+    }
+
+    private fun findSvd(dir: Path, targetDir: Path): Path? {
         val entries = children(dir)
         entries.firstOrNull { it.fileName.toString().endsWith(".svd", true) && Files.isRegularFile(it) }
             ?.let { return it }
         return entries.firstNotNullOfOrNull {
-            if (isProjectDirectory(it) && !Files.isRegularFile(it.resolve("Cargo.toml"))) findSvd(it) else null
+            if (it != targetDir && isProjectDirectory(it) && !Files.isRegularFile(it.resolve("Cargo.toml"))) {
+                findSvd(it, targetDir)
+            } else null
         }
     }
 
@@ -109,19 +284,22 @@ object CargoEmbeddedDetector {
         Files.newDirectoryStream(dir).use { it.sorted() }
     } catch (_: IOException) {
         emptyList()
-    } catch (_: java.nio.file.DirectoryIteratorException) {
+    } catch (_: DirectoryIteratorException) {
         emptyList()
     }
 
     private fun isProjectDirectory(path: Path): Boolean =
         path.fileName.toString() !in ignoredDirectories && Files.isDirectory(path, NOFOLLOW_LINKS)
 
-    private data class Entry(val table: String, val key: String, val raw: String) {
-        fun stringValue(): String? = raw.takeIf(quoted::matches)?.let(::unquote)
-    }
+    private data class Table(val name: String, val fields: MutableMap<String, String> = linkedMapOf())
 
-    private fun List<Entry>.value(table: String, key: String): String? =
-        firstOrNull { it.table == table && it.key == key }?.stringValue()
+    private fun List<Table>.value(table: String, key: String): String? =
+        firstOrNull { it.name == table }?.fields?.get(key)?.let(::string)
+
+    private fun string(raw: String): String? = raw.takeIf(quoted::matches)?.let(::unquote)
+
+    private fun strings(raw: String?): List<String> =
+        if (raw?.startsWith('[') == true) quoted.findAll(raw).map { unquote(it.value) }.toList() else emptyList()
 
     private fun unquote(text: String): String = when {
         text.startsWith('"') && text.endsWith('"') -> text.removeSurrounding("\"")
@@ -129,31 +307,67 @@ object CargoEmbeddedDetector {
         else -> text.removeSurrounding("'")
     }
 
-    // Read table-scoped assignments. Keep quoted '#' characters and multiline runner/rustflags arrays.
-    private fun entries(path: Path): List<Entry> {
+    private fun inlineFields(raw: String): Map<String, String> {
+        if (!raw.startsWith('{') || !raw.endsWith('}')) return emptyMap()
+        return split(raw.substring(1, raw.lastIndex), ',').mapNotNull { field ->
+            if ('=' !in field) null else unquote(field.substringBefore('=').trim()) to field.substringAfter('=').trim()
+        }.toMap()
+    }
+
+    // Split only at top level, keeping quoted selectors, commas in env values and arrays of features intact.
+    private fun split(text: String, separator: Char): List<String> = buildList {
+        var quote = ' '
+        var escaped = false
+        var nesting = 0
+        var start = 0
+        for ((index, ch) in text.withIndex()) {
+            when {
+                escaped -> escaped = false
+                quote == '"' && ch == '\\' -> escaped = true
+                quote != ' ' && ch == quote -> quote = ' '
+                quote != ' ' -> Unit
+                ch in "\"'" -> quote = ch
+                ch == '[' || ch == '{' -> nesting++
+                ch == ']' || ch == '}' -> nesting--
+                ch == separator && nesting == 0 -> {
+                    add(text.substring(start, index))
+                    start = index + 1
+                }
+            }
+        }
+        add(text.substring(start))
+    }
+
+    // Retain each [[bin]] table separately so explicit names can be associated with their source paths.
+    private fun tables(path: Path): List<Table> {
+        if (!Files.isRegularFile(path)) return emptyList()
         val lines = try {
             Files.readAllLines(path)
         } catch (_: IOException) {
             return emptyList()
         }
         return buildList {
-            var table = ""
+            var table = Table("").also(::add)
             var index = 0
             while (index < lines.size) {
                 val line = uncomment(lines[index++]).trim()
                 if (line.startsWith('[') && line.endsWith(']')) {
-                    table = line.substring(1, line.lastIndex).trim()
+                    val name = split(line.substring(1, line.lastIndex), '.').joinToString(".") { unquote(it.trim()) }
+                    table = Table(name).also(::add)
                 } else if ('=' in line) {
                     val key = unquote(line.substringBefore('=').trim())
                     val raw = buildString {
                         append(line.substringAfter('=').trim())
-                        if (startsWith("[")) {
-                            while (!endsWith("]") && index < lines.size) {
-                                append(' ').append(uncomment(lines[index++]).trim())
-                            }
+                        val closing = when (firstOrNull()) {
+                            '[' -> ']'
+                            '{' -> '}'
+                            else -> null
+                        }
+                        if (closing != null) {
+                            while (!endsWith(closing) && index < lines.size) append(' ').append(uncomment(lines[index++]).trim())
                         }
                     }
-                    add(Entry(table, key, raw))
+                    table.fields[key] = raw
                 }
             }
         }

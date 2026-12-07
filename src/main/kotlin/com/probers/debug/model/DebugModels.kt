@@ -50,6 +50,11 @@ data class ProbeInfo(
         }
 }
 
+data class ProbeChipTarget(
+    val name: String,
+    val series: String
+)
+
 data class ProbeRsLaunchSettings(
     val mode: DebugSessionMode = DebugSessionMode.LAUNCH,
     val probeRsExecutable: String = "probe-rs",
@@ -73,7 +78,9 @@ data class ProbeRsLaunchSettings(
     val svdFilePath: String = "",
     val rttEnabled: Boolean = true,
     val rttChannels: List<RttChannelConfig> = listOf(RttChannelConfig(0, "defmt", RttDataFormat.DEFMT, true)),
-    val consoleLogLevel: String = "Info"
+    val consoleLogLevel: String = "Info",
+    val envVars: Map<String, String> = emptyMap(),
+    val passParentEnvs: Boolean = true
 )
 
 data class EmbeddedCargoProject(
@@ -85,7 +92,11 @@ data class EmbeddedCargoProject(
     val binaryTargets: List<String>,
     val defaultElfPath: String?,
     val usesDefmt: Boolean,
-    val svdCandidatePath: String? = null
+    val svdCandidatePath: String? = null,
+    val defaultBinary: String? = binaryTargets.firstOrNull(),
+    val targetDirectory: String? = null,
+    val workspaceRoot: String? = null,
+    val cargoEnv: Map<String, String> = emptyMap()
 )
 
 enum class DefmtLogLevel {
