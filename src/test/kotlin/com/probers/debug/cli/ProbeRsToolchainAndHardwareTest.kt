@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -173,5 +174,80 @@ class ProbeRsToolchainAndHardwareTest {
             Error: Unable to communicate with debug port
         """.trimIndent()
         assertFalse(ProbeRsHardwareOps.hasDetectedBusTarget(disconnectedInfo))
+    }
+
+    @Test
+    fun recognizesIndividualVerboseCoreSightEntries() {
+        val entries = listOf(
+            "Debug Port: DPv1, MINDP",
+            "0 MemoryAP (AmbaAhb3)",
+            "0xf0000000 ROM Table (Class 1), Designer: STMicroelectronics"
+        )
+        for (entry in entries) {
+            val node = "│   └── $entry"
+            assertTrue(entry, ProbeRsHardwareOps.hasDetectedBusTarget(node))
+            assertEquals(listOf(entry), ProbeRsHardwareOps.extractBusDetails(node))
+        }
+        val verbose = List(6) { "Part: component $it" } + entries
+        assertEquals(entries, ProbeRsHardwareOps.extractBusDetails(verbose.joinToString("\n")).take(3))
+        assertFalse(ProbeRsHardwareOps.hasDetectedBusTarget("Error: could not read DPIDR or locate a MemoryAP"))
+    }
+
+    @Test
+    fun snifferShowsTheSelectedChipReadAndOnlyRelevantBusDiagnostics() {
+        assumeTrue(File("/bin/sh").canExecute())
+        val script = tempFolder.newFile("probe-rs").apply {
+            writeText("""
+                #!/bin/sh
+                case "$1" in
+                  list) echo '[0]: J-Link_J-Link Plus -- 1366:1020:000608888112 (J-Link)' ;;
+                  chip) echo 'RAM: 0x20000000..0x20009000 (36 KiB)' ;;
+                  info) echo "$*" > info.args
+                        printf '%s\n' "${'$'}INFO_LOG"; exit "${'$'}INFO_STATUS" ;;
+                  read) echo "$*" > read.args
+                        printf '%s\n' "${'$'}READ_LOG"; exit "${'$'}READ_STATUS" ;;
+                  *) exit 2 ;;
+                esac
+            """.trimIndent())
+            assertTrue(setExecutable(true))
+        }
+        val topology = "Debug Port: DPv1, MINDP, Designer: ARM Ltd\n└── 0 MemoryAP (AmbaAhb3)"
+        val error = "Error: The connected chip could not automatically be determined."
+        fun sniff(infoStatus: Int, info: String, readStatus: Int, read: String) =
+            ProbeRsHardwareOps.sniffTargetConnection(
+                "STM32G071GB", "1366:1020:000608888112", baseDir = tempFolder.root,
+                probeRsExecutable = script.absolutePath, passParentEnvs = false,
+                customEnv = mapOf(
+                    "INFO_LOG" to info, "INFO_STATUS" to infoStatus.toString(),
+                    "READ_LOG" to read, "READ_STATUS" to readStatus.toString()
+                )
+            )
+
+        val bothSucceeded = sniff(0, topology, 0, "00000000")
+        assertTrue(bothSucceeded.mcuConnected)
+        assertEquals("目标芯片握手成功 (STM32G071GB @ 0x20000000 = 0x00000000)", bothSucceeded.detectedDetails.first())
+        assertTrue(bothSucceeded.rawOutput.contains(topology))
+        val probeFlags = "--protocol swd --speed 4000 --probe 1366:1020:000608888112"
+        assertEquals("info --verbose $probeFlags", tempFolder.root.resolve("info.args").readText().trim())
+        assertEquals("read --chip STM32G071GB $probeFlags --format simple-hex b32 0x20000000 1",
+            tempFolder.root.resolve("read.args").readText().trim())
+
+        val chipSucceeded = sniff(1, error, 0, "20000000: 0x1234abcd\nRead complete")
+        assertTrue(chipSucceeded.mcuConnected)
+        assertEquals("目标芯片握手成功 (STM32G071GB @ 0x20000000 = 0x1234ABCD)", chipSucceeded.detectedDetails.first())
+        assertFalse(chipSucceeded.rawOutput.contains("probe-rs info"))
+        assertFalse(chipSucceeded.rawOutput.contains(error))
+        assertTrue(chipSucceeded.rawOutput.contains("1234abcd"))
+
+        val busOnly = sniff(0, topology, 1, "Error: target memory is protected")
+        assertTrue(busOnly.mcuConnected)
+        assertTrue(busOnly.summaryTitle.contains("附加受限"))
+        assertTrue(busOnly.rawOutput.contains(topology))
+        assertTrue(busOnly.rawOutput.contains("target memory is protected"))
+
+        val failed = sniff(1, error, 1, "Error: target did not respond")
+        assertFalse(failed.mcuConnected)
+        assertTrue(failed.rawOutput.contains(error))
+        assertTrue(failed.rawOutput.contains("Error: target did not respond"))
     }
 }

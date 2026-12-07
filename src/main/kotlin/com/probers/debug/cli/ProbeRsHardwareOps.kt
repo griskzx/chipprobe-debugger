@@ -54,6 +54,15 @@ object ProbeRsHardwareOps {
         """^\s*(NVM|RAM)\s*:\s*0x([0-9a-fA-F_]+)\.\.0x([0-9a-fA-F_]+)\s*\(([^)]+)\)"""
     )
     private val CORE_LINE_REGEX = Regex("""^\s*-\s*(.+)$""")
+    private val READ_WORD_REGEX = Regex("""(?:(?:0x)?[0-9a-f]+:\s*)?(?:0x)?([0-9a-f]{1,8})""", RegexOption.IGNORE_CASE)
+    private val BUS_TOPOLOGY = Regex(
+        """^(?:Debug Port:\s*(?:DPv\d+|Version\s+\d+)|(?:(?:0x[0-9a-f]+|\d+)\s+)?(?:MemoryAP|Memory Access Port|ROM Table)\b)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BUS_IDENTIFIER = Regex(
+        """\b(?:DPIDR|idcode)\s*[:=]\s*0x[0-9a-f]+|^Memory Map:|^(?:ARM Chip|RISC-V Chip|Xtensa)\b|\bComponent\s+0x[0-9a-f]+|\bDesigner:\s*(?!None\b)[a-z0-9]""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun parseHexOrSizeNumber(raw: String): Long? {
         val text = raw.trim().replace("_", "").replace(",", "")
@@ -263,15 +272,11 @@ object ProbeRsHardwareOps {
             }
         }
 
-        // Stage 2A: Bus-level target discovery (`probe-rs info`)
-        val infoArgs = buildList {
-            add(resolvedExe)
-            add("info")
-            addAll(commonProbeFlags)
-        }
+        // Verbose info enumerates the bus directly, including chips without automatic YAML identification.
+        val infoArgs = listOf(resolvedExe, "info", "--verbose") + commonProbeFlags
         val infoOutcome = runCli(infoArgs, customEnv, passParentEnvs, baseDir, timeoutSeconds = 10)
         val busDetected = hasDetectedBusTarget(infoOutcome.output)
-        val details = extractBusDetails(infoOutcome.output).toMutableList()
+        val details = mutableListOf<String>()
 
         // Stage 2B: Exact chip attach + non-destructive 4-byte memory read when chip is configured
         var chipReadSucceeded = false
@@ -287,6 +292,8 @@ object ProbeRsHardwareOps {
                 add("--chip")
                 add(trimmedChip)
                 addAll(commonProbeFlags)
+                add("--format")
+                add("simple-hex")
                 add("b32")
                 add(addrHex)
                 add("1")
@@ -295,13 +302,16 @@ object ProbeRsHardwareOps {
             chipReadOutput = readOutcome.output
             if (readOutcome.exitCode == 0) {
                 chipReadSucceeded = true
-                val sampleWord = readOutcome.output.trim().lineSequence().lastOrNull()?.trim().orEmpty()
-                if (sampleWord.isNotEmpty()) {
-                    details.add(0, "目标芯片握手成功 ($trimmedChip @ $addrHex = 0x$sampleWord)")
-                }
+                val word = chipReadOutput.lineSequence().mapNotNull {
+                    READ_WORD_REGEX.matchEntire(it.trim())?.groupValues?.get(1)
+                }.firstOrNull()
+                val sample = word?.let { " @ $addrHex = 0x${it.uppercase(Locale.ROOT).padStart(8, '0')}" }.orEmpty()
+                details.add("目标芯片握手成功 ($trimmedChip$sample)")
             }
         }
 
+        val showBusInfo = infoOutcome.exitCode == 0 || !chipReadSucceeded
+        if (showBusInfo) details.addAll(extractBusDetails(infoOutcome.output))
         if (memInfo != null) {
             if (memInfo.cores.isNotEmpty()) {
                 details.add("内核架构: ${memInfo.cores.joinToString(", ")}")
@@ -314,14 +324,15 @@ object ProbeRsHardwareOps {
             }
         }
 
-        val mcuConnected = chipReadSucceeded || busDetected
         val combinedRaw = buildString {
-            appendLine("=== probe-rs info (${protocol.displayName}, ${speedKhz} kHz) ===")
-            appendLine(infoOutcome.output.trim().ifEmpty { "(无输出)" })
-            if (chipReadOutput.isNotBlank()) {
-                appendLine()
+            if (showBusInfo) {
+                appendLine("=== probe-rs info --verbose (${protocol.displayName}, ${speedKhz} kHz) ===")
+                appendLine(infoOutcome.output.trim().ifEmpty { "(无输出)" })
+            }
+            if (trimmedChip.isNotEmpty()) {
+                if (showBusInfo) appendLine()
                 appendLine("=== probe-rs read ($trimmedChip) ===")
-                appendLine(chipReadOutput.trim())
+                appendLine(chipReadOutput.trim().ifEmpty { "(无输出)" })
             }
         }.trim()
 
@@ -378,37 +389,22 @@ object ProbeRsHardwareOps {
         }
     }
 
-    internal fun hasDetectedBusTarget(infoOutput: String): Boolean {
-        if (infoOutput.isBlank()) return false
-        val positivePatterns = listOf(
-            Regex("""Debug Port:\s*Version""", RegexOption.IGNORE_CASE),
-            Regex("""DPIDR""", RegexOption.IGNORE_CASE),
-            Regex("""Memory Map:""", RegexOption.IGNORE_CASE),
-            Regex("""ARM Chip|RISC-V Chip|Xtensa""", RegexOption.IGNORE_CASE),
-            Regex("""Component\s+0x[0-9a-fA-F]+""", RegexOption.IGNORE_CASE),
-            Regex("""Designer:\s*(?!None)[A-Za-z0-9 ]+""", RegexOption.IGNORE_CASE),
-            Regex("""idcode\s*[:=]\s*0x[0-9a-fA-F]+""", RegexOption.IGNORE_CASE)
-        )
-        return positivePatterns.any { it.containsMatchIn(infoOutput) }
+    private fun busLines(output: String): Sequence<String> = output.lineSequence().map { line ->
+        line.trimEnd().trimStart { it.isWhitespace() || it in "│├└─" }
+    }
+
+    internal fun hasDetectedBusTarget(infoOutput: String): Boolean = busLines(infoOutput).any {
+        BUS_TOPOLOGY.containsMatchIn(it) || BUS_IDENTIFIER.containsMatchIn(it)
     }
 
     internal fun extractBusDetails(infoOutput: String): List<String> {
-        if (infoOutput.isBlank()) return emptyList()
-        return infoOutput.lineSequence()
-            .map { it.trim() }
-            .filter { line ->
-                line.isNotEmpty() && (
-                    line.startsWith("ARM Chip", ignoreCase = true) ||
-                        line.startsWith("RISC-V", ignoreCase = true) ||
-                        line.startsWith("Debug Port:", ignoreCase = true) ||
-                        line.contains("Designer:", ignoreCase = true) ||
-                        line.contains("Part:", ignoreCase = true) ||
-                        line.contains("ROM Table", ignoreCase = true) ||
-                        line.contains("Cortex-", ignoreCase = true)
-                    )
-            }
-            .take(6)
-            .toList()
+        val (topology, other) = busLines(infoOutput).distinct().partition(BUS_TOPOLOGY::containsMatchIn)
+        val details = other.filter { line ->
+            BUS_IDENTIFIER.containsMatchIn(line) || line.startsWith("RISC-V", ignoreCase = true) ||
+                line.contains("Part:", ignoreCase = true) || line.contains("ROM Table", ignoreCase = true) ||
+                line.contains("Cortex-", ignoreCase = true)
+        }
+        return (topology + details).take(6)
     }
 
     /**
