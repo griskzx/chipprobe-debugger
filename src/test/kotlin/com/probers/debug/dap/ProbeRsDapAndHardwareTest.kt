@@ -16,6 +16,8 @@ import com.probers.debug.svd.SvdParser
 import com.probers.debug.ui.BuiltInSvdPresets
 import com.probers.debug.ui.PeripheralRegistersPanel
 import com.probers.debug.xdebug.MultiRadixFormatter
+import com.probers.debug.xdebug.PhysicalStepOut
+import com.probers.debug.xdebug.StepOutPlan
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -366,6 +368,70 @@ class ProbeRsDapAndHardwareTest {
 
     @Test
     fun test1CortexMHardwareSession() = exerciseFirmware("test1")
+
+    @Test
+    fun test1MeanStepOutHardwareSession() {
+        val selector = System.getenv("PROBE_RS_HW_PROBE").orEmpty()
+        assumeTrue("Select the Nucleo to run the physical Step Out regression", selector.isNotBlank())
+        val project = CargoEmbeddedDetector.detectProjects(Paths.get("").toAbsolutePath()).single { it.name == "test1" }
+        val source = File(project.projectDir, "src/dsp.rs")
+        val settings = ProbeRsLaunchSettings(chip = requireNotNull(project.chip), probeSelector = selector,
+            workingDirectory = project.projectDir, programBinary = requireNotNull(project.defaultElfPath),
+            cargoTargetTriple = requireNotNull(project.targetTriple), haltAfterReset = false, rttEnabled = false)
+        val ready = CountDownLatch(1)
+        val stops = LinkedBlockingQueue<DapStoppedEvent>()
+        ProbeRsDapClient.spawnProcess(settings).use { client ->
+            client.addListener(object : ProbeRsDapListener {
+                override fun onInitialized() = ready.countDown()
+                override fun onStopped(event: DapStoppedEvent) { stops.add(event) }
+            })
+            fun framesAfterStop(): Pair<DapStoppedEvent, List<DapStackFrame>> {
+                val event = requireNotNull(stops.poll(10, TimeUnit.SECONDS)) { "No hardware stop" }
+                val frames = client.stackTracePage(requireNotNull(event.threadId), 0, 50).get(10, TimeUnit.SECONDS).stackFrames
+                println("stop=$event stack=" + frames.joinToString("\n") { "${it.name} ${it.instructionPointerReference} ${it.source?.path}:${it.line}" })
+                return event to frames
+            }
+            val caps = client.initialize().get(10, TimeUnit.SECONDS)
+            println("Step Out capabilities=$caps")
+            client.launchOrAttach(settings).get(120, TimeUnit.SECONDS)
+            assertTrue(ready.await(10, TimeUnit.SECONDS))
+            val entry = client.setBreakpoints(source.path, listOf(DapSourceBreakpoint(41))).get(10, TimeUnit.SECONDS).single()
+            assertTrue("Entry breakpoint: $entry", entry.verified)
+            stops.clear()
+            client.configurationDone().get(10, TimeUnit.SECONDS)
+            val (hit, frames) = framesAfterStop()
+            assertTrue(frames.first().name.contains("mean_q8"))
+            val tid = requireNotNull(hit.threadId)
+            val userBp = client.setBreakpoints(source.path, listOf(DapSourceBreakpoint(23))).get(10, TimeUnit.SECONDS).single()
+            assertTrue("Caller breakpoint: $userBp", userBp.verified)
+            println("entry=$entry user=$userBp triple=${settings.cargoTargetTriple}")
+            val expectedReturn = requireNotNull(StepOutPlan.codeAddress(frames[1].instructionPointerReference)) + 2
+            val userAddress = requireNotNull(StepOutPlan.codeAddress(userBp.instructionReference))
+            val error = AtomicReference<Throwable?>()
+            val stepping = PhysicalStepOut(client, project.projectDir, settings.cargoTargetTriple,
+                hasBreakpointAt = { it == userAddress },
+                mayBeUserStop = { StepOutPlan.codeAddress(it.instructionPointerReference) == userAddress },
+                restoreUnknownSourceBreakpoints = {}, onFailure = { _, ex -> error.set(ex) })
+            try {
+                stepping.start(tid, frames)
+                var stopped = framesAfterStop()
+                while (stepping.stopped(stopped.first, stopped.second)) stopped = framesAfterStop()
+                assertEquals(null, error.get())
+                val returned = stopped.second.first()
+                assertTrue("Step Out should return to Filter::update: $returned", returned.name.contains("Filter::update"))
+                assertEquals("Must stop at this activation's return instruction", expectedReturn,
+                    StepOutPlan.codeAddress(returned.instructionPointerReference))
+                assertEquals("Unexpected user frame behind caller", frames[2].name, stopped.second[1].name)
+                client.continueExecution(tid).get(10, TimeUnit.SECONDS)
+                val (nextStop, nextStack) = framesAfterStop()
+                assertEquals("breakpoint", nextStop.reason)
+                assertEquals("Original user breakpoint must survive Step Out", userAddress,
+                    StepOutPlan.codeAddress(nextStack.first().instructionPointerReference))
+            } finally {
+                stepping.cancel()
+            }
+        }
+    }
 
     @Test
     fun test2EmbassyHardwareSession() = exerciseFirmware("test2")

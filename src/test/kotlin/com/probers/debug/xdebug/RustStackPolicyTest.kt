@@ -1,0 +1,122 @@
+package com.probers.debug.xdebug
+
+import com.probers.debug.dap.DapSource
+import com.probers.debug.dap.DapStackFrame
+import com.probers.debug.dap.DapStoppedEvent
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class RustStackPolicyTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    private val mean = frame("mean_q8", "src/dsp.rs", "0x0800142a")
+    private val caller = frame("Filter::update", "src/dsp.rs", "0x0800123e")
+    private val library = frame("unchecked_add #[inline]", "/rustc/hash/library/core/src/num/uint_macros.rs", "0x08004430")
+    private val step = DapStoppedEvent("step", threadId = 2)
+
+    @Test
+    fun blocksNumericMacroBeforeFileLookupAndLargeMacroDefinitionsOnlyInToolchain() {
+        assertTrue(RustStackPolicy.blocksSource(File(library.source!!.path!!)))
+        assertTrue(RustStackPolicy.isToolchain("""C:\rust\lib\rustlib\src\rust\library\core\src\iter.rs"""))
+        val core = temporary.newFolder("lib", "rustlib", "src", "rust", "library", "core", "src")
+        val large = File(core, "integer.rs")
+        large.writeText("// filler\n".repeat(16000))
+        assertFalse(RustStackPolicy.blocksSource(large))
+        large.appendText("macro_rules! integer_ops { () => {} }\n")
+        assertTrue(RustStackPolicy.blocksSource(large))
+        assertFalse(RustStackPolicy.blocksSource(File(temporary.newFolder("src"), "uint_macros.rs")))
+    }
+
+    @Test
+    fun selectsWorkspaceOnlyForAStandardLibraryInlineTop() {
+        val root = temporary.root
+        val other = frame("driver", root.resolveSibling("application-dependency/driver.rs").path, "0xff")
+        val user = mean.copy(source = DapSource(path = File(root, "src/dsp.rs").path))
+        assertEquals(2, RustStackPolicy.preferredFrame(listOf(library, other, user), root.path))
+        assertEquals(0, RustStackPolicy.preferredFrame(listOf(library, other), root.path))
+        assertEquals(0, RustStackPolicy.preferredFrame(listOf(library.copy(name = "read"), user), root.path))
+    }
+
+    @Test
+    fun retriesAcrossInlineStopsUntilPhysicalCallerIsReachedWithoutTrustingFrameIds() {
+        val initial = StepOutPlan.start(2, listOf(mean, caller), temporary.root.path)!!
+        val iter = frame("Iterator::sum", "/rustc/hash/library/core/src/iter.rs", "0x08003010")
+        val resumed = mean.copy(id = 102, line = 40, instructionPointerReference = "0x08001426")
+        val inside = listOf(library, iter, resumed, caller.copy(id = 103))
+        val second = initial.retry(step, inside)!!
+        val third = second.retry(step, inside.drop(1))!!
+        assertNotNull(third.retry(step, listOf(resumed, caller)))
+        assertNull(third.retry(step, listOf(caller)))
+        assertNull(initial.retry(step, listOf(library, resumed, caller.copy(instructionPointerReference = "0xdead"))))
+        assertNull(initial.retry(step, listOf(iter, resumed, caller)))
+    }
+
+    @Test
+    fun staleLiveLinkRegisterInsideMeanUsesUnwoundThumbCallerContinuation() {
+        val initial = StepOutPlan.start(2, listOf(mean, caller), temporary.root.path)!!
+        val stillInMean = mean.copy(id = 10, line = 40, instructionPointerReference = "0x08001426")
+        // Both reports have occurred on the test1 board: a virtual std frame or mean_q8 itself.
+        for (afterNative in listOf(listOf(stillInMean, caller), listOf(library, stillInMean, caller))) {
+            val retry = initial.retry(step, afterNative)!!
+            assertEquals(0x08001240L, retry.thumbReturnAddress("thumbv7em-none-eabihf"))
+            assertNull(retry.thumbReturnAddress("riscv32imac-unknown-none-elf"))
+            assertNull(retry.retry(step.copy(reason = "breakpoint"), listOf(caller)))
+        }
+        // At 0x0800123c the ELF contains "bl mean_q8"; never continue on a guessed target.
+        assertTrue(StepOutPlan.followsThumbCall(byteArrayOf(0, 0xf0.toByte(), 0xe8.toByte(), 0xf8.toByte())))
+        assertTrue(StepOutPlan.followsThumbCall(byteArrayOf(0, 0, 0x98.toByte(), 0x47)))
+        assertFalse(StepOutPlan.followsThumbCall(byteArrayOf(0, 0x46, 1, 0x60)))
+        assertFalse(StepOutPlan.followsThumbCall(byteArrayOf()))
+    }
+
+    @Test
+    fun neverOverridesManualPauseBreakpointsOtherThreadsOrEightRequestLimit() {
+        val stack = listOf(library, mean, caller)
+        var plan = StepOutPlan.start(2, listOf(mean, caller), temporary.root.path)!!
+        for (reason in listOf("breakpoint", "exception", "pause", "data breakpoint")) {
+            assertNull(plan.retry(step.copy(reason = reason), stack))
+        }
+        assertNull(plan.retry(step.copy(hitBreakpointIds = listOf(4)), stack))
+        assertNull(plan.retry(step.copy(threadId = 3), stack))
+        repeat(7) { plan = plan.retry(step, stack)!! }
+        assertEquals(8, plan.requestsSent)
+        assertNull(plan.retry(step, stack))
+    }
+
+    @Test
+    fun recursionAtOneCallSiteDoesNotUnwindTheNextActivation() {
+        val recursiveCaller = mean.copy(instructionPointerReference = "0x0800140e")
+        val initial = listOf(mean, recursiveCaller, recursiveCaller, caller)
+        val plan = StepOutPlan.start(2, initial, temporary.root.path)!!
+        assertNotNull(plan.retry(step, listOf(library) + initial))
+        assertNull(plan.retry(step, listOf(library) + initial.drop(1)))
+    }
+
+    @Test
+    fun recognizesAnEmbassyIdleStopWithoutTreatingEveryTaskAsIdle() {
+        val src = temporary.newFolder("embassy-executor-0.10.0", "src", "platform").resolve("cortex_m.rs")
+        src.writeText("init(self.inner.spawner());\nasm!(\"wfe\");\n")
+        val executor = frame("Executor::run<task>", src.path, "0x0800150a")
+        assertTrue(RustStackPolicy.atExecutorWait(executor.copy(line = 2)))
+        assertFalse(RustStackPolicy.atExecutorWait(executor.copy(line = 1)))
+        assertTrue(RustStackPolicy.atExecutorWait(executor.copy(name = "SyncExecutor::poll")))
+        assertFalse(RustStackPolicy.atExecutorWait(mean.copy(name = "SyncExecutor::poll")))
+    }
+
+    @Test
+    fun summariesPreserveQuotedEscapesAndNestedGenericNamesRemainRecognizable() {
+        assertEquals("[0, 10, 20]", RustStackPolicy.valueSummary("[\\n\\t0,\\n\\t10,\\n\\t20\\n]"))
+        assertEquals("[0, 10]", RustStackPolicy.valueSummary("[\r\n\t0,\n\t10\n]"))
+        assertEquals("[\"a\\n  b\", 1]", RustStackPolicy.valueSummary("[\\n\\t\"a\\n  b\",\\n\\t1\\n]"))
+        assertEquals("\"a\\n  b\"", RustStackPolicy.valueSummary("\"a\\n  b\""))
+        val long = "TaskStorage<test2::control::Task<core::pin::Pin<compiler_generated_future>>>::poll::{closure#1}"
+        assertEquals("TaskStorage<…>::poll::{closure#1}", RustStackPolicy.frameLabel(long))
+        assertEquals("Filter::update", RustStackPolicy.frameLabel("Filter::update"))
+    }
+
+    private fun frame(name: String, path: String, pc: String) =
+        DapStackFrame(1, name, DapSource(path = path), line = 1, instructionPointerReference = pc)
+}

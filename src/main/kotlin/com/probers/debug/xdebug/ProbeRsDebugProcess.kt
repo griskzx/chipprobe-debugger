@@ -51,6 +51,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class ProbeRsDebugProcess(
     session: XDebugSession,
@@ -62,6 +64,23 @@ class ProbeRsDebugProcess(
     private val initialized = AtomicBoolean(false)
     private val stoppedFlag = AtomicBoolean(false)
     private val activeThreadId = AtomicInteger(0)
+    private val workspace = settings.workingDirectory.ifBlank { session.project.basePath.orEmpty() }
+    private val lastStoppedTrace = AtomicReference<ProbeRsSuspendContext?>()
+    private val targetRevision = AtomicLong()
+    private val verifiedLines = ConcurrentHashMap<String, Set<Int>>()
+    private val verifiedAddresses = ConcurrentHashMap<String, List<Long?>>()
+    private val physicalStepOut = PhysicalStepOut(dapClient, workspace, settings.cargoTargetTriple,
+        hasBreakpointAt = { address -> verifiedAddresses.values.any { address in it } },
+        mayBeUserStop = ::hasUserBreakpoint,
+        restoreUnknownSourceBreakpoints = {
+            verifiedAddresses.filterValues { null in it }.keys.forEach { syncFileBreakpoints(it) }
+        },
+        onFailure = { tid, error ->
+            if (!stoppedFlag.get()) {
+                printConsole("步出失败: ${error.cause?.message ?: error.message}\n", ProcessOutputTypes.STDERR)
+                onStopped(DapStoppedEvent("pause", description = "步出请求失败", threadId = tid))
+            }
+        })
     @Volatile
     private var reportedExitCode: Int = 0
 
@@ -138,6 +157,7 @@ class ProbeRsDebugProcess(
             ProbeIcons.HardwareReset
         ) {
             override fun actionPerformed(e: AnActionEvent) {
+                physicalStepOut.cancel()
                 dapClient.restart().exceptionally { err ->
                     printConsole("MCU 复位请求失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
                     null
@@ -150,6 +170,7 @@ class ProbeRsDebugProcess(
             AllIcons.Actions.TraceInto
         ) {
             override fun actionPerformed(e: AnActionEvent) {
+                physicalStepOut.cancel()
                 dapClient.stepIn(activeThreadId.get(), instructionGranularity = true)
             }
         })
@@ -187,6 +208,7 @@ class ProbeRsDebugProcess(
     }
 
     override fun startPausing() {
+        physicalStepOut.cancel()
         dapClient.pause(activeThreadId.get()).exceptionally { err ->
             printConsole("暂停失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
             null
@@ -194,6 +216,7 @@ class ProbeRsDebugProcess(
     }
 
     override fun resume(context: XSuspendContext?) {
+        physicalStepOut.cancel()
         dapClient.continueExecution(activeThreadId.get()).exceptionally { err ->
             printConsole("继续运行失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
             null
@@ -201,23 +224,29 @@ class ProbeRsDebugProcess(
     }
 
     override fun startStepOver(context: XSuspendContext?) {
+        physicalStepOut.cancel()
         dapClient.next(activeThreadId.get(), instructionGranularity = false)
     }
 
     override fun startStepInto(context: XSuspendContext?) {
+        physicalStepOut.cancel()
         dapClient.stepIn(activeThreadId.get(), instructionGranularity = false)
     }
 
     override fun startForceStepInto(context: XSuspendContext?) {
+        physicalStepOut.cancel()
         // Instruction-level assembly step!
         dapClient.stepIn(activeThreadId.get(), instructionGranularity = true)
     }
 
     override fun startStepOut(context: XSuspendContext?) {
-        dapClient.stepOut(activeThreadId.get(), instructionGranularity = false)
+        val tid = activeThreadId.get()
+        val frames = ((context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get())?.preloadedTopTrace?.stackFrames.orEmpty()
+        physicalStepOut.start(tid, frames)
     }
 
     override fun runToPosition(position: XSourcePosition, context: XSuspendContext?) {
+        physicalStepOut.cancel()
         val canonicalPath = ProbeRsDapClient.normalizeSourcePathForDap(position.file.path)
         val oneBasedLine = position.line + 1
         temporaryRunToCursorLocation = canonicalPath to oneBasedLine
@@ -239,6 +268,9 @@ class ProbeRsDebugProcess(
 
     private fun stopSession() {
         if (stoppedFlag.compareAndSet(false, true)) {
+            physicalStepOut.cancel()
+            lastStoppedTrace.set(null)
+            targetRevision.incrementAndGet()
             dapClient.removeListener(this)
             memoryAndDiagPanel.dispose()
             Thread({
@@ -272,6 +304,7 @@ class ProbeRsDebugProcess(
     }
 
     override fun onStopped(event: DapStoppedEvent) {
+        val revision = targetRevision.incrementAndGet()
         val tid = event.threadId ?: 0
         activeThreadId.set(tid)
 
@@ -282,22 +315,41 @@ class ProbeRsDebugProcess(
             syncFileBreakpoints(tempLoc.first)
         }
 
-        val desc = event.description ?: event.text ?: event.reason
-        printConsole("⏸ 目标核心已暂停 [$desc]\n", ProcessOutputTypes.SYSTEM)
-
         dapClient.threads().thenCompose { threads ->
             dapClient.stackTracePage(tid, 0, 50).thenApply { trace -> threads to trace }
-        }.whenComplete { pair, err ->
+        }.whenCompleteAsync { pair, err ->
+            if (revision != targetRevision.get() || stoppedFlag.get()) return@whenCompleteAsync
             if (err != null || pair == null) {
-                val fallbackCtx = ProbeRsSuspendContext(dapClient, emptyList(), tid, null)
+                physicalStepOut.cancel()
+                val fallbackCtx = ProbeRsSuspendContext(dapClient, emptyList(), tid, null, workspace)
+                lastStoppedTrace.set(fallbackCtx)
                 session.positionReached(fallbackCtx)
-                return@whenComplete
+                return@whenCompleteAsync
             }
             val (threads, trace) = pair
-            val ctx = ProbeRsSuspendContext(dapClient, threads, tid, trace)
+            val actualTop = trace.stackFrames.firstOrNull()
+            if (physicalStepOut.stopped(event, trace.stackFrames)) return@whenCompleteAsync
+            val desc = event.description ?: event.text ?: event.reason
+            printConsole("⏸ 目标核心已暂停 [$desc]\n", ProcessOutputTypes.SYSTEM)
+            if (actualTop != null && RustStackPolicy.atExecutorWait(actualTop)) {
+                val message = "当前异步任务已在 .await 让出执行权，核心处于执行器轮询/WFE 等待态\n"
+                session.consoleView?.print(message, ConsoleViewContentType.SYSTEM_OUTPUT)
+                    ?: printConsole(message, ProcessOutputTypes.SYSTEM)
+            }
+            val ctx = ProbeRsSuspendContext(dapClient, threads, tid, trace, workspace)
+            if (revision != targetRevision.get() || stoppedFlag.get()) return@whenCompleteAsync
+            lastStoppedTrace.set(ctx)
             session.positionReached(ctx)
-            refreshEmbeddedPanelsOnHalt(trace.stackFrames.firstOrNull())
+            refreshEmbeddedPanelsOnHalt(actualTop)
         }
+    }
+
+    private fun hasUserBreakpoint(frame: DapStackFrame): Boolean {
+        if (watchpoints.isNotEmpty() || functionBreakpoints.isNotEmpty()) return true
+        val pc = StepOutPlan.codeAddress(frame.instructionPointerReference)
+        if (pc != null && verifiedAddresses.values.any { pc in it }) return true
+        val path = frame.source?.path ?: return false
+        return frame.line in verifiedLines[ProbeRsDapClient.normalizeSourcePathForDap(path)].orEmpty()
     }
 
     private fun refreshEmbeddedPanelsOnHalt(topFrame: DapStackFrame?) {
@@ -325,6 +377,8 @@ class ProbeRsDebugProcess(
     }
 
     override fun onContinued(threadId: Int?, allThreadsContinued: Boolean) {
+        targetRevision.incrementAndGet()
+        lastStoppedTrace.set(null)
         peripheralRegistersPanel.onTargetRunning()
     }
 
@@ -425,6 +479,13 @@ class ProbeRsDebugProcess(
                 }
             }
             .whenComplete { pair, err ->
+                if (pair != null) {
+                    val (results, snappedLines) = pair
+                    verifiedAddresses[canonicalPath] = results.filter { it.verified }.map { StepOutPlan.codeAddress(it.instructionReference) }
+                    verifiedLines[canonicalPath] = results.mapIndexedNotNull { index, result ->
+                        if (result.verified) result.line ?: snappedLines[index] ?: dapBps.getOrNull(index)?.line else null
+                    }.toSet()
+                }
                 ApplicationManager.getApplication().invokeLater {
                     if (err != null || pair == null) {
                         val reason = err?.cause?.message ?: err?.message ?: "硬件断点设置失败"
