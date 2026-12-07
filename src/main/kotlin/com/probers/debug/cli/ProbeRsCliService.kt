@@ -132,19 +132,26 @@ object ProbeRsCliService {
         passParentEnvs: Boolean = true,
         baseDir: File? = null,
         workspaceRoot: File? = null,
-        packageDir: File? = baseDir
+        packageDir: File? = baseDir,
+        ignoreDotEnvDiscovery: Boolean = false,
+        globalIdeOverlay: Map<String, String> = emptyMap()
     ): Map<String, String> {
         val env = parentEnvironment(passParentEnvs)
         if (passParentEnvs) {
             cargoDefaults.forEach { (key, value) -> env.putIfAbsent(key, value) }
-            val discovered = listOfNotNull(workspaceRoot, packageDir)
-                .map { File(it, ".env").absoluteFile.normalize().path }.distinct()
-            for ((key, value) in loadEnvFiles(discovered)) {
-                // Keep tool discovery stable. Explicit env files and user overrides may set PATH below.
-                if (!key.equals("PATH", ignoreCase = isWindows)) env[key] = value
+            if (!ignoreDotEnvDiscovery) {
+                val discovered = listOfNotNull(workspaceRoot, packageDir)
+                    .map { File(it, ".env").absoluteFile.normalize().path }.distinct()
+                for ((key, value) in loadEnvFiles(discovered)) {
+                    // Keep tool discovery stable. Explicit env files and user overrides may set PATH below.
+                    if (!key.equals("PATH", ignoreCase = isWindows)) env[key] = value
+                }
             }
+            env.putAll(globalIdeOverlay)
         }
-        env.putAll(loadEnvFiles(envFilePaths, baseDir))
+        if (!ignoreDotEnvDiscovery) {
+            env.putAll(loadEnvFiles(envFilePaths, baseDir))
+        }
         env.putAll(userEnvs)
         if (passParentEnvs) {
             enrichPathWithUserBins(env)
@@ -158,7 +165,9 @@ object ProbeRsCliService {
         binaryName: String,
         envFilePaths: List<String> = emptyList(),
         userEnvs: Map<String, String> = emptyMap(),
-        passParentEnvs: Boolean = true
+        passParentEnvs: Boolean = true,
+        ignoreDotEnvDiscovery: Boolean = false,
+        globalIdeOverlay: Map<String, String> = emptyMap()
     ): Map<String, String> {
         val workDir = baseDir ?: projectDir
         val cargo = if (passParentEnvs && workDir != null) {
@@ -175,7 +184,9 @@ object ProbeRsCliService {
             passParentEnvs = passParentEnvs,
             baseDir = workDir,
             workspaceRoot = cargo?.workspaceRoot?.toFile() ?: projectDir,
-            packageDir = cargo?.packageDir?.toFile() ?: workDir
+            packageDir = cargo?.packageDir?.toFile() ?: workDir,
+            ignoreDotEnvDiscovery = ignoreDotEnvDiscovery,
+            globalIdeOverlay = globalIdeOverlay
         )
     }
 
@@ -187,13 +198,21 @@ object ProbeRsCliService {
     ): String = resolveExecutable(executable, buildEffectiveEnvironment(customEnv, passParentEnvs), workingDir)
 
     private fun resolveExecutable(executable: String, env: Map<String, String>, workingDir: File?): String {
-        val trimmed = executable.trim()
-        if (trimmed.isEmpty()) return executable
+        val rawTrimmed = executable.trim()
+        if (rawTrimmed.isEmpty()) return executable
+        val isProbeRsRequest = rawTrimmed.equals("probe-rs", ignoreCase = true) ||
+            rawTrimmed.equals("probe-rs.exe", ignoreCase = true) ||
+            rawTrimmed.equals(ProbeRsToolchainManager.MANAGED_SENTINEL, ignoreCase = true)
+        val trimmed = if (isProbeRsRequest) {
+            ProbeRsToolchainManager.selectPreferredExecutableToken(rawTrimmed)
+        } else {
+            rawTrimmed
+        }
         val commandFile = File(trimmed)
         val directory = workingDir ?: File(".")
         if (commandFile.isAbsolute || commandFile.parent != null) {
             val file = directory.resolve(commandFile)
-            return if (file.isFile && file.canExecute()) file.absoluteFile.normalize().path else trimmed
+            return if (file.isFile && (isWindows || file.canExecute())) file.absoluteFile.normalize().path else trimmed
         }
 
         val names = mutableListOf(trimmed)
@@ -207,7 +226,12 @@ object ProbeRsCliService {
         for (dir in (pathDirs + userBinDirectories()).distinct()) {
             for (name in names) {
                 val file = dir.resolve(name)
-                if (file.isFile && file.canExecute()) return file.absoluteFile.normalize().path
+                if (file.isFile && (isWindows || file.canExecute())) return file.absoluteFile.normalize().path
+            }
+        }
+        if (isProbeRsRequest) {
+            ProbeRsToolchainManager.findLatestManagedBinary()?.let { managed ->
+                return managed.absoluteFile.normalize().path
             }
         }
         return trimmed
@@ -243,9 +267,10 @@ object ProbeRsCliService {
         probeRsExecutable: String = "probe-rs",
         customEnv: Map<String, String> = emptyMap(),
         passParentEnvs: Boolean = true,
-        timeoutSeconds: Long = 10
+        timeoutSeconds: Long = 10,
+        workingDir: File? = null
     ): ProbeScanResult {
-        val resolved = resolveExecutable(probeRsExecutable, customEnv, passParentEnvs)
+        val resolved = resolveExecutable(probeRsExecutable, customEnv, passParentEnvs, workingDir)
         val result = runCommand(
             listOf(resolved, "list"),
             env = customEnv,

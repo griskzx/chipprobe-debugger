@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.model.DebugSessionMode
+import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeRsLaunchSettings
 import java.io.Closeable
 import java.io.File
@@ -185,12 +186,24 @@ class ProbeRsDapClient private constructor(
                 addProperty("speed", settings.speedKhz)
             }
             addProperty("connectUnderReset", settings.connectUnderReset)
+            if (settings.allowEraseAll) {
+                addProperty("allowEraseAll", true)
+            }
             addProperty("consoleLogLevel", settings.consoleLogLevel)
 
             if (settings.mode == DebugSessionMode.LAUNCH) {
                 add("flashingConfig", JsonObject().apply {
                     addProperty("flashingEnabled", settings.flashingEnabled)
                     addProperty("haltAfterReset", settings.haltAfterReset)
+                    if (settings.flashEraseMode == FlashEraseMode.FULL_CHIP_ERASE) {
+                        addProperty("fullChipErase", true)
+                    }
+                    if (settings.flashEraseMode == FlashEraseMode.RESTORE_UNWRITTEN) {
+                        addProperty("restoreUnwrittenBytes", true)
+                    }
+                    if (settings.preverifyBeforeFlashing) {
+                        addProperty("verifyBeforeFlashing", true)
+                    }
                     if (settings.verifyAfterFlashing) {
                         addProperty("verifyAfterFlashing", true)
                     }
@@ -199,6 +212,8 @@ class ProbeRsDapClient private constructor(
 
             val coreObj = JsonObject().apply {
                 addProperty("coreIndex", settings.coreIndex)
+                addProperty("catchHardfault", settings.catchHardfault)
+                addProperty("catchReset", settings.catchReset)
                 if (settings.programBinary.isNotBlank()) {
                     addProperty("programBinary", normalizeSourcePathForDap(settings.programBinary))
                 }

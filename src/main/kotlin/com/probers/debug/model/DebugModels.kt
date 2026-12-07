@@ -5,6 +5,32 @@ enum class DebugSessionMode {
     ATTACH
 }
 
+enum class FlashEraseMode(val displayName: String) {
+    SECTOR_ERASE("按固件扇区擦除 (Sector Erase)"),
+    RESTORE_UNWRITTEN("保留扇区内未写字节 (Restore Unwritten)"),
+    FULL_CHIP_ERASE("全片擦除 (Full Chip Erase)");
+
+    override fun toString(): String = displayName
+
+    companion object {
+        fun fromNameOrDefault(name: String?): FlashEraseMode =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: SECTOR_ERASE
+    }
+}
+
+enum class ProbeRsToolchainMode(val displayName: String) {
+    AUTO_OR_MANAGED("自动检测 / IDE 受管"),
+    IDE_MANAGED("使用 IDE 下载的 probe-rs"),
+    CUSTOM_PATH("自定义独立安装路径");
+
+    override fun toString(): String = displayName
+
+    companion object {
+        fun fromNameOrDefault(name: String?): ProbeRsToolchainMode =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO_OR_MANAGED
+    }
+}
+
 enum class WireProtocol(val dapValue: String, val displayName: String) {
     SWD("Swd", "SWD"),
     JTAG("Jtag", "JTAG");
@@ -55,6 +81,45 @@ data class ProbeChipTarget(
     val series: String
 )
 
+data class ChipMemoryRegion(
+    val kind: String, // "NVM" or "RAM"
+    val startAddress: Long,
+    val endAddress: Long,
+    val sizeBytes: Long,
+    val displaySize: String
+) {
+    val formattedRange: String
+        get() = "0x%08X..0x%08X (%s)".format(startAddress, endAddress, displaySize)
+}
+
+data class ChipTargetMemoryInfo(
+    val chipName: String,
+    val cores: List<String>,
+    val nvmRegions: List<ChipMemoryRegion>,
+    val ramRegions: List<ChipMemoryRegion>
+) {
+    val totalFlashBytes: Long
+        get() = nvmRegions.firstOrNull()?.sizeBytes ?: nvmRegions.sumOf { it.sizeBytes }
+
+    val totalRamBytes: Long
+        get() = ramRegions.sumOf { it.sizeBytes }
+
+    val primaryFlashRegion: ChipMemoryRegion?
+        get() = nvmRegions.maxByOrNull { it.sizeBytes }
+}
+
+data class ProbeTargetSniffResult(
+    val probeFound: Boolean,
+    val mcuConnected: Boolean,
+    val connectedProbes: List<ProbeInfo>,
+    val selectedProbeLabel: String,
+    val detectedDetails: List<String>,
+    val chipMemoryInfo: ChipTargetMemoryInfo?,
+    val summaryTitle: String,
+    val diagnosticAdvice: String,
+    val rawOutput: String
+)
+
 data class ProbeRsLaunchSettings(
     val mode: DebugSessionMode = DebugSessionMode.LAUNCH,
     val probeRsExecutable: String = "probe-rs",
@@ -63,6 +128,7 @@ data class ProbeRsLaunchSettings(
     val cargoTargetTriple: String = "",
     val cargoBinaryName: String = "",
     val cargoReleaseBuild: Boolean = false,
+    val cargoProfile: String = "",
     val cargoExtraArgs: String = "",
     val programBinary: String = "",
     val chip: String = "",
@@ -71,9 +137,14 @@ data class ProbeRsLaunchSettings(
     val speedKhz: Int = 4000,
     val connectUnderReset: Boolean = false,
     val flashingEnabled: Boolean = true,
+    val flashEraseMode: FlashEraseMode = FlashEraseMode.SECTOR_ERASE,
+    val preverifyBeforeFlashing: Boolean = false,
+    val allowEraseAll: Boolean = false,
     val resetAfterFlashing: Boolean = true,
     val haltAfterReset: Boolean = true,
     val verifyAfterFlashing: Boolean = false,
+    val catchHardfault: Boolean = true,
+    val catchReset: Boolean = false,
     val coreIndex: Int = 0,
     val svdFilePath: String = "",
     val rttEnabled: Boolean = true,
