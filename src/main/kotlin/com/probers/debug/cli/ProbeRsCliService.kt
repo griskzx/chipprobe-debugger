@@ -1,8 +1,12 @@
 package com.probers.debug.cli
 
+import com.intellij.util.EnvironmentUtil
+import com.probers.debug.model.ProbeChipTarget
 import com.probers.debug.model.ProbeInfo
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.TreeMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class CliCommandResult(
@@ -15,14 +19,164 @@ data class CliCommandResult(
         get() = listOf(stdout.trim(), stderr.trim()).filter { it.isNotEmpty() }.joinToString("\n")
 }
 
+data class ProbeScanResult(
+    val probes: List<ProbeInfo>,
+    val errorMessage: String? = null,
+    val resolvedExecutable: String = "probe-rs"
+)
+
 object ProbeRsCliService {
+
+    private val chipCache = ConcurrentHashMap<String, List<ProbeChipTarget>>()
+    private val isWindows = File.separatorChar == '\\'
 
     // Example line from `probe-rs list`:
     // [0]: STLink V2-1 -- 0483:374b:066DFF485756785187072928 (ST-LINK)
     // or without serial: [0]: CMSIS-DAP -- 0d28:0204 (CMSIS-DAP)
     private val PROBE_LINE_REGEX = Regex(
-        """^\[\d+]:\s+(.+?)\s+--\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})(?::([^\s(]+))?\s*(?:\((.+)\))?$"""
+        """^\[\d+]:\s+(.+?)\s+--\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})(?::([^\s(]*))?\s*(?:\((.+)\))?$"""
     )
+
+    private fun userBinDirectories(): List<File> {
+        val home = System.getProperty("user.home") ?: return emptyList()
+        return listOf(File(home, ".cargo/bin"), File(home, ".local/bin")).filter { it.isDirectory }
+    }
+
+    fun buildEffectiveEnvironment(
+        customEnv: Map<String, String> = emptyMap(),
+        passParentEnvs: Boolean = true
+    ): Map<String, String> {
+        val env: MutableMap<String, String> = if (isWindows) TreeMap(String.CASE_INSENSITIVE_ORDER) else linkedMapOf()
+        if (passParentEnvs) {
+            env.putAll(runCatching { EnvironmentUtil.getEnvironmentMap() }.getOrNull() ?: System.getenv())
+        }
+        env.putAll(customEnv)
+        if (passParentEnvs) {
+            enrichPathWithUserBins(env)
+        }
+        return env
+    }
+
+    private fun enrichPathWithUserBins(env: MutableMap<String, String>) {
+        val path = env["PATH"].orEmpty()
+        val entries = path.split(File.pathSeparatorChar)
+        val missing = userBinDirectories().map { it.absolutePath }
+            .filterNot { dir -> entries.any { it.equals(dir, ignoreCase = isWindows) } }
+        if (missing.isNotEmpty()) {
+            env["PATH"] = (listOf(path).filter { it.isNotEmpty() } + missing).joinToString(File.pathSeparator)
+        }
+    }
+
+    fun parseDotEnvContent(content: String): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        for (rawLine in content.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith('#')) continue
+            val body = if (trimmed.startsWith("export ") && trimmed.length > 7) {
+                trimmed.substring(7).trimStart()
+            } else {
+                trimmed
+            }
+            val eqIdx = body.indexOf('=')
+            if (eqIdx <= 0) continue
+            val key = body.substring(0, eqIdx).trim()
+            if (key.isEmpty()) continue
+            val rawVal = body.substring(eqIdx + 1).trim()
+            val value = when {
+                rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"') -> {
+                    rawVal.substring(1, rawVal.length - 1)
+                        .replace("\\n", "\n")
+                        .replace("\\r", "\r")
+                        .replace("\\t", "\t")
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                }
+                rawVal.length >= 2 && rawVal.startsWith('\'') && rawVal.endsWith('\'') -> {
+                    rawVal.substring(1, rawVal.length - 1)
+                }
+                else -> {
+                    val hashIdx = rawVal.indexOf(" #")
+                    (if (hashIdx >= 0) rawVal.substring(0, hashIdx) else rawVal).trim()
+                }
+            }
+            result[key] = value
+        }
+        return result
+    }
+
+    fun loadEnvFiles(paths: List<String>, baseDir: File? = null): Map<String, String> {
+        val merged = LinkedHashMap<String, String>()
+        for (rawPath in paths) {
+            val p = rawPath.trim()
+            if (p.isEmpty()) continue
+            val candidate = File(p)
+            val resolved = if (candidate.isAbsolute || baseDir == null) candidate else File(baseDir, p)
+            if (resolved.isFile) {
+                runCatching { resolved.readText(StandardCharsets.UTF_8) }
+                    .getOrNull()
+                    ?.let { merged.putAll(parseDotEnvContent(it)) }
+            }
+        }
+        return merged
+    }
+
+    fun mergeConfiguredEnvironment(
+        cargoDefaults: Map<String, String> = emptyMap(),
+        envFilePaths: List<String> = emptyList(),
+        userEnvs: Map<String, String> = emptyMap(),
+        passParentEnvs: Boolean = true,
+        baseDir: File? = null
+    ): Map<String, String> {
+        val env: MutableMap<String, String> = if (isWindows) TreeMap(String.CASE_INSENSITIVE_ORDER) else linkedMapOf()
+        if (passParentEnvs) {
+            env.putAll(runCatching { EnvironmentUtil.getEnvironmentMap() }.getOrNull() ?: System.getenv())
+        }
+        for ((k, v) in cargoDefaults) {
+            if (k !in env) {
+                env[k] = v
+            }
+        }
+        env.putAll(loadEnvFiles(envFilePaths, baseDir))
+        env.putAll(userEnvs)
+        if (passParentEnvs) {
+            enrichPathWithUserBins(env)
+        }
+        return env
+    }
+
+    fun resolveExecutable(
+        executable: String,
+        customEnv: Map<String, String> = emptyMap(),
+        passParentEnvs: Boolean = true,
+        workingDir: File? = null
+    ): String = resolveExecutable(executable, buildEffectiveEnvironment(customEnv, passParentEnvs), workingDir)
+
+    private fun resolveExecutable(executable: String, env: Map<String, String>, workingDir: File?): String {
+        val trimmed = executable.trim()
+        if (trimmed.isEmpty()) return executable
+        val commandFile = File(trimmed)
+        val directory = workingDir ?: File(".")
+        if (commandFile.isAbsolute || commandFile.parent != null) {
+            val file = directory.resolve(commandFile)
+            return if (file.isFile && file.canExecute()) file.absoluteFile.normalize().path else trimmed
+        }
+
+        val names = mutableListOf(trimmed)
+        if (isWindows && commandFile.extension.isEmpty()) {
+            val extensions = env["PATHEXT"] ?: ".COM;.EXE;.BAT;.CMD"
+            names += extensions.split(';').filter { it.isNotBlank() }.map { trimmed + it }
+        }
+        val pathDirs = env["PATH"]?.split(File.pathSeparatorChar).orEmpty()
+            .filter { it.isNotBlank() }
+            .map { directory.resolve(it) }
+        for (dir in (pathDirs + userBinDirectories()).distinct()) {
+            for (name in names) {
+                val file = dir.resolve(name)
+                if (file.isFile && file.canExecute()) return file.absoluteFile.normalize().path
+            }
+        }
+        return trimmed
+    }
 
     fun parseProbeListOutput(output: String): List<ProbeInfo> {
         return output.lineSequence()
@@ -47,11 +201,24 @@ object ProbeRsCliService {
     }
 
     fun listProbes(probeRsExecutable: String = "probe-rs", timeoutSeconds: Long = 10): List<ProbeInfo> {
-        val result = runCommand(listOf(probeRsExecutable, "list"), timeoutSeconds = timeoutSeconds)
-        if (!result.isSuccess && result.stdout.isBlank()) {
-            return emptyList()
-        }
-        return parseProbeListOutput(result.combinedOutput)
+        return scanProbes(probeRsExecutable, timeoutSeconds = timeoutSeconds).probes
+    }
+
+    fun scanProbes(
+        probeRsExecutable: String = "probe-rs",
+        customEnv: Map<String, String> = emptyMap(),
+        passParentEnvs: Boolean = true,
+        timeoutSeconds: Long = 10
+    ): ProbeScanResult {
+        val resolved = resolveExecutable(probeRsExecutable, customEnv, passParentEnvs)
+        val result = runCommand(
+            listOf(resolved, "list"),
+            env = customEnv,
+            timeoutSeconds = timeoutSeconds,
+            passParentEnvs = passParentEnvs
+        )
+        val error = if (result.isSuccess) null else result.combinedOutput.ifBlank { "Exit code ${result.exitCode}" }
+        return ProbeScanResult(parseProbeListOutput(result.combinedOutput), error, resolved)
     }
 
     fun probeVersion(probeRsExecutable: String = "probe-rs"): String? {
@@ -110,41 +277,94 @@ object ProbeRsCliService {
         return runCommand(args, workingDir = workingDir, timeoutSeconds = 60)
     }
 
-    fun searchChips(
-        query: String,
-        probeRsExecutable: String = "probe-rs"
-    ): List<String> {
-        val result = runCommand(listOf(probeRsExecutable, "chip", "list"), timeoutSeconds = 10)
-        if (!result.isSuccess) return emptyList()
-        val needle = query.trim().lowercase()
-        return result.stdout.lineSequence()
-            .map { it.trim() }
-            .filter { line ->
-                line.isNotEmpty() &&
-                    !line.endsWith("Variants:") &&
-                    !line.endsWith("Series:") &&
-                    (needle.isEmpty() || line.lowercase().contains(needle))
+    fun parseChipListOutput(output: String): List<ProbeChipTarget> = buildList {
+        var series = ""
+        var inVariants = false
+        for (line in output.lineSequence()) {
+            val name = line.trim()
+            if (name.isEmpty()) continue
+            when (line.indexOfFirst { !it.isWhitespace() }) {
+                0 -> {
+                    series = if (name == "Available chips:") "" else name
+                    inVariants = false
+                }
+                4 -> inVariants = name == "Variants:" && series.isNotEmpty()
+                8 -> if (inVariants) add(ProbeChipTarget(name, series))
             }
-            .distinct()
-            .take(200)
-            .toList()
+        }
     }
+
+    fun listChips(
+        probeRsExecutable: String = "probe-rs",
+        customEnv: Map<String, String> = emptyMap(),
+        passParentEnvs: Boolean = true,
+        forceRefresh: Boolean = false
+    ): List<ProbeChipTarget> {
+        val resolved = resolveExecutable(probeRsExecutable, customEnv, passParentEnvs)
+        return chipCache.compute(resolved) { _, previous ->
+            if (!forceRefresh && previous != null) return@compute previous
+            val result = runCommand(
+                listOf(resolved, "chip", "list"),
+                env = customEnv,
+                timeoutSeconds = 10,
+                passParentEnvs = passParentEnvs
+            )
+            if (result.isSuccess) parseChipListOutput(result.stdout).takeIf { it.isNotEmpty() } else null
+        }.orEmpty()
+    }
+
+    fun searchChipTargets(query: String, chips: List<ProbeChipTarget>, limit: Int = 300): List<ProbeChipTarget> {
+        val needle = query.trim()
+        if (needle.isEmpty()) return if (limit > 0) chips.take(limit) else chips
+
+        val ranked = chips.mapNotNull { chip ->
+            val rank = when {
+                chip.name.equals(needle, ignoreCase = true) -> 0
+                chip.name.startsWith(needle, ignoreCase = true) -> 1
+                chip.name.contains(needle, ignoreCase = true) -> 2
+                chip.series.contains(needle, ignoreCase = true) -> 3
+                else -> return@mapNotNull null
+            }
+            rank to chip
+        }.sortedWith(
+            compareBy<Pair<Int, ProbeChipTarget>> { it.first }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.second.name }
+        )
+        val matches = if (limit > 0) ranked.take(limit) else ranked
+        return matches.map { it.second }
+    }
+
+    fun searchChips(query: String, probeRsExecutable: String = "probe-rs"): List<String> =
+        searchChipTargets(query, listChips(probeRsExecutable), limit = 200).map { it.name }
+
+    // Preserve the original positional call with the cancellation callback as its fifth argument.
+    fun runCommand(
+        command: List<String>,
+        workingDir: File?,
+        env: Map<String, String>,
+        timeoutSeconds: Long,
+        isCancelled: () -> Boolean
+    ): CliCommandResult = runCommand(command, workingDir, env, timeoutSeconds, true, isCancelled)
 
     fun runCommand(
         command: List<String>,
         workingDir: File? = null,
         env: Map<String, String> = emptyMap(),
         timeoutSeconds: Long = 30,
+        passParentEnvs: Boolean = true,
         isCancelled: () -> Boolean = { false }
     ): CliCommandResult {
         return try {
-            val pb = ProcessBuilder(command)
-            if (workingDir != null && workingDir.isDirectory) {
-                pb.directory(workingDir)
+            val directory = workingDir?.takeIf { it.isDirectory }
+            val environment = buildEffectiveEnvironment(env, passParentEnvs)
+            val executable = resolveExecutable(command.first(), environment, directory)
+            // ProcessBuilder otherwise searches the IDE's own PATH for a bare command.
+            if (File(executable).parent == null && !File(executable).isAbsolute) {
+                return CliCommandResult(-1, "", "Executable '$executable' not found in the configured PATH or user bin directories.")
             }
-            if (env.isNotEmpty()) {
-                pb.environment().putAll(env)
-            }
+            val pb = ProcessBuilder(listOf(executable) + command.drop(1)).directory(directory)
+            pb.environment().clear()
+            pb.environment().putAll(environment)
             val process = pb.start()
             process.outputStream.close()
             var stdout = ""

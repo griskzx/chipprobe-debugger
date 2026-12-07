@@ -2,6 +2,7 @@ package com.probers.debug.dap
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.ProbeRsLaunchSettings
 import java.io.Closeable
@@ -44,20 +45,34 @@ class ProbeRsDapClient private constructor(
             settings: ProbeRsLaunchSettings,
             extraEnv: Map<String, String> = emptyMap()
         ): ProbeRsDapClient {
-            val cmd = mutableListOf(
+            val workDir = settings.workingDirectory.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isDirectory }
+            val mergedCustomEnv = LinkedHashMap<String, String>().apply {
+                putAll(settings.envVars)
+                putAll(extraEnv)
+            }
+            val effectiveEnv = ProbeRsCliService.buildEffectiveEnvironment(
+                customEnv = mergedCustomEnv,
+                passParentEnvs = settings.passParentEnvs
+            )
+            val resolvedExe = ProbeRsCliService.resolveExecutable(
                 settings.probeRsExecutable.ifBlank { "probe-rs" },
+                mergedCustomEnv,
+                settings.passParentEnvs,
+                workDir
+            )
+            if (File(resolvedExe).parent == null && !File(resolvedExe).isAbsolute) {
+                throw java.io.IOException("未在当前环境变量 PATH 或 ~/.cargo/bin 中找到可执行文件 '$resolvedExe'")
+            }
+            val cmd = mutableListOf(
+                resolvedExe,
                 "dap-server"
             )
             val pb = ProcessBuilder(cmd)
-            if (settings.workingDirectory.isNotBlank()) {
-                val dir = File(settings.workingDirectory)
-                if (dir.isDirectory) {
-                    pb.directory(dir)
-                }
+            if (workDir != null) {
+                pb.directory(workDir)
             }
-            if (extraEnv.isNotEmpty()) {
-                pb.environment().putAll(extraEnv)
-            }
+            pb.environment().clear()
+            pb.environment().putAll(effectiveEnv)
             val proc = pb.start()
             val client = ProbeRsDapClient(proc, proc.inputStream, proc.outputStream)
             Thread({
