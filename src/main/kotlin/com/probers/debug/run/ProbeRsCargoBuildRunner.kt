@@ -44,7 +44,8 @@ object ProbeRsCargoBuildRunner {
 
     data class CargoBuildResult(
         val success: Boolean,
-        val executablePath: String? = null
+        val executablePath: String? = null,
+        val cancelled: Boolean = false
     )
 
     data class CargoBuildRequest(
@@ -200,7 +201,7 @@ object ProbeRsCargoBuildRunner {
     }
 
     fun runCargoBuild(project: Project, request: CargoBuildRequest): CargoBuildResult {
-        if (project.isDisposed) return CargoBuildResult(false)
+        if (project.isDisposed) return CargoBuildResult(false, cancelled = true)
 
         val app = ApplicationManager.getApplication()
         if (app.isDispatchThread) {
@@ -210,7 +211,7 @@ object ProbeRsCargoBuildRunner {
                 if (!project.isDisposed) {
                     FileDocumentManager.getInstance().saveAllDocuments()
                 }
-            }, ModalityState.any())
+            }, ModalityState.defaultModalityState())
         }
 
         val buildViewManager = project.getService(BuildViewManager::class.java)
@@ -428,7 +429,7 @@ object ProbeRsCargoBuildRunner {
                         .withTime(System.currentTimeMillis())
                         .build()
                 )
-                CargoBuildResult(false)
+                CargoBuildResult(false, cancelled = true)
             } else if (exitCode == 0) {
                 buildViewManager.onEvent(
                     buildId,
