@@ -27,7 +27,9 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
 import com.intellij.util.execution.ParametersListUtil
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.cli.ProbeRsHardwareOps
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.project.ElfSizeAnalyzer
 import java.io.File
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
@@ -35,12 +37,65 @@ import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+/** One instance per process stream so an unfinished escape never consumes another stream's text. */
+internal class CargoOutputDecoder(
+    private val decodeAnsi: (String, Key<*>, AnsiEscapeDecoder.ColoredTextAcceptor) -> Unit = AnsiEscapeDecoder()::escapeText
+) {
+    private val osc = OscStripper()
+
+    @Synchronized
+    fun emit(text: String, output: (String, ProcessOutputType) -> Unit) {
+        val cleanText = osc.strip(text)
+        if (cleanText.isEmpty()) return
+        // Cargo writes normal progress to stderr. SGR reset should restore the console foreground.
+        decodeAnsi(cleanText, ProcessOutputTypes.STDOUT) { chunk, attributes ->
+            output(chunk, attributes as? ProcessOutputType ?: ProcessOutputType.STDOUT)
+        }
+    }
+}
+
+internal class OscStripper {
+    private enum class State { TEXT, ESCAPE, OSC, OSC_ESCAPE }
+    private var state = State.TEXT
+
+    fun strip(chunk: String): String = buildString(chunk.length) {
+        for (ch in chunk) {
+            when (state) {
+                State.TEXT -> when (ch) {
+                    '\u001b' -> state = State.ESCAPE
+                    '\u009d' -> state = State.OSC
+                    else -> append(ch)
+                }
+                State.ESCAPE -> {
+                    if (ch == ']') {
+                        state = State.OSC
+                    } else {
+                        append('\u001b')
+                        if (ch != '\u001b') {
+                            append(ch)
+                            state = State.TEXT
+                        }
+                    }
+                }
+                State.OSC, State.OSC_ESCAPE -> state = when {
+                    ch == '\u0007' || ch == '\u009c' || (state == State.OSC_ESCAPE && ch == '\\') -> State.TEXT
+                    ch == '\u001b' -> State.OSC_ESCAPE
+                    else -> State.OSC
+                }
+            }
+        }
+    }
+}
+
 /**
  * Executes `cargo build --message-format=json-diagnostic-rendered-ansi` and streams real-time
  * colored compiler output, progress, clickable Rust source file diagnostics, and the exact
  * produced ELF artifact path into IntelliJ / RustRover's native Build Tool Window.
  */
 object ProbeRsCargoBuildRunner {
+
+    // Short flags can be grouped, e.g. -vr. A value such as -Ftrace must not select a profile.
+    private val shortReleaseOption = Regex("-[vqh]*r.*")
 
     data class CargoBuildResult(
         val success: Boolean,
@@ -57,8 +112,38 @@ object ProbeRsCargoBuildRunner {
         val cargoExtraArgs: String = "",
         val effectiveEnv: Map<String, String> = emptyMap(),
         val passParentEnvs: Boolean = true,
-        val executionEnvironment: ExecutionEnvironment? = null
-    )
+        val executionEnvironment: ExecutionEnvironment? = null,
+        val cargoProfile: String = "",
+        val flashCapacityBytes: Long? = null,
+        val ramCapacityBytes: Long? = null
+    ) {
+        // Preserve the original JVM constructor and default-argument bridge for compiled callers.
+        constructor(
+            title: String,
+            workingDirectory: String,
+            cargoBinaryName: String = "",
+            cargoTargetTriple: String = "",
+            cargoReleaseBuild: Boolean = false,
+            cargoExtraArgs: String = "",
+            effectiveEnv: Map<String, String> = emptyMap(),
+            passParentEnvs: Boolean = true,
+            executionEnvironment: ExecutionEnvironment? = null
+        ) : this(title, workingDirectory, cargoBinaryName, cargoTargetTriple, cargoReleaseBuild,
+            cargoExtraArgs, effectiveEnv, passParentEnvs, executionEnvironment, "", null, null)
+
+        fun copy(
+            title: String = this.title,
+            workingDirectory: String = this.workingDirectory,
+            cargoBinaryName: String = this.cargoBinaryName,
+            cargoTargetTriple: String = this.cargoTargetTriple,
+            cargoReleaseBuild: Boolean = this.cargoReleaseBuild,
+            cargoExtraArgs: String = this.cargoExtraArgs,
+            effectiveEnv: Map<String, String> = this.effectiveEnv,
+            passParentEnvs: Boolean = this.passParentEnvs,
+            executionEnvironment: ExecutionEnvironment? = this.executionEnvironment
+        ): CargoBuildRequest = copy(title, workingDirectory, cargoBinaryName, cargoTargetTriple, cargoReleaseBuild,
+            cargoExtraArgs, effectiveEnv, passParentEnvs, executionEnvironment, cargoProfile, flashCapacityBytes, ramCapacityBytes)
+    }
 
     fun buildCargoCommandArgs(
         workDir: File,
@@ -68,6 +153,18 @@ object ProbeRsCargoBuildRunner {
         cargoReleaseBuild: Boolean,
         cargoExtraArgs: String,
         useJsonMessageFormat: Boolean = true
+    ): List<String> = buildCargoCommandArgs(workDir, cargoExecutable, cargoBinaryName, cargoTargetTriple,
+        cargoReleaseBuild, cargoExtraArgs, useJsonMessageFormat, "")
+
+    fun buildCargoCommandArgs(
+        workDir: File,
+        cargoExecutable: String,
+        cargoBinaryName: String,
+        cargoTargetTriple: String,
+        cargoReleaseBuild: Boolean,
+        cargoExtraArgs: String,
+        useJsonMessageFormat: Boolean = true,
+        cargoProfile: String = ""
     ): List<String> {
         val packageName = resolveWorkspacePackageIfNeeded(workDir, cargoBinaryName)
         val parsedExtra = if (cargoExtraArgs.isNotBlank()) {
@@ -98,8 +195,16 @@ object ProbeRsCargoBuildRunner {
                 add("--target")
                 add(cargoTargetTriple)
             }
-            if (cargoReleaseBuild && parsedExtra.none { it == "--release" || it == "-r" || it.startsWith("--profile") }) {
-                add("--release")
+            if (parsedExtra.none { it == "--release" || it == "--profile" || it.startsWith("--profile=") || shortReleaseOption.matches(it) }) {
+                val profile = cargoProfile.trim().ifEmpty { if (cargoReleaseBuild) "release" else "dev" }
+                when (profile) {
+                    "dev" -> Unit
+                    "release" -> add("--release")
+                    else -> {
+                        add("--profile")
+                        add(profile)
+                    }
+                }
             }
             addAll(parsedExtra)
         }
@@ -186,6 +291,17 @@ object ProbeRsCargoBuildRunner {
     ): CargoBuildResult {
         val targetName = configuration.cargoBinaryName.ifBlank { configuration.name }
         val effectiveEnv = configuration.resolveEffectiveEnvironment()
+        val workDirFile = configuration.workingDirectory.trim().takeIf { it.isNotEmpty() }?.let(::File)
+            ?: project.basePath?.let(::File)
+        val memInfo = configuration.chip.trim().takeIf { it.isNotEmpty() }?.let { chipName ->
+            ProbeRsHardwareOps.getChipMemoryInfo(
+                chipName = chipName,
+                probeRsExecutable = configuration.probeRsExecutable,
+                customEnv = effectiveEnv,
+                passParentEnvs = configuration.envData.isPassParentEnvs,
+                baseDir = workDirFile
+            )
+        }
         val request = CargoBuildRequest(
             title = "Cargo Build ($targetName)",
             workingDirectory = configuration.workingDirectory,
@@ -195,7 +311,11 @@ object ProbeRsCargoBuildRunner {
             cargoExtraArgs = configuration.cargoExtraArgs,
             effectiveEnv = effectiveEnv,
             passParentEnvs = configuration.envData.isPassParentEnvs,
-            executionEnvironment = executionEnvironment
+            executionEnvironment = executionEnvironment,
+            cargoProfile = (executionEnvironment?.executionTarget as? ProbeRsBuildProfileExecutionTarget)?.profileName
+                ?: configuration.effectiveCargoProfileName(),
+            flashCapacityBytes = memInfo?.totalFlashBytes?.takeIf { it > 0 },
+            ramCapacityBytes = memInfo?.totalRamBytes?.takeIf { it > 0 }
         )
         return runCargoBuild(project, request)
     }
@@ -307,7 +427,8 @@ object ProbeRsCargoBuildRunner {
                 cargoTargetTriple = request.cargoTargetTriple,
                 cargoReleaseBuild = request.cargoReleaseBuild,
                 cargoExtraArgs = request.cargoExtraArgs,
-                useJsonMessageFormat = true
+                useJsonMessageFormat = true,
+                cargoProfile = request.cargoProfile
             )
 
             val cmd = GeneralCommandLine(args)
@@ -316,6 +437,7 @@ object ProbeRsCargoBuildRunner {
                 .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.NONE)
             cmd.environment.putAll(request.effectiveEnv)
             cmd.withEnvironment("CARGO_TERM_COLOR", "always")
+            cmd.withEnvironment("CARGO_TERM_HYPERLINKS", "false")
             cmd.withEnvironment("CLICOLOR_FORCE", "1")
 
             val displayArgs = args.filterNot { it == "--message-format=json-diagnostic-rendered-ansi" }
@@ -326,27 +448,16 @@ object ProbeRsCargoBuildRunner {
             }
             activeHandler = handler
 
-            val stdoutDecoder = AnsiEscapeDecoder()
-            val stderrDecoder = AnsiEscapeDecoder()
+            val stdoutDecoder = CargoOutputDecoder()
+            val stderrDecoder = CargoOutputDecoder()
             val stdoutLineBuf = StringBuilder()
             val builtExecutable = AtomicReference<String?>(null)
-
-            fun emitAnsiToBuildView(ansiText: String, baseStreamKey: Key<*>) {
-                val decoder = if (baseStreamKey === ProcessOutputTypes.STDERR) stderrDecoder else stdoutDecoder
-                synchronized(decoder) {
-                    decoder.escapeText(ansiText, baseStreamKey) { chunk, attrs ->
-                        val pType = (attrs as? ProcessOutputType)
-                            ?: if (baseStreamKey === ProcessOutputTypes.STDERR) ProcessOutputType.STDERR else ProcessOutputType.STDOUT
-                        emitOutput(chunk, pType)
-                    }
-                }
-            }
 
             fun handleStdoutLine(rawLine: String) {
                 val parsed = parseCargoJsonLine(rawLine)
                 if (parsed == null) {
                     if (rawLine.isNotEmpty()) {
-                        emitAnsiToBuildView("$rawLine\n", ProcessOutputTypes.STDOUT)
+                        stdoutDecoder.emit("$rawLine\n", ::emitOutput)
                     }
                     return
                 }
@@ -359,7 +470,7 @@ object ProbeRsCargoBuildRunner {
                 }
                 if (!parsed.renderedMessage.isNullOrEmpty()) {
                     val text = if (parsed.renderedMessage.endsWith('\n')) parsed.renderedMessage else "${parsed.renderedMessage}\n"
-                    emitAnsiToBuildView(text, ProcessOutputTypes.STDOUT)
+                    stdoutDecoder.emit(text, ::emitOutput)
                 }
                 val kind = parsed.severityKind
                 val headline = parsed.headline
@@ -397,7 +508,7 @@ object ProbeRsCargoBuildRunner {
                             }
                         }
                         outputType === ProcessOutputTypes.STDERR -> {
-                            emitAnsiToBuildView(event.text, ProcessOutputTypes.STDERR)
+                            stderrDecoder.emit(event.text, ::emitOutput)
                         }
                     }
                 }
@@ -431,13 +542,20 @@ object ProbeRsCargoBuildRunner {
                 )
                 CargoBuildResult(false, cancelled = true)
             } else if (exitCode == 0) {
+                val artifact = builtExecutable.get()
+                if (artifact != null) {
+                    ElfSizeAnalyzer.analyze(workDir.resolve(artifact))?.let { size ->
+                        val summary = size.formatSummary(request.flashCapacityBytes, request.ramCapacityBytes)
+                        emitOutput("\n$summary\n", ProcessOutputType.STDOUT)
+                    }
+                }
                 buildViewManager.onEvent(
                     buildId,
                     FinishBuildEvent.builder(buildId, "编译成功", SuccessResultImpl())
                         .withTime(System.currentTimeMillis())
                         .build()
                 )
-                CargoBuildResult(true, builtExecutable.get())
+                CargoBuildResult(true, artifact)
             } else {
                 buildViewManager.onEvent(
                     buildId,

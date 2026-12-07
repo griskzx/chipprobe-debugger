@@ -17,6 +17,7 @@ object CargoEmbeddedDetector {
     private val bareMetal = Regex("""(?:(?:thumbv|riscv|xtensa)[\w.-]*-none(?:-[\w.-]+)?|avr-[\w.-]+)""")
     private val runtimes = setOf("cortex-m-rt", "riscv-rt", "esp-hal")
     private val espChips = setOf("esp32", "esp32c3", "esp32s3", "esp32c6", "esp32h2")
+    private val builtInProfiles = setOf("dev", "release", "test", "bench")
 
     fun detectProjects(workspaceRoot: Path): List<EmbeddedCargoProject> {
         val root = workspaceRoot.toAbsolutePath().normalize()
@@ -45,6 +46,22 @@ object CargoEmbeddedDetector {
         val dir = projectOrWorkspaceDir.toAbsolutePath().normalize()
         val workspace = owningWorkspace(dir)
         return targetDirectory(dir, workspace, cargoConfig(configDirectories(dir, workspace)))
+    }
+
+    fun detectCustomProfiles(baseDir: Path): List<String> {
+        val dir = baseDir.toAbsolutePath().normalize()
+        val manifests = listOfNotNull(owningWorkspace(dir)?.root, dir).distinct()
+        return buildSet {
+            for (manifestDir in manifests) {
+                for (table in tables(manifestDir.resolve("Cargo.toml"))) {
+                    val keys = table.keys
+                    if (keys.size == 2 && keys[0] == "profile" &&
+                        keys[1].isNotEmpty() && keys[1] !in builtInProfiles) {
+                        add(keys[1])
+                    }
+                }
+            }
+        }.toList()
     }
 
     fun findPackageDirectoryForBinary(baseDir: Path, binaryName: String): Path? {
@@ -269,11 +286,12 @@ object CargoEmbeddedDetector {
     }
 
     private fun dependencyFields(tables: List<Table>): List<Pair<String, Map<String, String>>> = buildList {
-        for ((section, fields) in tables) {
+        for (table in tables) {
+            val section = table.name
             if (dependencyTable.matches(section)) {
-                fields.forEach { (key, raw) -> add(key to inlineFields(raw)) }
+                table.fields.forEach { (key, raw) -> add(key to inlineFields(raw)) }
             } else if (dependencyTable.matches(section.substringBeforeLast('.', ""))) {
-                add(section.substringAfterLast('.') to fields)
+                add(section.substringAfterLast('.') to table.fields)
             }
         }
     }
@@ -309,7 +327,10 @@ object CargoEmbeddedDetector {
     private fun isProjectDirectory(path: Path): Boolean =
         path.fileName.toString() !in ignoredDirectories && Files.isDirectory(path, NOFOLLOW_LINKS)
 
-    private data class Table(val name: String, val fields: MutableMap<String, String> = linkedMapOf())
+    private class Table(val keys: List<String> = emptyList()) {
+        val name = keys.joinToString(".")
+        val fields = linkedMapOf<String, String>()
+    }
 
     private fun List<Table>.value(table: String, key: String): String? =
         firstOrNull { it.name == table }?.fields?.get(key)?.let(::string)
@@ -365,17 +386,32 @@ object CargoEmbeddedDetector {
             return emptyList()
         }
         return buildList {
-            var table = Table("").also(::add)
+            var table = Table().also(::add)
             var index = 0
             while (index < lines.size) {
                 val line = uncomment(lines[index++]).trim()
                 if (line.startsWith('[') && line.endsWith(']')) {
-                    val name = split(line.substring(1, line.lastIndex), '.').joinToString(".") { unquote(it.trim()) }
-                    table = Table(name).also(::add)
+                    val keys = split(line.substring(1, line.lastIndex), '.').map { unquote(it.trim()) }
+                    table = Table(keys).also(::add)
                 } else if ('=' in line) {
                     val key = unquote(line.substringBefore('=').trim())
+                    val value = line.substringAfter('=').trim()
                     val raw = buildString {
-                        append(line.substringAfter('=').trim())
+                        append(value)
+                        // A multiline description or metadata string may itself contain apparent table headers.
+                        val delimiter = when {
+                            value.startsWith("\"\"\"") -> "\"\"\""
+                            value.startsWith("'''") -> "'''"
+                            else -> null
+                        }
+                        if (delimiter != null) {
+                            var part = value.substring(delimiter.length)
+                            while (!part.contains(delimiter) && index < lines.size) {
+                                part = lines[index++]
+                                append('\n').append(part)
+                            }
+                            return@buildString
+                        }
                         val closing = when (firstOrNull()) {
                             '[' -> ']'
                             '{' -> '}'

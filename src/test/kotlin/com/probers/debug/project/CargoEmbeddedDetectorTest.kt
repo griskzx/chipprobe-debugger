@@ -26,6 +26,43 @@ class CargoEmbeddedDetectorTest {
         write("${prefix}Cargo.toml", "[package]\nname = '$name'")
 
     @Test
+    fun listsCustomProfilesFromMemberAndOwningWorkspaceOnce() {
+        write("Cargo.toml", """
+            [workspace]
+            members = ["crates/*"]
+            exclude = ["crates/standalone"]
+            [profile.dev]
+            [profile.release]
+            [profile.test]
+            [profile.bench]
+            [profile.'board-ci'] # toolbar profile
+            inherits = 'release'
+            [profile.dev.package."some-crate"]
+            [profile.subtable-only.build-override]
+            ['profile.fake']
+            # [profile.commented]
+            [workspace.metadata.docs]
+            example = '''
+            [profile.illustration]
+            '''
+        """)
+        write("crates/app/Cargo.toml", """
+            [package]
+            name = 'app'
+            [profile.board-ci]
+            inherits = 'release'
+            [profile . "fast-dev"]
+            inherits = 'dev'
+        """)
+        write("crates/standalone/Cargo.toml", "[package]\nname = 'standalone'\n[profile.local]")
+
+        assertEquals(listOf("board-ci"), CargoEmbeddedDetector.detectCustomProfiles(root))
+        assertEquals(listOf("board-ci", "fast-dev"), CargoEmbeddedDetector.detectCustomProfiles(root.resolve("crates/app")))
+        assertEquals(listOf("local"), CargoEmbeddedDetector.detectCustomProfiles(root.resolve("crates/standalone")))
+        assertTrue(CargoEmbeddedDetector.detectCustomProfiles(root.resolve("absent")).isEmpty())
+    }
+
+    @Test
     fun detectsMultipleBinariesAndPicksDefaultForTheConfiguredTarget() {
         write("app/Cargo.toml", """
             [package]

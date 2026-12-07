@@ -1,6 +1,8 @@
 package com.probers.debug.run
 
 import com.intellij.build.events.MessageEvent
+import com.intellij.execution.process.ProcessOutputType
+import com.intellij.execution.process.ProcessOutputTypes
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.project.CargoEmbeddedDetector
 import org.junit.Assert.assertEquals
@@ -192,6 +194,59 @@ class ProbeRsRunAndBuildTest {
             ),
             fromMemberDir
         )
+    }
+
+    @Test
+    fun stripsCargoHyperlinksAtEverySplitAndPreservesColorSequences() {
+        val start = "\u001b]8;;https://doc.rust-lang.org/cargo/reference/profiles.html"
+        val end = "\u001b]8;;"
+        val expected = "\u001b[1;32mFinished\u001b[0m 'release' profile [optimized]\n"
+        for (terminator in listOf("\u001b\\", "\u0007")) {
+            val raw = "\u001b[1;32mFinished\u001b[0m $start$terminator'release' profile$end$terminator [optimized]\n"
+            for (split in 0..raw.length) {
+                val stripper = OscStripper()
+                assertEquals(expected, stripper.strip(raw.take(split)) + stripper.strip(raw.drop(split)))
+            }
+            val bytewise = OscStripper()
+            assertEquals(expected, raw.map { bytewise.strip(it.toString()) }.joinToString(""))
+        }
+    }
+
+    @Test
+    fun cargoProgressDecodesWithNormalConsoleColorAsItsResetColor() {
+        val decoder = CargoOutputDecoder { clean, base, acceptor ->
+            assertEquals(ProcessOutputTypes.STDOUT, base)
+            acceptor.coloredTextAvailable(clean, base)
+        }
+        val output = StringBuilder()
+        decoder.emit("\u001b[1;32mCompiling\u001b[0m syn v2.0.119\n") { text, type ->
+            assertEquals(ProcessOutputType.STDOUT, type)
+            output.append(text)
+        }
+        assertEquals("\u001b[1;32mCompiling\u001b[0m syn v2.0.119\n", output.toString())
+    }
+
+    @Test
+    fun cargoProfileRespectsExplicitArgumentsAndLegacyReleaseSetting() {
+        fun profileArgs(profile: String, release: Boolean = false, extra: String = ""): List<String> =
+            ProbeRsCargoBuildRunner.buildCargoCommandArgs(
+                folder.root, "cargo", "", "", release, extra, cargoProfile = profile
+            ).drop(3)
+        assertEquals(emptyList<String>(), profileArgs("dev", release = true))
+        assertEquals(listOf("--release"), profileArgs("release"))
+        assertEquals(listOf("--profile", "small"), profileArgs("small", release = true))
+        assertEquals(listOf("--release"), profileArgs("", release = true))
+        assertEquals(listOf("--profile", "fast"), profileArgs("release", extra = "--profile fast"))
+        assertEquals(listOf("--profile=fast"), profileArgs("small", extra = "--profile=fast"))
+        assertEquals(listOf("-r"), profileArgs("small", extra = "-r"))
+        assertEquals(listOf("-vr"), profileArgs("small", extra = "-vr"))
+        assertEquals(listOf("--profile", "small", "-Ftrace"), profileArgs("small", extra = "-Ftrace"))
+        assertEquals(listOf("--release"), profileArgs("dev", extra = "--release"))
+        val request = ProbeRsCargoBuildRunner.CargoBuildRequest(
+            "Build", ".", cargoProfile = "small", flashCapacityBytes = 1024
+        )
+        assertEquals("small", request.copy(title = "Rebuild").cargoProfile)
+        assertEquals(1024L, request.copy(title = "Rebuild").flashCapacityBytes)
     }
 
     @Test

@@ -21,9 +21,11 @@ import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.openapi.options.SettingsEditor
 import com.intellij.openapi.project.Project
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.EmbeddedCargoProject
+import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeRsLaunchSettings
 import com.probers.debug.model.RttChannelConfig
 import com.probers.debug.model.RttDataFormat
@@ -72,6 +74,7 @@ class ProbeRsRunConfigurationOptions : LocatableRunConfigurationOptions() {
     var cargoTargetTriple by string("")
     var cargoBinaryName by string("")
     var cargoReleaseBuild by property(false)
+    var cargoProfile by string("")
     var cargoExtraArgs by string("")
     var programBinary by string("")
     var chip by string("")
@@ -80,9 +83,14 @@ class ProbeRsRunConfigurationOptions : LocatableRunConfigurationOptions() {
     var speedKhz by property(4000)
     var connectUnderReset by property(false)
     var flashingEnabled by property(true)
+    var flashEraseMode by string("SECTOR_ERASE")
+    var preverifyBeforeFlashing by property(false)
+    var allowEraseAll by property(false)
     var resetAfterFlashing by property(true)
     var haltAfterReset by property(false)
     var verifyAfterFlashing by property(false)
+    var catchHardfault by property(true)
+    var catchReset by property(false)
     var coreIndex by property(0)
     var svdFilePath by string("")
     var rttEnabled by property(true)
@@ -205,8 +213,44 @@ class ProbeRsRunConfiguration(
         set(value) { options.cargoBinaryName = value }
 
     var cargoReleaseBuild: Boolean
-        get() = options.cargoReleaseBuild
-        set(value) { options.cargoReleaseBuild = value }
+        get() = options.cargoReleaseBuild || options.cargoProfile == "release"
+        set(value) {
+            options.cargoReleaseBuild = value
+            val current = options.cargoProfile.orEmpty().trim()
+            if (value && (current.isEmpty() || current == "dev")) {
+                options.cargoProfile = "release"
+            } else if (!value && current == "release") {
+                options.cargoProfile = "dev"
+            }
+        }
+
+    var cargoProfile: String
+        get() = options.cargoProfile ?: ""
+        set(value) {
+            val trimmed = value.trim()
+            options.cargoProfile = trimmed
+            if (trimmed.isNotEmpty()) {
+                options.cargoReleaseBuild = (trimmed == "release")
+            }
+        }
+
+    fun effectiveCargoProfileName(): String {
+        val explicit = cargoProfile.trim()
+        if (explicit.isNotEmpty()) return explicit
+        return if (options.cargoReleaseBuild) "release" else "dev"
+    }
+
+    fun setActiveCargoProfile(profileName: String) {
+        val normalized = profileName.trim().ifEmpty { "dev" }
+        cargoProfile = normalized
+        options.cargoReleaseBuild = (normalized == "release")
+    }
+
+    fun detectAvailableCustomProfiles(): List<String> {
+        val base = workingDirectory.trim().ifBlank { runCatching { project.basePath.orEmpty() }.getOrDefault("") }
+        if (base.isBlank()) return emptyList()
+        return runCatching { CargoEmbeddedDetector.detectCustomProfiles(Paths.get(base)) }.getOrDefault(emptyList())
+    }
 
     var cargoExtraArgs: String
         get() = options.cargoExtraArgs ?: ""
@@ -240,6 +284,18 @@ class ProbeRsRunConfiguration(
         get() = options.flashingEnabled
         set(value) { options.flashingEnabled = value }
 
+    var flashEraseMode: FlashEraseMode
+        get() = FlashEraseMode.fromNameOrDefault(options.flashEraseMode)
+        set(value) { options.flashEraseMode = value.name }
+
+    var preverifyBeforeFlashing: Boolean
+        get() = options.preverifyBeforeFlashing
+        set(value) { options.preverifyBeforeFlashing = value }
+
+    var allowEraseAll: Boolean
+        get() = options.allowEraseAll
+        set(value) { options.allowEraseAll = value }
+
     var resetAfterFlashing: Boolean
         get() = options.resetAfterFlashing
         set(value) { options.resetAfterFlashing = value }
@@ -251,6 +307,14 @@ class ProbeRsRunConfiguration(
     var verifyAfterFlashing: Boolean
         get() = options.verifyAfterFlashing
         set(value) { options.verifyAfterFlashing = value }
+
+    var catchHardfault: Boolean
+        get() = options.catchHardfault
+        set(value) { options.catchHardfault = value }
+
+    var catchReset: Boolean
+        get() = options.catchReset
+        set(value) { options.catchReset = value }
 
     var coreIndex: Int
         get() = options.coreIndex
@@ -289,13 +353,26 @@ class ProbeRsRunConfiguration(
             addAll(envFilePaths)
             envData.environmentFile?.takeIf { it.isNotBlank() }?.let { add(it) }
         }.distinct()
+        val workDir = workingDirectory.trim().takeIf { it.isNotEmpty() }?.let(::File)
+        val projectDir = runCatching { project.basePath?.let(::File) }.getOrNull()
+        val packageDir = if (workDir != null && cargoBinaryName.isNotBlank()) {
+            runCatching { CargoEmbeddedDetector.findPackageDirectoryForBinary(workDir.toPath(), cargoBinaryName)?.toFile() }
+                .getOrNull() ?: workDir
+        } else {
+            workDir
+        }
+        val globalEnvService = runCatching { project.getService(ChipProbeProjectEnvService::class.java) }.getOrNull()
+        val ignoreDotEnv = globalEnvService?.isIgnoringDotEnv() == true
+        val globalOverlay = globalEnvService?.resolveIdeOverlay(projectDir, packageDir).orEmpty()
         return ProbeRsCliService.resolveProjectEnvironment(
-            baseDir = workingDirectory.trim().takeIf { it.isNotEmpty() }?.let(::File),
-            projectDir = project.basePath?.let(::File),
+            baseDir = workDir,
+            projectDir = projectDir,
             binaryName = cargoBinaryName,
             envFilePaths = allEnvFiles,
             userEnvs = envData.envs,
-            passParentEnvs = envData.isPassParentEnvs
+            passParentEnvs = envData.isPassParentEnvs,
+            ignoreDotEnvDiscovery = ignoreDotEnv,
+            globalIdeOverlay = globalOverlay
         )
     }
 
@@ -310,7 +387,11 @@ class ProbeRsRunConfiguration(
                 val p = Paths.get(raw)
                 if (p.isAbsolute) p.normalize() else workPath.resolve(p).normalize()
             }
-            val profile = if (cargoReleaseBuild) "release" else "debug"
+            val activeProfile = effectiveCargoProfileName()
+            val profile = when (activeProfile) {
+                "", "dev", "test", "bench" -> "debug"
+                else -> activeProfile
+            }
             val targetDir = customTargetDir
                 ?: runCatching { CargoEmbeddedDetector.resolveTargetDirectory(workPath) }
                     .getOrElse { workPath.resolve("target") }
@@ -347,6 +428,7 @@ class ProbeRsRunConfiguration(
             cargoTargetTriple = cargoTargetTriple,
             cargoBinaryName = cargoBinaryName,
             cargoReleaseBuild = cargoReleaseBuild,
+            cargoProfile = effectiveCargoProfileName(),
             cargoExtraArgs = cargoExtraArgs,
             programBinary = resolveEffectiveBinaryPath(builtExecutableOverride),
             chip = chip,
@@ -355,9 +437,14 @@ class ProbeRsRunConfiguration(
             speedKhz = speedKhz,
             connectUnderReset = connectUnderReset,
             flashingEnabled = flashingEnabled,
+            flashEraseMode = flashEraseMode,
+            preverifyBeforeFlashing = preverifyBeforeFlashing,
+            allowEraseAll = allowEraseAll,
             resetAfterFlashing = resetAfterFlashing,
             haltAfterReset = haltAfterReset,
             verifyAfterFlashing = verifyAfterFlashing,
+            catchHardfault = catchHardfault,
+            catchReset = catchReset,
             coreIndex = coreIndex,
             svdFilePath = svdFilePath,
             rttEnabled = rttEnabled,
@@ -455,8 +542,27 @@ class ProbeRsRunConfiguration(
                 if (settings.connectUnderReset) {
                     add("--connect-under-reset")
                 }
-                if (subcommand == "run" && settings.verifyAfterFlashing) {
-                    add("--verify")
+                if (settings.allowEraseAll) {
+                    add("--allow-erase-all")
+                }
+                if (settings.catchHardfault) {
+                    add("--catch-hardfault")
+                }
+                if (settings.catchReset) {
+                    add("--catch-reset")
+                }
+                if (subcommand == "run") {
+                    when (settings.flashEraseMode) {
+                        FlashEraseMode.FULL_CHIP_ERASE -> add("--chip-erase")
+                        FlashEraseMode.RESTORE_UNWRITTEN -> add("--restore-unwritten")
+                        FlashEraseMode.SECTOR_ERASE -> Unit
+                    }
+                    if (settings.preverifyBeforeFlashing) {
+                        add("--preverify")
+                    }
+                    if (settings.verifyAfterFlashing) {
+                        add("--verify")
+                    }
                 }
                 add(settings.programBinary)
             }
