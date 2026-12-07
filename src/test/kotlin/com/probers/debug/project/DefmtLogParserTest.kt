@@ -41,6 +41,17 @@ class DefmtLogParserTest {
     }
 
     @Test
+    fun inlineWindowsLocationKeepsParenthesizedDirectoriesAndMessage() {
+        val parsed = DefmtLogParser.parseLine("""<time> [INFO ] hello (board) (D:\firmware (debug)\src\main.rs:41  )""")
+        assertEquals("hello (board)", parsed.message)
+        assertNull(parsed.timestamp)
+        assertEquals(DefmtLogLevel.INFO, parsed.level)
+        assertEquals("""D:\firmware (debug)\src\main.rs""", parsed.sourceFile)
+        assertEquals(41, parsed.sourceLine)
+        assertNull(DefmtLogParser.parseLine("[INFO] unknown (src/main.rs:0)").sourceFile)
+    }
+
+    @Test
     fun terminalHyperlinksKeepTheirVisibleText() {
         val raw = "[00:01:02.345] [WARN ] \u001b]8;;file:///source\u001b\\源文件\u001b]8;;\u0007"
         val line = DefmtLogParser.parseLine(raw)

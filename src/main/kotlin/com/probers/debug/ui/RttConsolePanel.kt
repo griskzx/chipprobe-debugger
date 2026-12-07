@@ -7,6 +7,7 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
@@ -37,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.swing.DefaultListModel
 import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.SwingUtilities
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
 
@@ -108,6 +110,8 @@ private class SingleRttChannelView(
     private val inputField = JBTextField().apply {
         emptyText.text = "输入下行命令发送至 RTT Channel $channelNumber (Enter 发送)"
     }
+    private val navigationStatus = JBLabel().apply { isVisible = false }
+    private var navigationRequest = 0L
 
     init {
         // Left vertical JetBrains ActionToolbar (just like IntelliJ Run/Debug Console!)
@@ -180,8 +184,10 @@ private class SingleRttChannelView(
 
         logList.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
+                if (!SwingUtilities.isLeftMouseButton(e)) return
                 val idx = logList.locationToIndex(e.point)
                 if (idx < 0 || idx >= filteredModel.size()) return
+                if (logList.getCellBounds(idx, idx)?.contains(e.point) != true) return
                 val entry = filteredModel.getElementAt(idx)
                 if (entry.sourceFile != null && entry.sourceLine != null) {
                     navigateToSource(entry.sourceFile, entry.sourceLine)
@@ -196,6 +202,7 @@ private class SingleRttChannelView(
             )
             add(JBLabel(AllIcons.Debugger.Console), BorderLayout.WEST)
             add(inputField, BorderLayout.CENTER)
+            add(navigationStatus, BorderLayout.SOUTH)
         }
         inputField.addActionListener { sendDownInput() }
 
@@ -293,25 +300,24 @@ private class SingleRttChannelView(
     }
 
     private fun navigateToSource(rawSourceFile: String, oneBasedLine: Int) {
-        val normalized = rawSourceFile.replace('\\', '/')
-        val workDirNorm = workingDirectory.replace('\\', '/').trimEnd('/')
-        val basePath = project.basePath?.replace('\\', '/')?.trimEnd('/')
-        val candidates = buildList {
-            if (workDirNorm.isNotEmpty()) {
-                add("$workDirNorm/$normalized")
-            }
-            add(normalized)
-            if (basePath != null) {
-                add("$basePath/$normalized")
-                File(basePath).listFiles()?.filter { it.isDirectory }?.forEach { sub ->
-                    add("${sub.absolutePath.replace('\\', '/')}/$normalized")
+        val request = ++navigationRequest
+        navigationStatus.isVisible = false
+        val base = project.basePath?.let(::File)
+        val app = ApplicationManager.getApplication()
+        app.executeOnPooledThread {
+            val file = resolveRttSource(rawSourceFile, workingDirectory, base)
+            val virtualFile = file?.let { LocalFileSystem.getInstance().refreshAndFindFileByIoFile(it) }
+            app.invokeLater {
+                if (project.isDisposed || request != navigationRequest) return@invokeLater
+                val doc = virtualFile?.let { FileDocumentManager.getInstance().getDocument(it) }
+                if (virtualFile != null && doc != null && oneBasedLine in 1..doc.lineCount) {
+                    OpenFileDescriptor(project, virtualFile, oneBasedLine - 1, 0).navigate(true)
+                } else {
+                    navigationStatus.text = "无法定位源码  $rawSourceFile:$oneBasedLine"
+                    navigationStatus.isVisible = true
                 }
             }
         }
-        val vFile = candidates.firstNotNullOfOrNull { path ->
-            LocalFileSystem.getInstance().findFileByPath(path)
-        } ?: return
-        OpenFileDescriptor(project, vFile, (oneBasedLine - 1).coerceAtLeast(0), 0).navigate(true)
     }
 
     private fun levelAttributes(level: DefmtLogLevel): SimpleTextAttributes = when (level) {
@@ -321,4 +327,20 @@ private class SingleRttChannelView(
         DefmtLogLevel.DEBUG -> SimpleTextAttributes(SimpleTextAttributes.STYLE_PLAIN, JBColor(0x2563EB, 0x60A5FA))
         DefmtLogLevel.TRACE, DefmtLogLevel.UNKNOWN -> SimpleTextAttributes.GRAYED_ATTRIBUTES
     }
+}
+
+internal fun resolveRttSource(raw: String, workingDirectory: String, projectRoot: File?): File? {
+    val path = raw.replace('\\', '/').let {
+        when {
+            it.startsWith("//?/UNC/", true) -> "//" + it.substring(8)
+            else -> it.removePrefix("//?/")
+        }
+    }
+    val source = File(path)
+    if (source.isAbsolute) return source.takeIf { it.isFile }
+    val roots = listOfNotNull(workingDirectory.takeIf { it.isNotBlank() }?.let(::File), projectRoot).distinct()
+    roots.firstNotNullOfOrNull { File(it, path).takeIf(File::isFile) }?.let { return it }
+    // Cargo workspace launches can report member-relative paths. Avoid opening an unrelated crate.
+    return projectRoot?.listFiles()?.asSequence()?.filter(File::isDirectory)
+        ?.map { File(it, path) }?.filter(File::isFile)?.take(2)?.singleOrNull()
 }

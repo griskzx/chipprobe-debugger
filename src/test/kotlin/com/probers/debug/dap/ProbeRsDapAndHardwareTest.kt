@@ -326,6 +326,9 @@ class ProbeRsDapAndHardwareTest {
                 ProbeRsLaunchSettings(mode = DebugSessionMode.LAUNCH, chip = "STM32F439ZI", verifyAfterFlashing = true)
             )
             val fc = launchJson.getAsJsonObject("flashingConfig")
+            val formats = launchJson.getAsJsonArray("coreConfigs")[0].asJsonObject.getAsJsonArray("rttChannelFormats")
+            assertTrue(formats[0].asJsonObject["showLocation"].asBoolean)
+            assertTrue(formats[0].asJsonObject["logFormat"].asString.contains("{F}:{l}"))
             assertTrue(fc.get("verifyAfterFlashing").asBoolean)
             assertFalse(fc.has("verify"))
 
@@ -556,8 +559,13 @@ class ProbeRsDapAndHardwareTest {
             val samples = List(2) {
                 val raw = requireNotNull(logs.poll(15, TimeUnit.SECONDS)) { "Timed out waiting for $name defmt RTT output" }
                 val parsed = DefmtLogParser.parseLine(raw)
-                println("$name RTT: ${parsed.level} ${parsed.message}")
+                println("$name RTT: ${parsed.level} ${parsed.message} @ ${parsed.sourceFile}:${parsed.sourceLine}")
                 assertEquals(DefmtLogLevel.INFO, parsed.level)
+                val located = com.probers.debug.ui.resolveRttSource(requireNotNull(parsed.sourceFile) { raw }, project.projectDir, null)
+                val expected = File(project.projectDir, if (name == "test2") "src/tasks/leds.rs" else "src/main.rs")
+                assertEquals(expected.canonicalFile, located?.canonicalFile)
+                val location = requireNotNull(parsed.sourceLine)
+                assertTrue(expected.readLines()[location - 1].contains("defmt::info!"))
                 requireNotNull(messagePattern.find(parsed.message)) { "Unexpected RTT message: ${parsed.message}" }.groupValues
             }
             assertEquals(samples[0][1].toUInt() + 1u, samples[1][1].toUInt())

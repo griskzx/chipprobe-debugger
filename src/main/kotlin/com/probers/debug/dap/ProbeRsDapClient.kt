@@ -6,6 +6,7 @@ import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeRsLaunchSettings
+import com.probers.debug.model.RttDataFormat
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -228,6 +229,12 @@ class ProbeRsDapClient private constructor(
                             addProperty("channelNumber", ch.channelNumber)
                             addProperty("dataFormat", ch.dataFormat.dapValue)
                             addProperty("showTimestamps", ch.showTimestamps)
+                            if (ch.dataFormat == RttDataFormat.DEFMT) {
+                                addProperty("showLocation", true)
+                                // Keep the message and its full DWARF path on the same searchable row.
+                                val prefix = if (ch.showTimestamps) "{t} " else ""
+                                addProperty("logFormat", prefix + "[{L}] {s} ({F}:{l})")
+                            }
                         })
                     }
                     add("rttChannelFormats", formats)
