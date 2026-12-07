@@ -49,10 +49,17 @@ dependencies {
 }
 
 intellijPlatform {
+    // The index packaging tasks also need to skip their inputs when the generator is excluded.
+    if (gradle.startParameter.excludedTaskNames.any { it.removePrefix(":") == "buildSearchableOptions" }) {
+        buildSearchableOptions.set(false)
+    }
+
     pluginConfiguration {
         id = "io.github.griskzx.chipprobe"
         name = "ChipProbe Debugger"
         version = project.version.toString()
+        // Keep the versioned release history authored in plugin.xml.
+        changeNotes.unsetConvention()
         ideaVersion {
             sinceBuild = "263"
             untilBuild = provider { null }

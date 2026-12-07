@@ -4,21 +4,29 @@
     <vendor url="https://github.com/griskzx/chipprobe-debugger">Xin (griskzx)</vendor>
 
     <description><![CDATA[
-        Visual embedded Rust hardware debugger plugin for JetBrains IDEs (such as RustRover), interfacing with a locally installed <code>probe-rs</code> CLI &amp; DAP server.<br/>
+        <p>Build, flash and debug embedded Rust firmware in RustRover and compatible JetBrains IDEs using the <code>probe-rs</code> CLI and DAP server.</p>
         <p><i>Independent community-crafted plugin, unaffiliated with JetBrains or the official probe-rs project.</i></p>
-        <h3>Key Features</h3>
         <ul>
-            <li><b>Right-Sidebar ChipProbe Explorer</b>: Auto-detects connected debug probes (ST-Link, J-Link, CMSIS-DAP, ESP USB-JTAG) and embedded Cargo targets (<code>.cargo/config.toml</code> &amp; <code>Embed.toml</code>)</li>
-            <li><b>One-Click Flash &amp; Control</b>: Cargo pre-build, Flash download, hot Attach without reset/erase, Hardware NRST Reset, and Chip Erase with full ANSI color console output</li>
-            <li><b>Native Visual Debugging</b>: Gutter source hardware breakpoints, function breakpoints, DWT data watchpoints, assembly instruction stepping, multi-core call stacks, Dec/Hex/Bin variables, Watches, and live Set Value</li>
-            <li><b>Real-Time RTT &amp; defmt Console</b>: Multi-channel streaming with severity level filtering, clickable <code>file:line</code> source navigation, and host-to-target REPL input</li>
-            <li><b>Peripherals &amp; CMSIS-SVD Bitfields</b>: CPU Core Registers diff view plus interactive SVD peripheral bitfield tree with live hardware read-modify-write and read-side-effect guards</li>
-            <li><b>Memory, Disassembly &amp; Fault Analyzer</b>: Hex + ASCII memory editor with halt-less 500ms Live Watch polling, ARM/RISC-V disassembly view, and one-click Cortex-M HardFault (<code>CFSR</code> / <code>HFSR</code> / <code>MMFAR</code> / <code>BFAR</code>) decoder</li>
+            <li><b>Find firmware and hardware.</b> Discover binaries across Cargo workspace members using inherited <code>.cargo/config.toml</code> and <code>Embed.toml</code> settings. Select a connected probe and search over 4,300 chip variants by name or family.</li>
+            <li><b>Build from the toolbar.</b> Select a ChipProbe configuration and a <code>dev</code>, <code>release</code> or custom Cargo profile. The Build button and the Cargo Build before-launch task stream compiler output to the Build tool window and report ELF flash and RAM usage.</li>
+            <li><b>Share project environment variables.</b> ChipProbe watches project <code>.env</code> files and applies manual entries with higher priority. New IDE terminals, Cargo run configurations, Rust build and lint tools, and Rustfmt can use the same values. Explicit Cargo run-configuration variables take precedence.</li>
+            <li><b>Inspect the MCU connection and manage flash.</b> Inspect the debug bus and confirm a selected MCU with a memory read. Flash firmware, attach to a running target, reset the MCU, erase the whole chip or a selected address range, or export flash contents to a file.</li>
+            <li><b>Debug on the target.</b> Set hardware breakpoints and data watchpoints, step through source or disassembly, inspect multicore stacks, and catch Cortex-M HardFault and Reset exceptions. Follow RTT/defmt logs, inspect CMSIS-SVD peripheral registers and watch live memory.</li>
         </ul>
-        <p><b>Prerequisites:</b> Requires <a href="https://probe.rs">probe-rs</a> CLI (<code>&gt;= 0.30</code>) installed on your system <code>PATH</code>.</p>
+        <p>Use <a href="https://probe.rs">probe-rs</a> version 0.30 or later from your system <code>PATH</code>, or open <b>Settings | Tools | ChipProbe Debugger</b> to download an IDE-managed copy or select a local executable.</p>
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.2.0</h3>
+        <ul>
+            <li>Cargo workspace discovery now resolves member binaries, inherited configuration and the shared target directory. Existing 0.1.0 run configurations migrate automatically. The chip selector searches over 4,300 variants.</li>
+            <li>The toolbar Build button and the native Cargo Build before-launch task use the selected profile. The Build tool window streams Cargo diagnostics with native colors, strips OSC-8 hyperlink escapes and shows flash and RAM usage after a successful ELF build.</li>
+            <li>Project settings merge <code>.env</code> files with manual entries for ChipProbe, terminals, Rust tools and official Cargo configurations. Changes on save refresh the environment, and the terminal guide explains how to update an existing shell.</li>
+            <li>The settings page can download and manage <code>probe-rs</code> or use a custom executable. Flash tools now support range erasure and firmware readback. Connection diagnostics combine <code>probe-rs info --verbose</code> bus discovery with a <code>read --format simple-hex</code> handshake.</li>
+            <li>Cortex-M debug sessions can catch HardFault and Reset. ChipProbe context actions select firmware binaries and leave Rust test contexts to Cargo.</li>
+            <li>Fixed probe refresh inside modal configuration dialogs and restored the toolbar profile selector when the IDE uses its default execution target. Updated API usage for JetBrains IDEs 2026.3 and later.</li>
+        </ul>
+
         <h3>0.1.0 — Initial Public Release</h3>
         <ul>
             <li>Right-sidebar <b>ChipProbe</b> Target &amp; Probe Explorer with custom ExpUI light/dark SVG icon suite</li>
