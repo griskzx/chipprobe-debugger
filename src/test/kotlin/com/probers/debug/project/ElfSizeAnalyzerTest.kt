@@ -1,7 +1,9 @@
 package com.probers.debug.project
 
+import com.probers.debug.model.ChipMemoryRegion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -60,6 +62,34 @@ class ElfSizeAnalyzerTest {
                 assertEquals(88, summary!!.flashBytes)
                 assertEquals(40, summary.ramBytes)
             }
+        }
+    }
+
+    @Test
+    fun reportsLinkedRamByAllocatedSectionAddressesInBothElfClasses() {
+        val image = folder.newFile("firmware")
+        val sram = ChipMemoryRegion("RAM", 0x20000000, 0x20030000, 196608, "192 KiB")
+        val ccm = ChipMemoryRegion("RAM", 0x10000000, 0x10010000, 65536, "64 KiB")
+        for (is64 in listOf(false, true)) {
+            val bytes = ByteBuffer.wrap(elf(is64)).order(ByteOrder.LITTLE_ENDIAN)
+            fun address(section: Int, value: Int) {
+                if (is64) bytes.putLong(256 + section * 64 + 16, value.toLong())
+                else bytes.putInt(256 + section * 40 + 12, value)
+            }
+            address(1, 0x08000000)
+            address(2, 0x08000040)
+            address(3, 0x20000000) // initialized data
+            address(4, 0x20000008) // NOBITS
+            image.writeBytes(bytes.array())
+            val regions = listOf(sram, ccm)
+            val summary = ElfSizeAnalyzer.analyze(image, regions)!!
+            assertEquals(mapOf(sram to 40L, ccm to 0L), summary.ramRegionUsage)
+            val message = summary.formatSummary(2097152, 262144)
+            assertTrue(message.contains("40 / 196608 B"))
+            assertTrue(message.contains("芯片总 RAM: 262144 B (256 KiB)"))
+            address(1, 0x10000000) // code executing from CCM also occupies physical RAM
+            image.writeBytes(bytes.array())
+            assertEquals(mapOf(sram to 40L, ccm to 64L), ElfSizeAnalyzer.analyze(image, regions)!!.ramRegionUsage)
         }
     }
 

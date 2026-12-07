@@ -90,6 +90,18 @@ data class ChipMemoryRegion(
 ) {
     val formattedRange: String
         get() = "0x%08X..0x%08X (%s)".format(startAddress, endAddress, displaySize)
+
+    fun slice(start: Long, end: Long): ChipMemoryRegion =
+        copy(startAddress = start, endAddress = end, sizeBytes = end - start, displaySize = formatSize(end - start))
+
+    companion object {
+        fun formatSize(bytes: Long): String = when {
+            bytes >= 1_048_576 -> "%.1f MiB".format(java.util.Locale.ROOT, bytes / 1_048_576.0)
+            bytes >= 1024 && bytes % 1024 == 0L -> "${bytes / 1024} KiB"
+            bytes >= 1024 -> "%.1f KiB".format(java.util.Locale.ROOT, bytes / 1024.0)
+            else -> "$bytes B"
+        }
+    }
 }
 
 data class ChipTargetMemoryInfo(
@@ -98,14 +110,76 @@ data class ChipTargetMemoryInfo(
     val nvmRegions: List<ChipMemoryRegion>,
     val ramRegions: List<ChipMemoryRegion>
 ) {
+    val programFlashExtents = identifyProgramFlash()
+    val mappedRamRegions = mergeRegions(ramRegions, joinAdjacent = false)
+
     val totalFlashBytes: Long
-        get() = nvmRegions.firstOrNull()?.sizeBytes ?: nvmRegions.sumOf { it.sizeBytes }
+        get() = programFlashExtents.sumOf { it.sizeBytes }
 
     val totalRamBytes: Long
-        get() = ramRegions.sumOf { it.sizeBytes }
+        get() = mappedRamRegions.sumOf { it.sizeBytes }
 
     val primaryFlashRegion: ChipMemoryRegion?
-        get() = nvmRegions.maxByOrNull { it.sizeBytes }
+        get() = programFlashExtents.firstOrNull()
+
+    /** Split by programmable bytes; an address hole is never part of either half. */
+    fun flashHalf(second: Boolean): List<ChipMemoryRegion> {
+        val midpoint = totalFlashBytes / 2
+        val start = if (second) midpoint else 0
+        val end = if (second) totalFlashBytes else midpoint
+        var offset = 0L
+        return buildList {
+            for (bank in programFlashExtents) {
+                val lo = maxOf(0L, start - offset)
+                val hi = minOf(bank.sizeBytes, end - offset)
+                if (lo < hi) add(bank.slice(bank.startAddress + lo, bank.startAddress + hi))
+                offset += bank.sizeBytes
+            }
+        }
+    }
+
+    private fun identifyProgramFlash(): List<ChipMemoryRegion> {
+        // probe-rs 0.32 labels program Flash, OTP, aliases and external memory alike as NVM.
+        val family = chipName.uppercase(java.util.Locale.ROOT)
+        val base = 0x0800_0000L
+        val bank1 = nvmRegions.firstOrNull { it.startAddress == base }
+        if (!family.startsWith("STM32") || bank1 == null) {
+            return listOfNotNull(mergeRegions(nvmRegions, joinAdjacent = true).maxByOrNull { it.sizeBytes })
+        }
+        // STM32L1 EEPROM can touch the final program bank, so classify raw slots before merging.
+        // Smaller-density H7 and U5 variants retain the Bank 2 address of the full-density part.
+        val fixedBank2 = when {
+            family.startsWith("STM32H7") -> 0x0810_0000L
+            family.startsWith("STM32U5") -> 0x0820_0000L
+            else -> null
+        }
+        val banks = nvmRegions.filter { region ->
+            when {
+                region == bank1 -> true
+                region.startAddress > base && region.startAddress <= bank1.endAddress ->
+                    region.sizeBytes == bank1.sizeBytes ||
+                        (family.startsWith("STM32F1") && region.sizeBytes == bank1.sizeBytes / 2)
+                fixedBank2 != null && region.startAddress == fixedBank2 ->
+                    region.sizeBytes in bank1.sizeBytes..(fixedBank2 - base)
+                else -> false
+            }
+        }
+        return mergeRegions(banks, joinAdjacent = true)
+    }
+
+    private fun mergeRegions(regions: List<ChipMemoryRegion>, joinAdjacent: Boolean): List<ChipMemoryRegion> {
+        val merged = mutableListOf<ChipMemoryRegion>()
+        for (region in regions.sortedBy { it.startAddress }) {
+            val previous = merged.lastOrNull()
+            if (previous == null || region.startAddress > previous.endAddress ||
+                (!joinAdjacent && region.startAddress == previous.endAddress)) {
+                merged += region
+            } else if (region.endAddress > previous.endAddress) {
+                merged[merged.lastIndex] = previous.slice(previous.startAddress, region.endAddress)
+            }
+        }
+        return merged
+    }
 }
 
 data class ProbeTargetSniffResult(

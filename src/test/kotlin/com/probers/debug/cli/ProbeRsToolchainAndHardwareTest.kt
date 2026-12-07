@@ -42,6 +42,96 @@ class ProbeRsToolchainAndHardwareTest {
     }
 
     @Test
+    fun combinesF439ProgramBanksAndKeepsAuxiliaryNvmOutOfBothEraseHalves() {
+        val map = ProbeRsHardwareOps.parseChipMemoryInfo("STM32F439ZI", """
+            NVM: 0x1fff7800..0x1fff7a10 (528 B)
+            NVM: 0x08100000..0x08200000 (1.0 MiB)
+            RAM: 0x10000000..0x10010000 (64.0 KiB)
+            NVM: 0x08000000..0x08100000 (1.0 MiB)
+            NVM: 0x1fffc000..0x1fffc008 (8 B)
+            RAM: 0x20000000..0x20030000 (192.0 KiB)
+        """.trimIndent())!!
+        assertEquals(4, map.nvmRegions.size)
+        assertEquals(2_097_152L, map.totalFlashBytes)
+        assertEquals(262_144L, map.totalRamBytes)
+        assertEquals("0x08000000..0x08200000 (2.0 MiB)", map.primaryFlashRegion!!.formattedRange)
+        val halves = listOf(ProbeRsHardwareOps.StandaloneEraseKind.FIRST_HALF to "0x08000000",
+            ProbeRsHardwareOps.StandaloneEraseKind.SECOND_HALF to "0x08100000")
+        for ((kind, base) in halves) {
+            val plan = ProbeRsHardwareOps.createStandaloneErasePlan(map.chipName, kind, memoryInfo = map)
+            try {
+                assertEquals(base, plan.commandArgs[plan.commandArgs.indexOf("--base-address") + 1])
+                assertEquals(1_048_576L, plan.tempPayloadFile!!.length())
+            } finally {
+                plan.tempPayloadFile?.delete()
+            }
+        }
+    }
+
+    @Test
+    fun h5OtpAndSecureAliasAreExcludedFromCapacityAndEraseHalves() {
+        // probe-rs 0.32 chip info STM32H563ZI / STM32H573II
+        val raw = """
+            NVM: 0x08000000..0x08100000 (1.0 MiB)
+            NVM: 0x08100000..0x08200000 (1.0 MiB)
+            NVM: 0x08fff000..0x08fff800 (2.0 KiB)
+            NVM: 0x0c000000..0x0c200000 (2.0 MiB)
+        """.trimIndent()
+        for (chip in listOf("STM32H563ZI", "STM32H573II")) {
+            val map = ProbeRsHardwareOps.parseChipMemoryInfo(chip, raw)!!
+            assertEquals(4, map.nvmRegions.size)
+            assertEquals(0x0020_0000L, map.totalFlashBytes)
+            assertEquals(0x0820_0000L, map.flashHalf(true).single().endAddress)
+        }
+    }
+
+    @Test
+    fun l1EepromIsExcludedEvenWhenAdjacentToBank2() {
+        val map = ProbeRsHardwareOps.parseChipMemoryInfo("STM32L152RE", """
+            NVM: 0x08000000..0x08040000 (256.0 KiB)
+            NVM: 0x08040000..0x08080000 (256.0 KiB)
+            NVM: 0x08080000..0x08084000 (16.0 KiB)
+            NVM: 0x1ff80000..0x1ff80028 (40 B)
+        """.trimIndent())!!
+        assertEquals(0x0008_0000L, map.totalFlashBytes)
+        assertEquals(0x0808_0000L, map.flashHalf(true).single().endAddress)
+    }
+
+    @Test
+    fun h7DiscontinuousSecondBankCountsWithoutExternalMemoryOrHole() {
+        val map = ProbeRsHardwareOps.parseChipMemoryInfo("STM32H745XG", """
+            NVM: 0x08000000..0x08080000 (512.0 KiB)
+            NVM: 0x08100000..0x08180000 (512.0 KiB)
+            NVM: 0x60000000..0x64000000 (64.0 MiB)
+            NVM: 0x90000000..0x98000000 (128.0 MiB)
+            NVM: 0xa0000000..0xc0000000 (512.0 MiB)
+        """.trimIndent())!!
+        assertEquals(0x0010_0000L, map.totalFlashBytes)
+        assertEquals(0x0808_0000L, map.flashHalf(false).single().endAddress)
+        assertEquals(0x0810_0000L, map.flashHalf(true).single().startAddress)
+    }
+
+    @Test
+    fun halfEraseDoesNotFillTheGapBetweenSeparateProgramRegions() {
+        // Keep the payload tiny while exercising a half that straddles two program banks.
+        val map = ProbeRsHardwareOps.parseChipMemoryInfo("STM32H745XG", """
+            NVM: 0x08000000..0x08000008 (8 B)
+            NVM: 0x08100000..0x08100018 (24 B)
+        """.trimIndent())!!
+        val plan = ProbeRsHardwareOps.createStandaloneErasePlan(map.chipName,
+            ProbeRsHardwareOps.StandaloneEraseKind.FIRST_HALF, memoryInfo = map)
+        val hex = plan.tempPayloadFile!!
+        try {
+            assertTrue("hex" in plan.commandArgs)
+            assertFalse("--base-address" in plan.commandArgs)
+            assertEquals(listOf(":020000040800F2", ":08000000FFFFFFFFFFFFFFFF00",
+                ":020000040810E2", ":08000000FFFFFFFFFFFFFFFF00", ":00000001FF"), hex.readLines())
+        } finally {
+            hex.delete()
+        }
+    }
+
+    @Test
     fun buildsStandaloneErasePlansForFullHalfAndCustomRange() {
         val raw = """
             STM32G070CB

@@ -84,13 +84,7 @@ object ProbeRsHardwareOps {
         return lower.toLongOrNull()
     }
 
-    fun formatByteSize(bytes: Long): String = when {
-        bytes >= 1024L * 1024L && bytes % (1024L * 1024L) == 0L -> "${bytes / (1024L * 1024L)} MiB"
-        bytes >= 1024L * 1024L -> "%.1f MiB".format(Locale.US, bytes / (1024.0 * 1024.0))
-        bytes >= 1024L && bytes % 1024L == 0L -> "${bytes / 1024L} KiB"
-        bytes >= 1024L -> "%.1f KiB".format(Locale.US, bytes / 1024.0)
-        else -> "$bytes B"
-    }
+    fun formatByteSize(bytes: Long): String = ChipMemoryRegion.formatSize(bytes)
 
     fun parseChipMemoryInfo(fallbackChipName: String, rawOutput: String): ChipTargetMemoryInfo? {
         val lines = rawOutput.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
@@ -316,8 +310,8 @@ object ProbeRsHardwareOps {
             if (memInfo.cores.isNotEmpty()) {
                 details.add("内核架构: ${memInfo.cores.joinToString(", ")}")
             }
-            memInfo.primaryFlashRegion?.let {
-                details.add("主 Flash: ${it.formattedRange}")
+            if (memInfo.programFlashExtents.isNotEmpty()) {
+                details.add("主 Flash: ${memInfo.programFlashExtents.joinToString { it.formattedRange }}")
             }
             if (memInfo.totalRamBytes > 0) {
                 details.add("总 RAM: ${formatByteSize(memInfo.totalRamBytes)}")
@@ -473,7 +467,8 @@ object ProbeRsHardwareOps {
         speedKhz: Int = 4000,
         connectUnderReset: Boolean = false,
         allowEraseAll: Boolean = false,
-        verifyAfterErase: Boolean = false
+        verifyAfterErase: Boolean = false,
+        memoryInfo: ChipTargetMemoryInfo? = null
     ): EraseExecutionPlan {
         val trimmedChip = chip.trim()
         require(trimmedChip.isNotEmpty()) { "芯片型号不能为空" }
@@ -508,36 +503,26 @@ object ProbeRsHardwareOps {
             )
         }
 
-        val (rangeStart, rangeSize) = when (kind) {
-            StandaloneEraseKind.FIRST_HALF -> {
-                val region = primaryFlashRegion
-                    ?: throw IllegalArgumentException("无法获取 $trimmedChip 的主 Flash 区间，请改用「指定地址区间擦除」手动填写起始地址与长度。")
-                val half = (region.sizeBytes / 2L).coerceAtLeast(1L)
-                region.startAddress to half
-            }
-            StandaloneEraseKind.SECOND_HALF -> {
-                val region = primaryFlashRegion
-                    ?: throw IllegalArgumentException("无法获取 $trimmedChip 的主 Flash 区间，请改用「指定地址区间擦除」手动填写起始地址与长度。")
-                val half = (region.sizeBytes / 2L).coerceAtLeast(1L)
-                (region.startAddress + half) to (region.sizeBytes - half).coerceAtLeast(1L)
-            }
-            StandaloneEraseKind.CUSTOM_RANGE -> {
-                val start = customStartAddress
-                    ?: throw IllegalArgumentException("请填写有效的十六进制或十进制起始地址（例如 0x08008000）")
-                val size = customSizeBytes
-                    ?: throw IllegalArgumentException("请填写有效的擦除长度（例如 64K、32KiB 或 0x10000）")
-                start to size
+        val ranges = if (kind == StandaloneEraseKind.CUSTOM_RANGE) {
+            val start = requireNotNull(customStartAddress) { "请填写起始地址" }
+            val size = requireNotNull(customSizeBytes) { "请填写擦除长度" }
+            require(start >= 0 && size in 1..(Long.MAX_VALUE - start)) { "指定的起始地址或长度无效" }
+            listOf(ChipMemoryRegion("NVM", start, start + size, size, formatByteSize(size)))
+        } else {
+            val info = memoryInfo ?: ChipTargetMemoryInfo(trimmedChip, emptyList(), listOfNotNull(primaryFlashRegion), emptyList())
+            info.flashHalf(second = kind == StandaloneEraseKind.SECOND_HALF).also {
+                require(it.isNotEmpty()) { "无法获取 $trimmedChip 的主 Flash 半区，请选择指定地址区间。" }
             }
         }
-
-        require(rangeStart >= 0L) { "起始地址不能为负数" }
+        val rangeSize = ranges.sumOf { it.sizeBytes }
         require(rangeSize in 1L..(64L * 1024L * 1024L)) {
             "单次区间擦除长度需在 1 B ~ 64 MiB 之间（当前: $rangeSize B）"
         }
 
-        val payloadFile = File.createTempFile("chipprobe-erase-0xff-", ".bin")
+        val contiguous = ranges.size == 1
+        val payloadFile = File.createTempFile("chipprobe-erase-0xff-", if (contiguous) ".bin" else ".hex")
         payloadFile.deleteOnExit()
-        payloadFile.outputStream().buffered().use { out ->
+        if (contiguous) payloadFile.outputStream().buffered().use { out ->
             val chunk = ByteArray(minOf(rangeSize, 64L * 1024L).toInt()) { 0xFF.toByte() }
             var remaining = rangeSize
             while (remaining > 0L) {
@@ -545,18 +530,17 @@ object ProbeRsHardwareOps {
                 out.write(chunk, 0, toWrite)
                 remaining -= toWrite
             }
-        }
-
-        val startHex = "0x%08X".format(rangeStart)
-        val endHex = "0x%08X".format(rangeStart + rangeSize)
-        val sizeText = formatByteSize(rangeSize)
+        } else writeSparseEraseHex(payloadFile, ranges)
+        val rangeText = ranges.joinToString { it.formattedRange }
         val args = buildList {
             add("download")
             addAll(commonFlags)
             add("--binary-format")
-            add("bin")
-            add("--base-address")
-            add(startHex)
+            add(if (contiguous) "bin" else "hex")
+            if (contiguous) {
+                add("--base-address")
+                add("0x%08X".format(ranges.first().startAddress))
+            }
             add("--restore-unwritten")
             if (verifyAfterErase) {
                 add("--verify")
@@ -564,11 +548,36 @@ object ProbeRsHardwareOps {
             add(payloadFile.absolutePath)
         }
         return EraseExecutionPlan(
-            title = "Erase Range: $trimmedChip [$startHex..$endHex]",
+            title = "Erase Range: $trimmedChip [$rangeText]",
             commandArgs = args,
             tempPayloadFile = payloadFile,
-            description = "区间擦除 $trimmedChip: $startHex..$endHex ($sizeText，自动保留跨扇区边界未触及的数据)"
+            description = "区间擦除 $trimmedChip: $rangeText（保留未指定地址）"
         )
+    }
+
+    // Intel HEX can describe separate banks in one download without filling an address hole.
+    private fun writeSparseEraseHex(file: File, ranges: List<ChipMemoryRegion>) {
+        file.bufferedWriter(Charsets.US_ASCII).use { out ->
+            var upper = -1L
+            for (range in ranges) {
+                require(range.endAddress <= 0x1_0000_0000L) { "Intel HEX 地址超出 32 位范围" }
+                var address = range.startAddress
+                while (address < range.endAddress) {
+                    val high = address ushr 16
+                    if (high != upper) {
+                        upper = high
+                        val checksum = -(2 + 4 + (high ushr 8).toInt() + high.toInt()) and 255
+                        out.appendLine(":02000004%04X%02X".format(high, checksum))
+                    }
+                    val low = (address and 0xffff).toInt()
+                    val length = minOf(range.endAddress - address, 64L, (65536 - low).toLong()).toInt()
+                    val checksum = -(length + (low ushr 8) + low + 255 * length) and 255
+                    out.appendLine(":%02X%04X00%s%02X".format(length, low, "FF".repeat(length), checksum))
+                    address += length
+                }
+            }
+            out.appendLine(":00000001FF")
+        }
     }
 
     /**

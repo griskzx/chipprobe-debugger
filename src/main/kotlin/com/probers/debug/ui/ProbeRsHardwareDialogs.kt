@@ -277,6 +277,7 @@ class ProbeRsEraseAndDumpDialog(
 
     @Volatile
     private var currentMemoryInfo: ChipTargetMemoryInfo? = null
+    private var layoutChip: String? = null
     private var currentNvmRegions: List<ChipMemoryRegion> = emptyList()
 
     init {
@@ -301,7 +302,7 @@ class ProbeRsEraseAndDumpDialog(
             val idx = nvmRegionCombo.selectedIndex
             val region = currentNvmRegions.getOrNull(idx) ?: return@addActionListener
             customStartField.text = "0x%08X".format(region.startAddress)
-            customSizeField.text = ProbeRsHardwareOps.formatByteSize(region.sizeBytes).replace(" ", "")
+            customSizeField.text = region.sizeBytes.toString()
         }
         dumpFormatCombo.addActionListener {
             val fmt = dumpFormatCombo.selectedItem as? ProbeRsHardwareOps.ReadbackDumpFormat ?: return@addActionListener
@@ -342,30 +343,25 @@ class ProbeRsEraseAndDumpDialog(
             )
             ApplicationManager.getApplication().invokeLater({
                 detectLayoutButton.isEnabled = true
+                if (chip != chipField.text.trim() || project.isDisposed) return@invokeLater
                 currentMemoryInfo = info
+                layoutChip = chip
                 currentNvmRegions = info?.nvmRegions.orEmpty()
                 nvmRegionComboModel.removeAllElements()
                 if (info != null && info.nvmRegions.isNotEmpty()) {
-                    val primary = info.primaryFlashRegion ?: info.nvmRegions.first()
-                    memoryMapLabel.text = "主 Flash: ${primary.formattedRange} | RAM: ${ProbeRsHardwareOps.formatByteSize(info.totalRamBytes)}"
+                    val primary = info.programFlashExtents.first()
+                    val map = info.programFlashExtents.joinToString { it.formattedRange }
+                    memoryMapLabel.text = "主 Flash: $map | RAM: ${ProbeRsHardwareOps.formatByteSize(info.totalRamBytes)}"
+                    memoryMapLabel.toolTipText = memoryMapLabel.text
                     info.nvmRegions.forEachIndexed { i, reg ->
-                        nvmRegionComboModel.addElement("NVM #$i: ${reg.formattedRange}")
+                        val bank = info.programFlashExtents.any { reg.startAddress >= it.startAddress && reg.endAddress <= it.endAddress }
+                        nvmRegionComboModel.addElement("${if (bank) "Flash" else "NVM"} #${i + 1}: ${reg.formattedRange}")
                     }
-                    val half = primary.sizeBytes / 2L
-                    firstHalfRadio.text = "前半区擦除 (0x%08X..0x%08X, %s)".format(
-                        primary.startAddress,
-                        primary.startAddress + half,
-                        ProbeRsHardwareOps.formatByteSize(half)
-                    )
-                    secondHalfRadio.text = "后半区擦除 (0x%08X..0x%08X, %s)".format(
-                        primary.startAddress + half,
-                        primary.endAddress,
-                        ProbeRsHardwareOps.formatByteSize(primary.sizeBytes - half)
-                    )
-                    customStartField.text = "0x%08X".format(primary.startAddress)
-                    customSizeField.text = ProbeRsHardwareOps.formatByteSize(half).replace(" ", "")
+                    firstHalfRadio.text = "前半区擦除: ${info.flashHalf(false).joinToString { it.formattedRange }}"
+                    secondHalfRadio.text = "后半区擦除: ${info.flashHalf(true).joinToString { it.formattedRange }}"
+                    nvmRegionCombo.selectedIndex = info.nvmRegions.indexOfFirst { it.startAddress == primary.startAddress }
                     dumpStartField.text = "0x%08X".format(primary.startAddress)
-                    dumpSizeField.text = ProbeRsHardwareOps.formatByteSize(primary.sizeBytes).replace(" ", "")
+                    dumpSizeField.text = primary.sizeBytes.toString()
                 } else {
                     memoryMapLabel.text = "未能从 probe-rs 查询到 '$chip' 的预设 Flash 区间（仍可执行全片擦除或手动输入地址区间）"
                 }
@@ -450,7 +446,8 @@ class ProbeRsEraseAndDumpDialog(
             return ValidationInfo("请填写目标芯片型号", chipField)
         }
         if (tabs.selectedIndex == 0) {
-            if ((firstHalfRadio.isSelected || secondHalfRadio.isSelected) && currentMemoryInfo?.primaryFlashRegion == null) {
+            if ((firstHalfRadio.isSelected || secondHalfRadio.isSelected) &&
+                (currentMemoryInfo?.primaryFlashRegion == null || layoutChip != chip)) {
                 return ValidationInfo("尚未获取到该芯片的主 Flash 大小，请先点击「读取 Flash 布局」或改用「指定地址区间擦除」")
             }
             if (customRangeRadio.isSelected) {
@@ -501,7 +498,7 @@ class ProbeRsEraseAndDumpDialog(
                 val plan = ProbeRsHardwareOps.createStandaloneErasePlan(
                     chip = chip,
                     kind = kind,
-                    primaryFlashRegion = currentMemoryInfo?.primaryFlashRegion,
+                    memoryInfo = currentMemoryInfo,
                     customStartAddress = if (kind == ProbeRsHardwareOps.StandaloneEraseKind.CUSTOM_RANGE) {
                         ProbeRsHardwareOps.parseHexOrSizeNumber(customStartField.text)
                     } else null,

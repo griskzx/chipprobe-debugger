@@ -28,6 +28,7 @@ import com.intellij.openapi.util.Key
 import com.intellij.util.execution.ParametersListUtil
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.cli.ProbeRsHardwareOps
+import com.probers.debug.model.ChipMemoryRegion
 import com.probers.debug.project.CargoEmbeddedDetector
 import com.probers.debug.project.ElfSizeAnalyzer
 import java.io.File
@@ -317,10 +318,15 @@ object ProbeRsCargoBuildRunner {
             flashCapacityBytes = memInfo?.totalFlashBytes?.takeIf { it > 0 },
             ramCapacityBytes = memInfo?.totalRamBytes?.takeIf { it > 0 }
         )
-        return runCargoBuild(project, request)
+        return runCargoBuild(project, request, memInfo?.mappedRamRegions.orEmpty())
     }
 
-    fun runCargoBuild(project: Project, request: CargoBuildRequest): CargoBuildResult {
+    @JvmOverloads
+    fun runCargoBuild(
+        project: Project,
+        request: CargoBuildRequest,
+        ramRegions: List<ChipMemoryRegion> = emptyList()
+    ): CargoBuildResult {
         if (project.isDisposed) return CargoBuildResult(false, cancelled = true)
 
         val app = ApplicationManager.getApplication()
@@ -544,7 +550,7 @@ object ProbeRsCargoBuildRunner {
             } else if (exitCode == 0) {
                 val artifact = builtExecutable.get()
                 if (artifact != null) {
-                    ElfSizeAnalyzer.analyze(workDir.resolve(artifact))?.let { size ->
+                    ElfSizeAnalyzer.analyze(workDir.resolve(artifact), ramRegions)?.let { size ->
                         val summary = size.formatSummary(request.flashCapacityBytes, request.ramCapacityBytes)
                         emitOutput("\n$summary\n", ProcessOutputType.STDOUT)
                     }

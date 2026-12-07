@@ -605,7 +605,8 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                         cargoProfile = cargoProfile,
                         flashCapacityBytes = memInfo?.totalFlashBytes?.takeIf { it > 0 },
                         ramCapacityBytes = memInfo?.totalRamBytes?.takeIf { it > 0 }
-                    )
+                    ),
+                    memInfo?.mappedRamRegions.orEmpty()
                 )
                 if (!buildRes.success) return@Thread
                 builtExe = buildRes.executablePath
@@ -761,7 +762,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
             val memInfo = if (chip.isNotBlank()) {
                 ProbeRsHardwareOps.getChipMemoryInfo(chip, toolCtx.probeRsExecutable, toolCtx.env, toolCtx.passParentEnvs, toolCtx.workDir)
             } else null
-            val summary = ElfSizeAnalyzer.analyze(elfFile)
+            val summary = ElfSizeAnalyzer.analyze(elfFile, memInfo?.mappedRamRegions.orEmpty())
             ApplicationManager.getApplication().invokeLater {
                 if (summary == null) {
                     Messages.showWarningDialog(project, "无法解析 ELF 段表: ${elfFile.absolutePath}", "固件体积分析")
