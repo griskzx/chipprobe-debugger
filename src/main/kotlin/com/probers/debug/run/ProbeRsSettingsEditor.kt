@@ -22,15 +22,29 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.cli.ProbeRsToolchainManager
+import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.EmbeddedCargoProject
+import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeChipTarget
 import com.probers.debug.model.ProbeInfo
 import com.probers.debug.model.RttDataFormat
 import com.probers.debug.model.WireProtocol
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.ui.ChipProbeSettingsConfigurable
+import com.probers.debug.ui.ProbeRsEraseAndDumpDialog
+import com.probers.debug.ui.ProbeRsHardwareDialogs
+import com.intellij.execution.RunContentExecutor
+import com.intellij.execution.configurations.GeneralCommandLine
+import com.intellij.execution.process.KillableColoredProcessHandler
+import com.intellij.execution.process.ProcessEvent
+import com.intellij.execution.process.ProcessListener
+import com.intellij.execution.process.ProcessTerminatedListener
+import java.nio.charset.StandardCharsets
 import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.FlowLayout
@@ -63,13 +77,35 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
     private val modeCombo = ComboBox(DebugSessionMode.entries.toTypedArray())
 
+    private enum class EditorToolchainSource(val label: String) {
+        FOLLOW_OR_AUTO("自动检测 / 跟随全局"),
+        IDE_MANAGED("IDE 受管下载"),
+        CUSTOM_BINARY("自定义独立路径");
+
+        override fun toString(): String = label
+    }
+
+    private val probeToolchainSourceCombo = ComboBox(EditorToolchainSource.entries.toTypedArray())
+
     private val probeExeField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
             project,
             FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor()
-                .withTitle("选择 probe-rs 可执行文件")
+                .withTitle("选择自定义独立安装的 probe-rs 可执行文件")
         )
-        (textField as? JBTextField)?.emptyText?.text = "默认 probe-rs (自动从系统 PATH / ~/.cargo/bin 解析)"
+        (textField as? JBTextField)?.emptyText?.text = "自动从系统 PATH / ~/.cargo/bin 或 IDE 受管目录解析"
+    }
+
+    private val downloadProbeRsButton = JButton("下载到 IDE...", AllIcons.Actions.Download).apply {
+        toolTipText = "从官方 probe-rs GitHub Releases 一键下载并安装到 IDE 受管目录"
+        addActionListener {
+            ProbeRsHardwareDialogs.downloadManagedProbeRsWithModalProgress(project) {
+                probeToolchainSourceCombo.selectedItem = EditorToolchainSource.IDE_MANAGED
+                updateProbeToolchainRowState()
+                refreshProbeListAsync(userInitiated = false)
+                loadChipCatalogAsync()
+            }
+        }
     }
 
     private val workDirField = TextFieldWithBrowseButton().apply {
@@ -196,13 +232,21 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         addActionListener { openChipSearchPopup(this) }
     }
 
+    private val sniffMcuButton = JButton("检测连接", ProbeIcons.UsbProbe).apply {
+        toolTipText = "通过 probe-rs 实时嗅探调试探针与目标 MCU 是否物理连接并响应"
+        addActionListener { triggerMcuSniffInEditor() }
+    }
+
     private lateinit var autoFillLink: ActionLink
 
     private val protocolCombo = ComboBox(WireProtocol.entries.toTypedArray())
     private val speedSpinner = JSpinner(SpinnerNumberModel(4000, 50, 50000, 500))
     private val coreSpinner = JSpinner(SpinnerNumberModel(0, 0, 15, 1))
 
-    private val releaseCheck = JBCheckBox("--release", false)
+    private val activeProfileBadge = JBLabel("Profile: dev (主工具栏切换)").apply {
+        foreground = UIUtil.getContextHelpForeground()
+        toolTipText = "构建 Profile (dev / release / 自定义) 已外置到 IDE 右上角主工具栏，与官方 Cargo 一致"
+    }
     private val cargoBinField = JBTextField(12).apply {
         emptyText.text = "binary 名称"
     }
@@ -211,6 +255,10 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     }
     private val cargoExtraArgsField = JBTextField(14).apply {
         emptyText.text = "可选，如 --features standalone"
+    }
+    private val globalEnvSettingsButton = JButton("全局环境...", AllIcons.General.Settings).apply {
+        toolTipText = "打开全局 IDE / 终端 / Rust 环境变量与 .env 统一对齐设置"
+        addActionListener { ChipProbeSettingsConfigurable.openSettingsDialog(project) }
     }
     private val elfPathField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
@@ -229,10 +277,19 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         (textField as? JBTextField)?.emptyText?.text = "可选 (.svd 外设寄存器定义文件)"
     }
 
-    private val connectUnderResetCheck = JBCheckBox("Connect under Reset (需硬件连接 NRST)", false)
-    private val flashCheck = JBCheckBox("烧录固件 (Download)", true)
-    private val haltAfterResetCheck = JBCheckBox("复位后停在启动入口 (__stext)", false)
-    private val verifyCheck = JBCheckBox("烧录后校验 (Verify)", false)
+    private val connectUnderResetCheck = JBCheckBox("Connect under Reset (NRST)", false)
+    private val flashCheck = JBCheckBox("烧录固件", true)
+    private val flashEraseModeCombo = ComboBox(FlashEraseMode.entries.toTypedArray())
+    private val preverifyCheck = JBCheckBox("预校验跳过未变区", false)
+    private val verifyCheck = JBCheckBox("烧录后校验", false)
+    private val openEraseDialogButton = JButton("擦除 / 回读...", ProbeIcons.ChipErase).apply {
+        toolTipText = "打开独立 Flash 擦除（全片 / 半区 / 指定地址区间）与固件回读对话框"
+        addActionListener { openStandaloneEraseDialogFromEditor() }
+    }
+
+    private val haltAfterResetCheck = JBCheckBox("复位后停在入口 (__stext)", false)
+    private val catchHardfaultCheck = JBCheckBox("拦截 HardFault", true)
+    private val catchResetCheck = JBCheckBox("拦截 Reset", false)
 
     private val rttEnableCheck = JBCheckBox("启用 RTT 实时流", true)
     private val rttFormatCombo = ComboBox(RttDataFormat.entries.toTypedArray())
@@ -253,6 +310,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         val chipActionsPanel = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
             border = JBUI.Borders.empty()
             add(chipSearchButton)
+            add(sniffMcuButton)
             add(autoFillLink)
         }
 
@@ -282,44 +340,79 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             gbc.gridx = 0
             gbc.weightx = 0.0
             gbc.fill = GridBagConstraints.NONE
-            add(releaseCheck, gbc)
-
-            gbc.gridx = 1
             add(JBLabel("Bin:"), gbc)
 
-            gbc.gridx = 2
-            gbc.weightx = 0.28
+            gbc.gridx = 1
+            gbc.weightx = 0.26
             gbc.fill = GridBagConstraints.HORIZONTAL
             add(cargoBinField, gbc)
 
-            gbc.gridx = 3
+            gbc.gridx = 2
             gbc.weightx = 0.0
             gbc.fill = GridBagConstraints.NONE
             add(JBLabel("Target:"), gbc)
 
-            gbc.gridx = 4
-            gbc.weightx = 0.42
+            gbc.gridx = 3
+            gbc.weightx = 0.40
             gbc.fill = GridBagConstraints.HORIZONTAL
             add(cargoTargetField, gbc)
 
-            gbc.gridx = 5
+            gbc.gridx = 4
             gbc.weightx = 0.0
             gbc.fill = GridBagConstraints.NONE
             add(JBLabel("额外参数:"), gbc)
 
-            gbc.gridx = 6
-            gbc.weightx = 0.30
-            gbc.insets = JBUI.emptyInsets()
+            gbc.gridx = 5
+            gbc.weightx = 0.34
             gbc.fill = GridBagConstraints.HORIZONTAL
             add(cargoExtraArgsField, gbc)
+
+            gbc.gridx = 6
+            gbc.weightx = 0.0
+            gbc.insets = JBUI.emptyInsets()
+            gbc.fill = GridBagConstraints.NONE
+            add(activeProfileBadge, gbc)
         }
 
-        val flashRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
+        val envRow = JPanel(BorderLayout(6, 0)).apply {
+            add(envComponent.component, BorderLayout.CENTER)
+            add(globalEnvSettingsButton, BorderLayout.EAST)
+        }
+
+        val flashRow = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
             border = JBUI.Borders.empty()
             add(flashCheck)
+            add(JBLabel("擦除:"))
+            add(flashEraseModeCombo)
+            add(preverifyCheck)
             add(verifyCheck)
+            add(openEraseDialogButton)
+        }
+
+        val resetCatchRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
+            border = JBUI.Borders.empty()
             add(haltAfterResetCheck)
+            add(catchHardfaultCheck)
+            add(catchResetCheck)
             add(connectUnderResetCheck)
+        }
+
+        probeToolchainSourceCombo.addActionListener {
+            updateProbeToolchainRowState()
+            refreshProbeListAsync(userInitiated = false)
+            loadChipCatalogAsync()
+        }
+        flashCheck.addActionListener {
+            val en = flashCheck.isSelected
+            flashEraseModeCombo.isEnabled = en
+            preverifyCheck.isEnabled = en
+            verifyCheck.isEnabled = en
+        }
+
+        val probeToolchainRow = JPanel(BorderLayout(6, 0)).apply {
+            add(probeToolchainSourceCombo, BorderLayout.WEST)
+            add(probeExeField, BorderLayout.CENTER)
+            add(downloadProbeRsButton, BorderLayout.EAST)
         }
 
         val rttRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
@@ -338,13 +431,14 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             .addComponent(TitledSeparator("Cargo 构建与运行环境"))
             .addLabeledComponent("工程目录:", workDirField)
             .addLabeledComponent("编译参数:", buildRow)
-            .addLabeledComponent("环境变量:", envComponent.component)
+            .addLabeledComponent("环境变量:", envRow)
             .addLabeledComponent("自定义 ELF (可选):", elfPathField)
-            .addComponent(TitledSeparator("固件烧录、RTT 与外设"))
-            .addLabeledComponent("烧录与复位:", flashRow)
+            .addComponent(TitledSeparator("固件烧录、擦除、RTT 与工具链"))
+            .addLabeledComponent("烧录与擦除:", flashRow)
+            .addLabeledComponent("复位与异常:", resetCatchRow)
             .addLabeledComponent("RTT / defmt:", rttRow)
             .addLabeledComponent("CMSIS-SVD 文件:", svdPathField)
-            .addLabeledComponent("probe-rs 路径:", probeExeField)
+            .addLabeledComponent("probe-rs 工具链:", probeToolchainRow)
             .panel
 
         form.border = JBUI.Borders.empty(4, 8)
@@ -373,8 +467,163 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         }
     }
 
-    private fun currentProbeRsExecutable(): String =
-        probeExeField.text.trim().ifEmpty { "probe-rs" }
+    private fun resolveEditorPackageDir(workDir: File?, binary: String): File? {
+        if (workDir == null || binary.isBlank()) return workDir
+        return runCatching {
+            CargoEmbeddedDetector.findPackageDirectoryForBinary(workDir.toPath(), binary)?.toFile()
+        }.getOrNull() ?: workDir
+    }
+
+    private fun currentProbeRsExecutable(): String {
+        val src = probeToolchainSourceCombo.selectedItem as? EditorToolchainSource ?: EditorToolchainSource.FOLLOW_OR_AUTO
+        return when (src) {
+            EditorToolchainSource.FOLLOW_OR_AUTO -> "probe-rs"
+            EditorToolchainSource.IDE_MANAGED -> ProbeRsToolchainManager.MANAGED_SENTINEL
+            EditorToolchainSource.CUSTOM_BINARY -> probeExeField.text.trim().ifEmpty { "probe-rs" }
+        }
+    }
+
+    private fun updateProbeToolchainRowState() {
+        val src = probeToolchainSourceCombo.selectedItem as? EditorToolchainSource ?: EditorToolchainSource.FOLLOW_OR_AUTO
+        val isCustom = src == EditorToolchainSource.CUSTOM_BINARY
+        probeExeField.isEnabled = isCustom
+        val innerField = probeExeField.textField as? JBTextField ?: return
+        if (isCustom) {
+            innerField.emptyText.text = "选择独立安装的 probe-rs 可执行文件路径"
+        } else {
+            val token = currentProbeRsExecutable()
+            val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
+                .takeIf { it.isNotEmpty() }?.let(::File)
+            Thread({
+                val status = ProbeRsToolchainManager.inspectStatus(token, baseDir = workDir)
+                runOnEdtModalSafe {
+                    if ((probeToolchainSourceCombo.selectedItem as? EditorToolchainSource) == EditorToolchainSource.CUSTOM_BINARY) {
+                        return@runOnEdtModalSafe
+                    }
+                    innerField.emptyText.text = if (status.exists) {
+                        "${status.versionText ?: "已就绪"} (${status.resolvedPath})"
+                    } else {
+                        "未检测到 probe-rs，请点击右侧「下载到 IDE...」一键安装"
+                    }
+                }
+            }, "chipprobe-editor-toolchain-status").apply { isDaemon = true; start() }
+        }
+    }
+
+    private fun triggerMcuSniffInEditor() {
+        val chip = chipEditorField.text.trim()
+        val probe = extractProbeSelector(probeEditorField.text)
+        val protocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
+        val speed = (speedSpinner.value as? Int) ?: 4000
+        val underReset = connectUnderResetCheck.isSelected
+        val exeToken = currentProbeRsExecutable()
+        val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
+            .takeIf { it.isNotEmpty() }?.let(::File)
+        val projectDir = project.basePath?.let(::File)
+        val binary = cargoBinField.text.trim()
+        val passParent = envComponent.isPassParentEnvs
+        val files = (envComponent.envFilePaths + listOfNotNull(envComponent.envData.environmentFile)).distinct()
+        val overrides = HashMap(envComponent.envs)
+        val globalSvc = runCatching { project.getService(ChipProbeProjectEnvService::class.java) }.getOrNull()
+        val pkgDir = resolveEditorPackageDir(workDir, binary)
+        val env = ProbeRsCliService.resolveProjectEnvironment(
+            baseDir = workDir,
+            projectDir = projectDir,
+            binaryName = binary,
+            envFilePaths = files,
+            userEnvs = overrides,
+            passParentEnvs = passParent,
+            ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
+            globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, pkgDir).orEmpty()
+        )
+        ProbeRsHardwareDialogs.runMcuConnectionSnifferModal(
+            project = project,
+            chipName = chip,
+            probeSelector = probe,
+            protocol = protocol,
+            speedKhz = speed,
+            connectUnderReset = underReset,
+            probeRsExecutable = exeToken,
+            customEnv = env,
+            passParentEnvs = passParent,
+            workDir = workDir
+        )
+    }
+
+    private fun openStandaloneEraseDialogFromEditor() {
+        val chip = chipEditorField.text.trim()
+        val probe = extractProbeSelector(probeEditorField.text).takeIf { it.isNotBlank() }
+        val protocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
+        val speed = (speedSpinner.value as? Int) ?: 4000
+        val underReset = connectUnderResetCheck.isSelected
+        val exeToken = currentProbeRsExecutable()
+        val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
+            .takeIf { it.isNotEmpty() }?.let(::File)
+        val projectDir = project.basePath?.let(::File)
+        val binary = cargoBinField.text.trim()
+        val passParent = envComponent.isPassParentEnvs
+        val files = (envComponent.envFilePaths + listOfNotNull(envComponent.envData.environmentFile)).distinct()
+        val overrides = HashMap(envComponent.envs)
+        val globalSvc = runCatching { project.getService(ChipProbeProjectEnvService::class.java) }.getOrNull()
+        val pkgDir = resolveEditorPackageDir(workDir, binary)
+        val env = ProbeRsCliService.resolveProjectEnvironment(
+            baseDir = workDir,
+            projectDir = projectDir,
+            binaryName = binary,
+            envFilePaths = files,
+            userEnvs = overrides,
+            passParentEnvs = passParent,
+            ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
+            globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, pkgDir).orEmpty()
+        )
+        val resolvedExe = ProbeRsCliService.resolveExecutable(exeToken, env, passParent, workDir)
+        val dialog = ProbeRsEraseAndDumpDialog(
+            project = project,
+            initialChip = chip,
+            probeSelector = probe,
+            protocol = protocol,
+            speedKhz = speed,
+            initialConnectUnderReset = underReset,
+            probeRsExecutable = resolvedExe,
+            customEnv = env,
+            passParentEnvs = passParent,
+            workDir = workDir
+        )
+        if (!dialog.showAndGet()) return
+        val action = dialog.selectedActionResult ?: return
+        val (title, subArgs, tempFile) = when (action) {
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase ->
+                Triple(action.plan.title, action.plan.commandArgs, action.plan.tempPayloadFile)
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback ->
+                Triple(action.title, action.commandArgs, null)
+        }
+        try {
+            val cmd = GeneralCommandLine(listOf(resolvedExe) + subArgs)
+                .withCharset(StandardCharsets.UTF_8)
+                .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.NONE)
+            cmd.environment.putAll(env)
+            cmd.withEnvironment("CLICOLOR_FORCE", "1")
+            if (workDir != null && workDir.isDirectory) {
+                cmd.withWorkDirectory(workDir)
+            }
+            val handler = KillableColoredProcessHandler(cmd)
+            if (tempFile != null) {
+                handler.addProcessListener(object : ProcessListener {
+                    override fun processTerminated(event: ProcessEvent) {
+                        runCatching { tempFile.delete() }
+                    }
+                })
+            }
+            ProcessTerminatedListener.attach(handler)
+            RunContentExecutor(project, handler)
+                .withTitle(title)
+                .withActivateToolWindow(true)
+                .run()
+        } catch (t: Throwable) {
+            tempFile?.delete()
+            Messages.showErrorDialog(project, "执行失败: ${t.message}", "ChipProbe")
+        }
+    }
 
     private fun withEditorEnvironment(threadName: String, action: (String, Map<String, String>, Boolean) -> Unit) {
         val exe = currentProbeRsExecutable()
@@ -385,8 +634,18 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         val passParent = envComponent.isPassParentEnvs
         val files = (envComponent.envFilePaths + listOfNotNull(envComponent.envData.environmentFile)).distinct()
         val overrides = HashMap(envComponent.envs)
+        val globalSvc = runCatching { project.getService(ChipProbeProjectEnvService::class.java) }.getOrNull()
         Thread({
-            val env = ProbeRsCliService.resolveProjectEnvironment(workDir, projectDir, binary, files, overrides, passParent)
+            val env = ProbeRsCliService.resolveProjectEnvironment(
+                baseDir = workDir,
+                projectDir = projectDir,
+                binaryName = binary,
+                envFilePaths = files,
+                userEnvs = overrides,
+                passParentEnvs = passParent,
+                ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
+                globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, workDir).orEmpty()
+            )
             val executable = ProbeRsCliService.resolveExecutable(exe, env, passParent, workDir)
             action(executable, env, passParent)
         }, threadName).apply { isDaemon = true; start() }
@@ -672,7 +931,22 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     override fun resetEditorFrom(s: ProbeRsRunConfiguration) {
         s.ensureLegacyBeforeRunTaskMigrated()
         modeCombo.selectedItem = s.sessionMode
-        probeExeField.text = s.probeRsExecutable
+        val rawExe = s.probeRsExecutable.trim()
+        when {
+            rawExe.isEmpty() || rawExe.equals("probe-rs", ignoreCase = true) || rawExe.equals("probe-rs.exe", ignoreCase = true) -> {
+                probeToolchainSourceCombo.selectedItem = EditorToolchainSource.FOLLOW_OR_AUTO
+                probeExeField.text = ""
+            }
+            rawExe.equals(ProbeRsToolchainManager.MANAGED_SENTINEL, ignoreCase = true) -> {
+                probeToolchainSourceCombo.selectedItem = EditorToolchainSource.IDE_MANAGED
+                probeExeField.text = ""
+            }
+            else -> {
+                probeToolchainSourceCombo.selectedItem = EditorToolchainSource.CUSTOM_BINARY
+                probeExeField.text = rawExe
+            }
+        }
+        updateProbeToolchainRowState()
         workDirField.text = s.workingDirectory
         envComponent.envData = s.envData
         envComponent.envFilePaths = s.envFilePaths
@@ -690,7 +964,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         protocolCombo.selectedItem = s.wireProtocol
         speedSpinner.value = s.speedKhz
         coreSpinner.value = s.coreIndex
-        releaseCheck.isSelected = s.cargoReleaseBuild
+        activeProfileBadge.text = "Profile: ${s.effectiveCargoProfileName()} (主工具栏切换)"
         cargoTargetField.text = s.cargoTargetTriple
         cargoBinField.text = s.cargoBinaryName
         cargoExtraArgsField.text = s.cargoExtraArgs
@@ -698,8 +972,15 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         svdPathField.text = s.svdFilePath
         connectUnderResetCheck.isSelected = s.connectUnderReset
         flashCheck.isSelected = s.flashingEnabled
+        flashEraseModeCombo.selectedItem = s.flashEraseMode
+        preverifyCheck.isSelected = s.preverifyBeforeFlashing
         haltAfterResetCheck.isSelected = s.haltAfterReset
         verifyCheck.isSelected = s.verifyAfterFlashing
+        catchHardfaultCheck.isSelected = s.catchHardfault
+        catchResetCheck.isSelected = s.catchReset
+        flashEraseModeCombo.isEnabled = s.flashingEnabled
+        preverifyCheck.isEnabled = s.flashingEnabled
+        verifyCheck.isEnabled = s.flashingEnabled
         rttEnableCheck.isSelected = s.rttEnabled
         rttFormatCombo.selectedItem = s.rttDataFormat
         rttTimestampCheck.isSelected = s.rttShowTimestamps
@@ -711,7 +992,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
     override fun applyEditorTo(s: ProbeRsRunConfiguration) {
         s.sessionMode = (modeCombo.selectedItem as? DebugSessionMode) ?: DebugSessionMode.LAUNCH
-        s.probeRsExecutable = probeExeField.text.trim().ifEmpty { "probe-rs" }
+        s.probeRsExecutable = currentProbeRsExecutable()
         s.workingDirectory = workDirField.text.trim()
         s.envData = envComponent.envData
         s.envFilePaths = ArrayList(envComponent.envFilePaths)
@@ -720,7 +1001,6 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         s.wireProtocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
         s.speedKhz = (speedSpinner.value as? Int) ?: 4000
         s.coreIndex = (coreSpinner.value as? Int) ?: 0
-        s.cargoReleaseBuild = releaseCheck.isSelected
         s.cargoTargetTriple = cargoTargetField.text.trim()
         s.cargoBinaryName = cargoBinField.text.trim()
         s.cargoExtraArgs = cargoExtraArgsField.text.trim()
@@ -728,8 +1008,12 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         s.svdFilePath = svdPathField.text.trim()
         s.connectUnderReset = connectUnderResetCheck.isSelected
         s.flashingEnabled = flashCheck.isSelected
+        s.flashEraseMode = (flashEraseModeCombo.selectedItem as? FlashEraseMode) ?: FlashEraseMode.SECTOR_ERASE
+        s.preverifyBeforeFlashing = preverifyCheck.isSelected
         s.haltAfterReset = haltAfterResetCheck.isSelected
         s.verifyAfterFlashing = verifyCheck.isSelected
+        s.catchHardfault = catchHardfaultCheck.isSelected
+        s.catchReset = catchResetCheck.isSelected
         s.rttEnabled = rttEnableCheck.isSelected
         s.rttDataFormat = (rttFormatCombo.selectedItem as? RttDataFormat) ?: RttDataFormat.DEFMT
         s.rttShowTimestamps = rttTimestampCheck.isSelected

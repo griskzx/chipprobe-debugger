@@ -11,6 +11,8 @@ import com.intellij.execution.executors.DefaultDebugExecutor
 import com.intellij.execution.executors.DefaultRunExecutor
 import com.intellij.execution.impl.EditConfigurationsDialog
 import com.intellij.execution.process.KillableColoredProcessHandler
+import com.intellij.execution.process.ProcessEvent
+import com.intellij.execution.process.ProcessListener
 import com.intellij.execution.process.ProcessTerminatedListener
 import com.intellij.icons.AllIcons
 import com.intellij.notification.NotificationGroupManager
@@ -36,12 +38,17 @@ import com.intellij.ui.content.ContentFactory
 import com.intellij.ui.treeStructure.SimpleTree
 import com.intellij.util.ui.JBUI
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.cli.ProbeRsHardwareOps
+import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.EmbeddedCargoProject
+import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeInfo
+import com.probers.debug.model.WireProtocol
 import com.probers.debug.project.CargoEmbeddedDetector
 import com.probers.debug.project.DefmtLogParser
+import com.probers.debug.project.ElfSizeAnalyzer
 import com.probers.debug.run.ProbeRsCargoBuildBeforeRunTaskProvider
 import com.probers.debug.run.ProbeRsCargoBuildRunner
 import com.probers.debug.run.ProbeRsConfigurationType
@@ -241,19 +248,30 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                 launchTarget(proj, bin, LaunchKind.ATTACH)
             })
             addSeparator()
-            add(targetAction("仅烧录固件 (Flash Download)", "编译固件 (展示于 Build 窗口) 并在控制台执行 probe-rs download --verify", ProbeIcons.Flash) { proj, bin ->
+            add(targetAction("仅烧录固件 (Flash Download)", "编译固件 (展示于 Build 窗口) 并按配置的擦除/校验策略烧录芯片", ProbeIcons.Flash) { proj, bin ->
                 runFlashDownloadInConsole(proj, bin)
             })
             add(object : DumbAwareAction("硬件复位 (Reset MCU)", "通过探针向目标芯片发送硬件复位信号", ProbeIcons.HardwareReset) {
                 override fun actionPerformed(e: AnActionEvent) = runHardwareReset()
             })
-            add(object : DumbAwareAction("全片擦除 (Chip Erase)", "擦除目标芯片全部非易失性 Flash (需二次确认)", ProbeIcons.ChipErase) {
-                override fun actionPerformed(e: AnActionEvent) = runChipEraseInConsole()
+            add(object : DumbAwareAction("Flash 擦除与回读管理...", "支持全片擦除、前半区/后半区 50% 擦除、指定地址区间擦除及片上 Flash 回读导出", ProbeIcons.ChipErase) {
+                override fun actionPerformed(e: AnActionEvent) = openFlashEraseAndDumpDialog()
+            })
+            add(object : DumbAwareAction("嗅探 MCU 连接状态", "检测 USB 调试探针与目标 MCU 芯片是否物理连接并响应 SWD/JTAG", ProbeIcons.UsbProbe) {
+                override fun actionPerformed(e: AnActionEvent) = runMcuConnectionSniffer()
+            })
+            add(targetAction("固件 Flash/RAM 体积分析", "分析编译生成的 ELF 段表与目标芯片 Flash / RAM 占用百分比", ProbeIcons.MemoryMatrix) { proj, bin ->
+                showFirmwareSizeReport(proj, bin)
             })
             add(object : DumbAwareAction("探针与 SWD 总线诊断", "在底部控制台运行 probe-rs info --verbose 检查 DP/AP 拓扑", AllIcons.General.Information) {
                 override fun actionPerformed(e: AnActionEvent) = runProbeInfoInConsole()
             })
             addSeparator()
+            add(object : DumbAwareAction("全局环境与 probe-rs 工具链设置...", "配置全局 IDE/终端环境变量对齐 (.env / 手动) 与 IDE 受管 probe-rs 下载", AllIcons.Actions.Properties) {
+                override fun actionPerformed(e: AnActionEvent) {
+                    ChipProbeSettingsConfigurable.openSettingsDialog(project)
+                }
+            })
             add(object : DumbAwareAction("编辑运行/调试配置...", "打开标准 JetBrains Run/Debug Configurations 设置窗口", AllIcons.General.Settings) {
                 override fun actionPerformed(e: AnActionEvent) {
                     EditConfigurationsDialog(project).show()
@@ -282,6 +300,9 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
             add(object : DumbAwareAction("Flash Download '$bin'", null, ProbeIcons.Flash) {
                 override fun actionPerformed(e: AnActionEvent) = runFlashDownloadInConsole(proj, bin)
             })
+            add(object : DumbAwareAction("固件体积分析 '$bin' (Flash / RAM)", null, ProbeIcons.MemoryMatrix) {
+                override fun actionPerformed(e: AnActionEvent) = showFirmwareSizeReport(proj, bin)
+            })
         }
         val selNode = (tree.lastSelectedPathComponent as? DefaultMutableTreeNode)?.userObject as? ExplorerNode
         if (selNode is ExplorerNode.ProbeItem) {
@@ -294,14 +315,23 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
             })
         }
         addSeparator()
+        add(object : DumbAwareAction("嗅探 MCU 连接状态...", null, ProbeIcons.UsbProbe) {
+            override fun actionPerformed(e: AnActionEvent) = runMcuConnectionSniffer()
+        })
         add(object : DumbAwareAction("Reset MCU", null, ProbeIcons.HardwareReset) {
             override fun actionPerformed(e: AnActionEvent) = runHardwareReset()
         })
-        add(object : DumbAwareAction("Chip Erase...", null, ProbeIcons.ChipErase) {
-            override fun actionPerformed(e: AnActionEvent) = runChipEraseInConsole()
+        add(object : DumbAwareAction("Flash 擦除与回读管理...", null, ProbeIcons.ChipErase) {
+            override fun actionPerformed(e: AnActionEvent) = openFlashEraseAndDumpDialog()
         })
         add(object : DumbAwareAction("SWD Bus Info (probe-rs info)", null, AllIcons.General.Information) {
             override fun actionPerformed(e: AnActionEvent) = runProbeInfoInConsole()
+        })
+        addSeparator()
+        add(object : DumbAwareAction("全局环境与 probe-rs 工具链设置...", null, AllIcons.Actions.Properties) {
+            override fun actionPerformed(e: AnActionEvent) {
+                ChipProbeSettingsConfigurable.openSettingsDialog(project)
+            }
         })
         add(object : DumbAwareAction("Edit Configurations...", null, AllIcons.General.Settings) {
             override fun actionPerformed(e: AnActionEvent) {
@@ -389,10 +419,14 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         }
         val projectDir = project.basePath?.let(::File)
         val workDir = target?.projectDir?.let(::File) ?: projectDir
+        val wsDir = target?.workspaceRoot?.let(::File) ?: projectDir
+        val globalSvc = runCatching { project.getService(ChipProbeProjectEnvService::class.java) }.getOrNull()
         val env = ProbeRsCliService.resolveProjectEnvironment(
             baseDir = workDir,
-            projectDir = target?.workspaceRoot?.let(::File) ?: projectDir,
-            binaryName = target?.defaultBinary.orEmpty()
+            projectDir = wsDir,
+            binaryName = target?.defaultBinary.orEmpty(),
+            ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
+            globalIdeOverlay = globalSvc?.resolveIdeOverlay(wsDir, workDir).orEmpty()
         )
         val exe = ProbeRsCliService.resolveExecutable("probe-rs", env, true, workDir)
         return ToolEnvironmentContext(exe, env, true, workDir)
@@ -534,10 +568,26 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         val workDirStr = matchingCfg?.workingDirectory?.takeIf { it.isNotBlank() } ?: proj.projectDir
         val targetTriple = matchingCfg?.cargoTargetTriple?.takeIf { it.isNotBlank() } ?: proj.targetTriple.orEmpty()
         val releaseBuild = matchingCfg?.cargoReleaseBuild ?: false
+        val cargoProfile = matchingCfg?.effectiveCargoProfileName().orEmpty()
         val extraArgs = matchingCfg?.cargoExtraArgs.orEmpty()
         val explicitProgramBinary = matchingCfg?.programBinary?.takeIf { it.isNotBlank() }
+        val protocol = matchingCfg?.wireProtocol ?: WireProtocol.SWD
+        val speedKhz = matchingCfg?.speedKhz ?: 4000
+        val connectUnderReset = matchingCfg?.connectUnderReset ?: false
+        val eraseMode = matchingCfg?.flashEraseMode ?: FlashEraseMode.SECTOR_ERASE
+        val preverify = matchingCfg?.preverifyBeforeFlashing ?: false
+        val verify = matchingCfg?.verifyAfterFlashing ?: true
+        val allowEraseAll = matchingCfg?.allowEraseAll ?: false
+
         Thread({
             val toolCtx = resolveToolContext(matchingCfg, proj)
+            val memInfo = ProbeRsHardwareOps.getChipMemoryInfo(
+                chipName = chip,
+                probeRsExecutable = toolCtx.probeRsExecutable,
+                customEnv = toolCtx.env,
+                passParentEnvs = toolCtx.passParentEnvs,
+                baseDir = toolCtx.workDir
+            )
             var builtExe: String? = null
             if (explicitProgramBinary == null) {
                 val buildRes = ProbeRsCargoBuildRunner.runCargoBuild(
@@ -550,7 +600,11 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                         cargoReleaseBuild = releaseBuild,
                         cargoExtraArgs = extraArgs,
                         effectiveEnv = toolCtx.env,
-                        passParentEnvs = toolCtx.passParentEnvs
+                        passParentEnvs = toolCtx.passParentEnvs,
+                        executionEnvironment = null,
+                        cargoProfile = cargoProfile,
+                        flashCapacityBytes = memInfo?.totalFlashBytes?.takeIf { it > 0 },
+                        ramCapacityBytes = memInfo?.totalRamBytes?.takeIf { it > 0 }
                     )
                 )
                 if (!buildRes.success) return@Thread
@@ -564,7 +618,10 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                     val targetDir = proj.targetDirectory?.let { Paths.get(it) }
                         ?: runCatching { CargoEmbeddedDetector.resolveTargetDirectory(Paths.get(workDirStr)) }
                             .getOrElse { Paths.get(workDirStr, "target") }
-                    val profile = if (releaseBuild) "release" else "debug"
+                    val profile = when (cargoProfile) {
+                        "", "dev", "test", "bench" -> if (releaseBuild) "release" else "debug"
+                        else -> cargoProfile
+                    }
                     if (targetTriple.isNotBlank()) {
                         targetDir.resolve(targetTriple).resolve(profile).resolve(bin).toString()
                     } else {
@@ -572,11 +629,18 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                     }
                 }
 
-            val args = buildList {
-                add("download"); add("--chip"); add(chip); add("--verify")
-                capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
-                add(elfPath)
-            }
+            val args = ProbeRsHardwareOps.buildFlashDownloadArgs(
+                chip = chip,
+                elfPath = elfPath,
+                probeSelector = capturedProbe,
+                protocol = protocol,
+                speedKhz = speedKhz,
+                connectUnderReset = connectUnderReset,
+                eraseMode = eraseMode,
+                preverify = preverify,
+                verify = verify,
+                allowEraseAll = allowEraseAll
+            )
             runColoredCliInRunToolWindow("Flash: $bin ($chip)", args) { toolCtx }
         }, "probe-rs-flash-task").apply { isDaemon = true; start() }
     }
@@ -612,28 +676,110 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         }, "probe-rs-reset-task").apply { isDaemon = true; start() }
     }
 
-    private fun runChipEraseInConsole() {
+    private fun runMcuConnectionSniffer() {
         val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
         val matchingCfg = toolConfigurationSnapshot(sel)
-        val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: sel?.first?.chip ?: run {
-            Messages.showWarningDialog(project, "请先在列表中选中含芯片型号的嵌入式目标或在运行配置中指定芯片", "提示")
-            return
-        }
+        val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: sel?.first?.chip.orEmpty()
+        val capturedProbe = pinnedProbeSelector
+            ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
+            ?: activeProbeSelector().orEmpty()
+        val protocol = matchingCfg?.wireProtocol ?: WireProtocol.SWD
+        val speedKhz = matchingCfg?.speedKhz ?: 4000
+        val underReset = matchingCfg?.connectUnderReset ?: false
+        val toolCtx = resolveToolContext(matchingCfg, sel?.first)
+        ProbeRsHardwareDialogs.runMcuConnectionSnifferModal(
+            project = project,
+            chipName = chip,
+            probeSelector = capturedProbe,
+            protocol = protocol,
+            speedKhz = speedKhz,
+            connectUnderReset = underReset,
+            probeRsExecutable = toolCtx.probeRsExecutable,
+            customEnv = toolCtx.env,
+            passParentEnvs = toolCtx.passParentEnvs,
+            workDir = toolCtx.workDir
+        )
+    }
+
+    private fun openFlashEraseAndDumpDialog() {
+        val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
+        val matchingCfg = toolConfigurationSnapshot(sel)
+        val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: sel?.first?.chip.orEmpty()
         val capturedProbe = pinnedProbeSelector
             ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
             ?: activeProbeSelector()
-        val ok = Messages.showYesNoDialog(
-            project,
-            "确定要全片擦除目标芯片 $chip 的全部 Flash 存储器吗？",
-            "确认全片擦除 ($chip)",
-            Messages.getWarningIcon()
+        val protocol = matchingCfg?.wireProtocol ?: WireProtocol.SWD
+        val speedKhz = matchingCfg?.speedKhz ?: 4000
+        val underReset = matchingCfg?.connectUnderReset ?: false
+        val toolCtx = resolveToolContext(matchingCfg, sel?.first)
+        val dialog = ProbeRsEraseAndDumpDialog(
+            project = project,
+            initialChip = chip,
+            probeSelector = capturedProbe,
+            protocol = protocol,
+            speedKhz = speedKhz,
+            initialConnectUnderReset = underReset,
+            probeRsExecutable = toolCtx.probeRsExecutable,
+            customEnv = toolCtx.env,
+            passParentEnvs = toolCtx.passParentEnvs,
+            workDir = toolCtx.workDir
         )
-        if (ok != Messages.YES) return
-        val args = buildList {
-            add("erase"); add("--chip"); add(chip)
-            capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
+        if (!dialog.showAndGet()) return
+        when (val action = dialog.selectedActionResult ?: return) {
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase -> {
+                runColoredCliInRunToolWindow(
+                    tabTitle = action.plan.title,
+                    args = action.plan.commandArgs,
+                    tempCleanupFile = action.plan.tempPayloadFile
+                ) { toolCtx }
+            }
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback -> {
+                runColoredCliInRunToolWindow(
+                    tabTitle = action.title,
+                    args = action.commandArgs
+                ) { toolCtx }
+            }
         }
-        runColoredCliInRunToolWindow("Erase: $chip", args) { resolveToolContext(matchingCfg, sel?.first) }
+    }
+
+    private fun showFirmwareSizeReport(proj: EmbeddedCargoProject, bin: String) {
+        val matchingCfg = toolConfigurationSnapshot(proj to bin, useSelected = false)
+        val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: proj.chip.orEmpty()
+        val elfPath = matchingCfg?.resolveEffectiveBinaryPath()?.takeIf { it.isNotBlank() }
+            ?: proj.defaultElfPath.orEmpty()
+        val elfFile = elfPath.takeIf { it.isNotBlank() }?.let(::File)
+        if (elfFile == null || !elfFile.isFile) {
+            Messages.showInfoMessage(
+                project,
+                "尚未找到目标 '$bin' 的已编译固件 ELF 文件：\n${elfPath.ifBlank { "(未生成)" }}\n\n请先点击右上角构建图标或运行一次构建。",
+                "固件体积分析"
+            )
+            return
+        }
+        Thread({
+            val toolCtx = resolveToolContext(matchingCfg, proj)
+            val memInfo = if (chip.isNotBlank()) {
+                ProbeRsHardwareOps.getChipMemoryInfo(chip, toolCtx.probeRsExecutable, toolCtx.env, toolCtx.passParentEnvs, toolCtx.workDir)
+            } else null
+            val summary = ElfSizeAnalyzer.analyze(elfFile)
+            ApplicationManager.getApplication().invokeLater {
+                if (summary == null) {
+                    Messages.showWarningDialog(project, "无法解析 ELF 段表: ${elfFile.absolutePath}", "固件体积分析")
+                } else {
+                    val formatted = summary.formatSummary(
+                        flashCapacityBytes = memInfo?.totalFlashBytes?.takeIf { it > 0 },
+                        ramCapacityBytes = memInfo?.totalRamBytes?.takeIf { it > 0 }
+                    )
+                    Messages.showInfoMessage(
+                        project,
+                        "目标固件: $bin ${if (chip.isNotBlank()) "($chip)" else ""}\n" +
+                            "ELF 文件: ${elfFile.absolutePath}\n\n" +
+                            formatted,
+                        "固件 Flash / RAM 体积分析"
+                    )
+                }
+            }
+        }, "chipprobe-elf-size-report").apply { isDaemon = true; start() }
     }
 
     private fun runProbeInfoInConsole() {
@@ -652,6 +798,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
     private fun runColoredCliInRunToolWindow(
         tabTitle: String,
         args: List<String>,
+        tempCleanupFile: File? = null,
         context: () -> ToolEnvironmentContext
     ) {
         Thread({
@@ -667,10 +814,18 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                     cmd.withWorkDirectory(workDir)
                 }
                 val handler = KillableColoredProcessHandler(cmd)
+                if (tempCleanupFile != null) {
+                    handler.addProcessListener(object : ProcessListener {
+                        override fun processTerminated(event: ProcessEvent) {
+                            runCatching { tempCleanupFile.delete() }
+                        }
+                    })
+                }
                 ProcessTerminatedListener.attach(handler)
                 ApplicationManager.getApplication().invokeLater {
                     if (project.isDisposed) {
                         handler.destroyProcess()
+                        tempCleanupFile?.delete()
                         return@invokeLater
                     }
                     RunContentExecutor(project, handler)
@@ -679,6 +834,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                         .run()
                 }
             } catch (t: Throwable) {
+                tempCleanupFile?.delete()
                 ApplicationManager.getApplication().invokeLater {
                     notifyBalloon("启动命令失败: ${t.message}", NotificationType.ERROR)
                 }

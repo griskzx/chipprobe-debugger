@@ -30,14 +30,38 @@
 
     <depends>com.intellij.modules.platform</depends>
     <depends>com.intellij.modules.xdebugger</depends>
+    <depends optional="true" config-file="chipprobe-terminal.xml">org.jetbrains.plugins.terminal</depends>
+    <depends optional="true" config-file="chipprobe-rust.xml">com.jetbrains.rust</depends>
+
+    <extensionPoints>
+        <extensionPoint name="envSyncTarget"
+                        interface="com.probers.debug.env.ChipProbeEnvSyncTarget"
+                        dynamic="true"/>
+    </extensionPoints>
+
+    <projectListeners>
+        <listener class="com.probers.debug.run.ProbeRsProfileExecutionTargetListener"
+                  topic="com.intellij.execution.ExecutionTargetListener"/>
+        <listener class="com.probers.debug.run.ProbeRsProfileRunManagerListener"
+                  topic="com.intellij.execution.RunManagerListener"/>
+        <listener class="com.probers.debug.env.ChipProbeEnvFileListener"
+                  topic="com.intellij.openapi.vfs.newvfs.BulkFileListener"/>
+    </projectListeners>
 
     <extensions defaultExtensionNs="com.intellij">
         <configurationType implementation="com.probers.debug.run.ProbeRsConfigurationType"/>
         <runConfigurationProducer implementation="com.probers.debug.run.ProbeRsRunConfigurationProducer"/>
         <stepsBeforeRunProvider implementation="com.probers.debug.run.ProbeRsCargoBuildBeforeRunTaskProvider"/>
+        <executionTargetProvider implementation="com.probers.debug.run.ProbeRsBuildProfileExecutionTargetProvider"/>
         <projectTaskRunner implementation="com.probers.debug.run.ProbeRsProjectTaskRunner" order="first"/>
         <programRunner implementation="com.probers.debug.run.ProbeRsProgramRunner"/>
         <postStartupActivity implementation="com.probers.debug.run.ProbeRsAutoSetupActivity"/>
+        <postStartupActivity implementation="com.probers.debug.env.ChipProbeEnvStartupActivity"/>
+
+        <projectConfigurable parentId="tools"
+                             instance="com.probers.debug.ui.ChipProbeSettingsConfigurable"
+                             id="io.github.griskzx.chipprobe.settings"
+                             displayName="ChipProbe Debugger"/>
 
         <xdebugger.breakpointType implementation="com.probers.debug.xdebug.ProbeRsLineBreakpointType"/>
         <xdebugger.breakpointType implementation="com.probers.debug.xdebug.ProbeRsFunctionBreakpointType"/>

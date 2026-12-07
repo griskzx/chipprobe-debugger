@@ -1,0 +1,12 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="io.github.griskzx.chipprobe">
+        <envSyncTarget implementation="com.probers.debug.env.ChipProbeTerminalEnvBridge"/>
+    </extensions>
+    <extensions defaultExtensionNs="com.intellij">
+        <postStartupActivity implementation="com.probers.debug.env.ChipProbeTerminalStartupActivity"/>
+    </extensions>
+    <projectListeners>
+        <listener class="com.probers.debug.env.ChipProbeTerminalWindowListener"
+                  topic="com.intellij.openapi.wm.ex.ToolWindowManagerListener"/>
+    </projectListeners>
+</idea-plugin>
