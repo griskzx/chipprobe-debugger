@@ -1,8 +1,10 @@
 package com.probers.debug.ui
 
+import com.intellij.execution.BeforeRunTaskProvider
 import com.intellij.execution.ProgramRunnerUtil
 import com.intellij.execution.RunContentExecutor
 import com.intellij.execution.RunManager
+import com.intellij.execution.RunManagerEx
 import com.intellij.execution.configurations.ConfigurationTypeUtil
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.executors.DefaultDebugExecutor
@@ -40,6 +42,8 @@ import com.probers.debug.model.EmbeddedCargoProject
 import com.probers.debug.model.ProbeInfo
 import com.probers.debug.project.CargoEmbeddedDetector
 import com.probers.debug.project.DefmtLogParser
+import com.probers.debug.run.ProbeRsCargoBuildBeforeRunTaskProvider
+import com.probers.debug.run.ProbeRsCargoBuildRunner
 import com.probers.debug.run.ProbeRsConfigurationType
 import com.probers.debug.run.ProbeRsRunConfiguration
 import java.awt.Component
@@ -83,6 +87,13 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
             val isDefault: Boolean
         ) : ExplorerNode
     }
+
+    private data class ToolEnvironmentContext(
+        val probeRsExecutable: String,
+        val env: Map<String, String>,
+        val passParentEnvs: Boolean,
+        val workDir: File?
+    )
 
     private var connectedProbes: List<ProbeInfo> = emptyList()
     private var pinnedProbeSelector: String? = null
@@ -144,10 +155,13 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                     ExplorerNode.TargetsGroup -> {
                         icon = ProbeIcons.Mcu
                         append("Embedded Targets", SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
+                        if (detectedProjects.isNotEmpty()) {
+                            append("  (${detectedProjects.size})", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
+                        }
                     }
                     ExplorerNode.EmptyTargetsHint -> {
                         icon = AllIcons.General.Warning
-                        append("未识别到含 .cargo/config.toml 或 Embed.toml 的固件工程", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES)
+                        append("未识别到嵌入式 Rust 固件工程 (.cargo/config.toml / Embed.toml)", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES)
                     }
                     is ExplorerNode.CargoPackageItem -> {
                         icon = ProbeIcons.Mcu
@@ -183,7 +197,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                     }
                     is ExplorerNode.BinaryTargetItem -> launchTarget(uo.cargoProject, uo.binaryName, mode = LaunchKind.DEBUG)
                     is ExplorerNode.CargoPackageItem -> {
-                        val defaultBin = uo.cargoProject.binaryTargets.firstOrNull() ?: uo.cargoProject.name
+                        val defaultBin = defaultBinaryOf(uo.cargoProject)
                         launchTarget(uo.cargoProject, defaultBin, mode = LaunchKind.DEBUG)
                     }
                     else -> Unit
@@ -205,6 +219,9 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         })
     }
 
+    private fun defaultBinaryOf(proj: EmbeddedCargoProject): String =
+        proj.defaultBinary ?: proj.binaryTargets.firstOrNull() ?: proj.name
+
     private enum class LaunchKind { DEBUG, RUN, ATTACH }
 
     private fun buildActionToolbar() = ActionManager.getInstance().createActionToolbar(
@@ -224,7 +241,7 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                 launchTarget(proj, bin, LaunchKind.ATTACH)
             })
             addSeparator()
-            add(targetAction("仅烧录固件 (Flash Download)", "编译并在底部彩色控制台执行 probe-rs download --verify", ProbeIcons.Flash) { proj, bin ->
+            add(targetAction("仅烧录固件 (Flash Download)", "编译固件 (展示于 Build 窗口) 并在控制台执行 probe-rs download --verify", ProbeIcons.Flash) { proj, bin ->
                 runFlashDownloadInConsole(proj, bin)
             })
             add(object : DumbAwareAction("硬件复位 (Reset MCU)", "通过探针向目标芯片发送硬件复位信号", ProbeIcons.HardwareReset) {
@@ -314,25 +331,65 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         val uo = (tree.lastSelectedPathComponent as? DefaultMutableTreeNode)?.userObject as? ExplorerNode ?: return null
         return when (uo) {
             is ExplorerNode.BinaryTargetItem -> uo.cargoProject to uo.binaryName
-            is ExplorerNode.CargoPackageItem -> {
-                val defaultBin = uo.cargoProject.binaryTargets.firstOrNull() ?: uo.cargoProject.name
-                uo.cargoProject to defaultBin
-            }
+            is ExplorerNode.CargoPackageItem -> uo.cargoProject to defaultBinaryOf(uo.cargoProject)
             else -> null
         }
     }
 
     private fun fallbackDefaultTarget(): Pair<EmbeddedCargoProject, String>? {
         val first = detectedProjects.firstOrNull() ?: return null
-        return first to (first.binaryTargets.firstOrNull() ?: first.name)
+        return first to defaultBinaryOf(first)
     }
 
     private fun activeProbeSelector(): String? =
         pinnedProbeSelector ?: if (connectedProbes.size > 1) connectedProbes.firstOrNull()?.probeSelector else null
 
+    private fun findMatchingRunConfiguration(proj: EmbeddedCargoProject, bin: String): ProbeRsRunConfiguration? {
+        val runManager = RunManager.getInstance(project)
+        val configType = ConfigurationTypeUtil.findConfigurationType(ProbeRsConfigurationType::class.java)
+        val projNorm = runCatching { Paths.get(proj.projectDir).toAbsolutePath().normalize() }.getOrNull()
+        val configs = runManager.getConfigurationSettingsList(configType)
+            .mapNotNull { it.configuration as? ProbeRsRunConfiguration }
+        return configs.firstOrNull { cfg ->
+            cfg.sessionMode != DebugSessionMode.ATTACH &&
+                cfg.cargoBinaryName == bin &&
+                runCatching { Paths.get(cfg.workingDirectory).toAbsolutePath().normalize() }.getOrNull() == projNorm
+        } ?: configs.firstOrNull { cfg ->
+            cfg.cargoBinaryName == bin &&
+                runCatching { Paths.get(cfg.workingDirectory).toAbsolutePath().normalize() }.getOrNull() == projNorm
+        }
+    }
+
+    private fun currentSelectedProbeRsConfig(): ProbeRsRunConfiguration? =
+        RunManager.getInstance(project).selectedConfiguration?.configuration as? ProbeRsRunConfiguration
+
+    private fun resolveToolContext(matchingCfg: ProbeRsRunConfiguration? = currentSelectedProbeRsConfig()): ToolEnvironmentContext {
+        if (matchingCfg != null) {
+            val workDir = matchingCfg.workingDirectory.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isDirectory }
+                ?: project.basePath?.let(::File)
+            val env = matchingCfg.resolveEffectiveEnvironment()
+            val exe = ProbeRsCliService.resolveExecutable(
+                matchingCfg.probeRsExecutable.ifBlank { "probe-rs" },
+                env,
+                matchingCfg.envData.isPassParentEnvs,
+                workDir
+            )
+            return ToolEnvironmentContext(exe, env, matchingCfg.envData.isPassParentEnvs, workDir)
+        }
+        val baseDir = project.basePath?.let(::File)
+        val env = ProbeRsCliService.buildEffectiveEnvironment(passParentEnvs = true)
+        val exe = ProbeRsCliService.resolveExecutable("probe-rs", env, true, baseDir)
+        return ToolEnvironmentContext(exe, env, true, baseDir)
+    }
+
     private fun refreshAll() {
+        val toolCtx = resolveToolContext()
         Thread({
-            val probes = ProbeRsCliService.listProbes()
+            val probes = ProbeRsCliService.scanProbes(
+                probeRsExecutable = toolCtx.probeRsExecutable,
+                customEnv = toolCtx.env,
+                passParentEnvs = toolCtx.passParentEnvs
+            ).probes
             val projects = project.basePath?.let { CargoEmbeddedDetector.detectProjects(Paths.get(it)) }.orEmpty()
             ApplicationManager.getApplication().invokeLater {
                 if (project.isDisposed) return@invokeLater
@@ -360,19 +417,25 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         rootNode.add(probesGroup)
 
         val targetsGroup = DefaultMutableTreeNode(ExplorerNode.TargetsGroup)
-        var firstBinPath: TreePath? = null
+        var preferredSelectionPath: TreePath? = null
         if (detectedProjects.isEmpty()) {
             targetsGroup.add(DefaultMutableTreeNode(ExplorerNode.EmptyTargetsHint))
         } else {
             for (proj in detectedProjects) {
                 val pkgNode = DefaultMutableTreeNode(ExplorerNode.CargoPackageItem(proj))
+                val defaultBin = defaultBinaryOf(proj)
                 val bins = proj.binaryTargets.ifEmpty { listOf(proj.name) }
-                bins.forEachIndexed { idx, bin ->
-                    val binNode = DefaultMutableTreeNode(ExplorerNode.BinaryTargetItem(proj, bin, isDefault = idx == 0))
+                for (bin in bins) {
+                    val isDef = bin == defaultBin
+                    val binNode = DefaultMutableTreeNode(ExplorerNode.BinaryTargetItem(proj, bin, isDefault = isDef))
                     pkgNode.add(binNode)
-                    if (firstBinPath == null) {
-                        firstBinPath = TreePath(arrayOf(rootNode, targetsGroup, pkgNode, binNode))
+                    if (preferredSelectionPath == null && isDef) {
+                        preferredSelectionPath = TreePath(arrayOf(rootNode, targetsGroup, pkgNode, binNode))
                     }
+                }
+                if (preferredSelectionPath == null && pkgNode.childCount > 0) {
+                    val firstChild = pkgNode.firstChild as DefaultMutableTreeNode
+                    preferredSelectionPath = TreePath(arrayOf(rootNode, targetsGroup, pkgNode, firstChild))
                 }
                 targetsGroup.add(pkgNode)
             }
@@ -384,26 +447,53 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         for (i in 0 until tree.rowCount) {
             tree.expandRow(i)
         }
-        if (tree.selectionPath == null && firstBinPath != null) {
-            tree.selectionPath = firstBinPath
+        if (tree.selectionPath == null && preferredSelectionPath != null) {
+            tree.selectionPath = preferredSelectionPath
         }
     }
 
     private fun launchTarget(proj: EmbeddedCargoProject, bin: String, mode: LaunchKind) {
         val runManager = RunManager.getInstance(project)
+        val runManagerEx = RunManagerEx.getInstanceEx(project)
         val configType = ConfigurationTypeUtil.findConfigurationType(ProbeRsConfigurationType::class.java)
         val factory = configType.configurationFactories.first()
         val suffix = if (mode == LaunchKind.ATTACH) " [Attach]" else ""
         val configName = "${proj.name}: $bin$suffix"
 
-        val settings = runManager.findConfigurationByTypeAndName(configType.id, configName)
-            ?: runManager.createConfiguration(configName, factory).also { runManager.addConfiguration(it) }
+        val existing = runManager.findConfigurationByTypeAndName(configType.id, configName)
+        val isNewConfig = existing == null
+        val settings = existing ?: runManager.createConfiguration(configName, factory).also {
+            runManager.addConfiguration(it)
+        }
 
         val cfg = settings.configuration as ProbeRsRunConfiguration
-        cfg.applyDetectedProject(proj, bin)
-        cfg.probeSelector = activeProbeSelector().orEmpty()
+        if (isNewConfig) {
+            cfg.applyDetectedProject(proj, bin)
+            cfg.haltAfterReset = false
+            val shouldBuild = mode != LaunchKind.ATTACH
+            val tasks = runManagerEx.getBeforeRunTasks(cfg).toMutableList()
+            val cargoBuildTasks = tasks.filter { it.providerId == ProbeRsCargoBuildBeforeRunTaskProvider.ID }
+            if (shouldBuild && cargoBuildTasks.isEmpty()) {
+                BeforeRunTaskProvider.getProvider(project, ProbeRsCargoBuildBeforeRunTaskProvider.ID)
+                    ?.createTask(cfg)
+                    ?.let {
+                        it.isEnabled = true
+                        tasks.add(0, it)
+                    }
+            } else {
+                cargoBuildTasks.forEach { it.isEnabled = shouldBuild }
+            }
+            runManagerEx.setBeforeRunTasks(cfg, tasks)
+        } else {
+            cfg.ensureLegacyBeforeRunTaskMigrated()
+            if (cfg.chip.isBlank() && !proj.chip.isNullOrBlank()) {
+                cfg.chip = proj.chip
+            }
+        }
+
+        pinnedProbeSelector?.let { cfg.probeSelector = it }
+            ?: if (isNewConfig) { cfg.probeSelector = activeProbeSelector().orEmpty() } else Unit
         cfg.sessionMode = if (mode == LaunchKind.ATTACH) DebugSessionMode.ATTACH else DebugSessionMode.LAUNCH
-        cfg.haltAfterReset = false
 
         runManager.selectedConfiguration = settings
         val executor = if (mode == LaunchKind.RUN) {
@@ -415,41 +505,98 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
     }
 
     private fun runFlashDownloadInConsole(proj: EmbeddedCargoProject, bin: String) {
-        val chip = proj.chip ?: run {
-            Messages.showWarningDialog(project, "工程 ${proj.name} 未指定芯片型号 (--chip)", "无法烧录")
+        val matchingCfg = findMatchingRunConfiguration(proj, bin)
+        val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: proj.chip ?: run {
+            Messages.showWarningDialog(project, "工程 ${proj.name} 未指定芯片型号 (--chip)，请先在运行配置中选择目标芯片。", "无法烧录")
             return
         }
+        val capturedProbe = pinnedProbeSelector
+            ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
+            ?: activeProbeSelector()
+        val workDirStr = matchingCfg?.workingDirectory?.takeIf { it.isNotBlank() } ?: proj.projectDir
+        val targetTriple = matchingCfg?.cargoTargetTriple?.takeIf { it.isNotBlank() } ?: proj.targetTriple.orEmpty()
+        val releaseBuild = matchingCfg?.cargoReleaseBuild ?: false
+        val extraArgs = matchingCfg?.cargoExtraArgs.orEmpty()
+        val explicitProgramBinary = matchingCfg?.programBinary?.takeIf { it.isNotBlank() }
+        val toolCtx = resolveToolContext(matchingCfg)
+        val effectiveEnv = if (matchingCfg != null) {
+            toolCtx.env
+        } else {
+            ProbeRsCliService.mergeConfiguredEnvironment(cargoDefaults = proj.cargoEnv, passParentEnvs = true, baseDir = File(workDirStr))
+        }
+
         Thread({
-            val buildCmd = buildList {
-                add("cargo"); add("build"); add("--bin"); add(bin)
-                proj.targetTriple?.let { add("--target"); add(it) }
+            var builtExe: String? = null
+            if (explicitProgramBinary == null) {
+                val buildRes = ProbeRsCargoBuildRunner.runCargoBuild(
+                    project,
+                    ProbeRsCargoBuildRunner.CargoBuildRequest(
+                        title = "Cargo Build (${proj.name}: $bin)",
+                        workingDirectory = workDirStr,
+                        cargoBinaryName = bin,
+                        cargoTargetTriple = targetTriple,
+                        cargoReleaseBuild = releaseBuild,
+                        cargoExtraArgs = extraArgs,
+                        effectiveEnv = effectiveEnv,
+                        passParentEnvs = toolCtx.passParentEnvs
+                    )
+                )
+                if (!buildRes.success) return@Thread
+                builtExe = buildRes.executablePath
             }
-            val buildRes = ProbeRsCliService.runCommand(buildCmd, File(proj.projectDir), timeoutSeconds = 300)
-            if (!buildRes.isSuccess) {
-                ApplicationManager.getApplication().invokeLater {
-                    Messages.showErrorDialog(project, DefmtLogParser.stripAnsi(buildRes.combinedOutput), "cargo build 失败")
+
+            val elfPath = explicitProgramBinary
+                ?: builtExe
+                ?: matchingCfg?.resolveEffectiveBinaryPath()
+                ?: run {
+                    val targetDir = proj.targetDirectory?.let { Paths.get(it) }
+                        ?: runCatching { CargoEmbeddedDetector.resolveTargetDirectory(Paths.get(workDirStr)) }
+                            .getOrElse { Paths.get(workDirStr, "target") }
+                    val profile = if (releaseBuild) "release" else "debug"
+                    if (targetTriple.isNotBlank()) {
+                        targetDir.resolve(targetTriple).resolve(profile).resolve(bin).toString()
+                    } else {
+                        targetDir.resolve(profile).resolve(bin).toString()
+                    }
                 }
-                return@Thread
-            }
-            val elfPath = if (!proj.targetTriple.isNullOrBlank()) {
-                Paths.get(proj.projectDir, "target", proj.targetTriple, "debug", bin).toString()
-            } else {
-                Paths.get(proj.projectDir, "target", "debug", bin).toString()
-            }
+
+            val resolvedProbeExe = ProbeRsCliService.resolveExecutable(
+                toolCtx.probeRsExecutable,
+                effectiveEnv,
+                toolCtx.passParentEnvs,
+                File(workDirStr)
+            )
             val args = buildList {
-                add("probe-rs"); add("download"); add("--chip"); add(chip); add("--verify")
-                activeProbeSelector()?.let { add("--probe"); add(it) }
+                add(resolvedProbeExe); add("download"); add("--chip"); add(chip); add("--verify")
+                capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
                 add(elfPath)
             }
-            runColoredCliInRunToolWindow("Flash: $bin ($chip)", args, File(proj.projectDir))
+            runColoredCliInRunToolWindow("Flash: $bin ($chip)", args, File(workDirStr), effectiveEnv)
         }, "probe-rs-flash-task").apply { isDaemon = true; start() }
     }
 
     private fun runHardwareReset() {
-        val chip = (resolveSelectedTarget() ?: fallbackDefaultTarget())?.first?.chip
-        val selector = activeProbeSelector()
+        val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
+        val matchingCfg = sel?.let { findMatchingRunConfiguration(it.first, it.second) } ?: currentSelectedProbeRsConfig()
+        val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: sel?.first?.chip
+        val capturedProbe = pinnedProbeSelector
+            ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
+            ?: activeProbeSelector()
+        val toolCtx = resolveToolContext(matchingCfg)
+
         Thread({
-            val res = ProbeRsCliService.resetTarget(chip = chip, probeSelector = selector, connectUnderReset = false)
+            val cmdArgs = buildList {
+                add(toolCtx.probeRsExecutable); add("reset")
+                if (!chip.isNullOrBlank()) { add("--chip"); add(chip) }
+                if (!capturedProbe.isNullOrBlank()) { add("--probe"); add(capturedProbe) }
+            }
+            val res = ProbeRsCliService.runCommand(
+                cmdArgs,
+                workingDir = toolCtx.workDir,
+                env = toolCtx.env,
+                timeoutSeconds = 15,
+                passParentEnvs = toolCtx.passParentEnvs
+            )
             ApplicationManager.getApplication().invokeLater {
                 if (res.isSuccess) {
                     notifyBalloon("MCU 硬件复位完成 (${chip ?: "auto"})", NotificationType.INFORMATION)
@@ -461,10 +608,17 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
     }
 
     private fun runChipEraseInConsole() {
-        val chip = (resolveSelectedTarget() ?: fallbackDefaultTarget())?.first?.chip ?: run {
-            Messages.showWarningDialog(project, "请先在列表中选中含芯片型号的嵌入式目标", "提示")
+        val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
+        val matchingCfg = sel?.let { findMatchingRunConfiguration(it.first, it.second) } ?: currentSelectedProbeRsConfig()
+        val chip = matchingCfg?.chip?.takeIf { it.isNotBlank() } ?: sel?.first?.chip ?: run {
+            Messages.showWarningDialog(project, "请先在列表中选中含芯片型号的嵌入式目标或在运行配置中指定芯片", "提示")
             return
         }
+        val capturedProbe = pinnedProbeSelector
+            ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
+            ?: activeProbeSelector()
+        val toolCtx = resolveToolContext(matchingCfg)
+
         val ok = Messages.showYesNoDialog(
             project,
             "确定要全片擦除目标芯片 $chip 的全部 Flash 存储器吗？",
@@ -473,26 +627,40 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
         )
         if (ok != Messages.YES) return
         val args = buildList {
-            add("probe-rs"); add("erase"); add("--chip"); add(chip)
-            activeProbeSelector()?.let { add("--probe"); add(it) }
+            add(toolCtx.probeRsExecutable); add("erase"); add("--chip"); add(chip)
+            capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
         }
-        runColoredCliInRunToolWindow("Erase: $chip", args, project.basePath?.let(::File))
+        runColoredCliInRunToolWindow("Erase: $chip", args, toolCtx.workDir, toolCtx.env)
     }
 
     private fun runProbeInfoInConsole() {
+        val sel = resolveSelectedTarget() ?: fallbackDefaultTarget()
+        val matchingCfg = sel?.let { findMatchingRunConfiguration(it.first, it.second) } ?: currentSelectedProbeRsConfig()
+        val capturedProbe = pinnedProbeSelector
+            ?: matchingCfg?.probeSelector?.takeIf { it.isNotBlank() }
+            ?: activeProbeSelector()
+        val toolCtx = resolveToolContext(matchingCfg)
+
         val args = buildList {
-            add("probe-rs"); add("info"); add("--verbose"); add("--protocol"); add("swd")
-            activeProbeSelector()?.let { add("--probe"); add(it) }
+            add(toolCtx.probeRsExecutable); add("info"); add("--verbose"); add("--protocol"); add("swd")
+            capturedProbe?.takeIf { it.isNotBlank() }?.let { add("--probe"); add(it) }
         }
-        runColoredCliInRunToolWindow("probe-rs SWD Info", args, project.basePath?.let(::File))
+        runColoredCliInRunToolWindow("probe-rs SWD Info", args, toolCtx.workDir, toolCtx.env)
     }
 
-    private fun runColoredCliInRunToolWindow(tabTitle: String, args: List<String>, workDir: File?) {
+    private fun runColoredCliInRunToolWindow(
+        tabTitle: String,
+        args: List<String>,
+        workDir: File?,
+        effectiveEnv: Map<String, String>
+    ) {
         Thread({
             try {
                 val cmd = GeneralCommandLine(args)
                     .withCharset(StandardCharsets.UTF_8)
-                    .withEnvironment("CLICOLOR_FORCE", "1")
+                    .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.NONE)
+                cmd.environment.putAll(effectiveEnv)
+                cmd.withEnvironment("CLICOLOR_FORCE", "1")
                 if (workDir != null && workDir.isDirectory) {
                     cmd.withWorkDirectory(workDir)
                 }
