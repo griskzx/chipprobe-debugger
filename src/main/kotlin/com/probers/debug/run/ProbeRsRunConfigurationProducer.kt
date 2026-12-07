@@ -5,8 +5,8 @@ import com.intellij.execution.actions.LazyRunConfigurationProducer
 import com.intellij.execution.configurations.ConfigurationFactory
 import com.intellij.execution.configurations.ConfigurationTypeUtil
 import com.intellij.openapi.util.Ref
-import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiElement
+import com.probers.debug.model.EmbeddedCargoProject
 import com.probers.debug.project.CargoEmbeddedDetector
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
@@ -26,12 +26,7 @@ class ProbeRsRunConfigurationProducer : LazyRunConfigurationProducer<ProbeRsRunC
         context: ConfigurationContext,
         sourceElement: Ref<PsiElement>
     ): Boolean {
-        val vFile = context.location?.virtualFile ?: return false
-        val cargoDir = packageDirectory(vFile) ?: return false
-        val embedded = CargoEmbeddedDetector.detectProjects(cargoDir)
-            .firstOrNull { it.projectDir == cargoDir.toString() } ?: return false
-        val bin = CargoEmbeddedDetector.binaryForSource(cargoDir, vFile.toNioPath())
-            ?: embedded.defaultBinary ?: embedded.name
+        val (embedded, bin) = target(context) ?: return false
         configuration.name = embedded.chip?.let { "$bin ($it)" } ?: bin
         configuration.applyDetectedProject(embedded, bin)
         configuration.haltAfterReset = false
@@ -42,21 +37,41 @@ class ProbeRsRunConfigurationProducer : LazyRunConfigurationProducer<ProbeRsRunC
         configuration: ProbeRsRunConfiguration,
         context: ConfigurationContext
     ): Boolean {
-        val vFile = context.location?.virtualFile ?: return false
-        val cargoDir = packageDirectory(vFile) ?: return false
+        val (embedded, bin) = target(context) ?: return false
         val workingDir = try {
             Path.of(configuration.workingDirectory).toAbsolutePath().normalize()
         } catch (_: InvalidPathException) {
             return false
         }
-        if (workingDir != cargoDir) return false
-        return configuration.cargoBinaryName == CargoEmbeddedDetector.binaryForSource(cargoDir, vFile.toNioPath())
+        return workingDir == Path.of(embedded.projectDir) && configuration.cargoBinaryName == bin
     }
 
-    private fun packageDirectory(vFile: VirtualFile): Path? {
+    private fun target(context: ConfigurationContext): Pair<EmbeddedCargoProject, String>? {
+        val vFile = context.location?.virtualFile ?: return null
         if (!vFile.isInLocalFileSystem || vFile.isDirectory) return null
-        if (!vFile.extension.equals("rs", true) && !vFile.name.equals("Cargo.toml", true)) return null
-        val parent = vFile.toNioPath().toAbsolutePath().normalize().parent
-        return generateSequence(parent) { it.parent }.firstOrNull(CargoEmbeddedDetector::isPackageDirectory)
+        return probeTargetForSource(vFile.toNioPath()) {
+            val location = context.psiLocation
+            location != null && context.project.getService(ProbeRsTestContext::class.java)?.isTest(location) == true
+        }
     }
+}
+
+/** The optional Rust plugin supplies the PSI-specific check for tests within a binary source file. */
+interface ProbeRsTestContext {
+    fun isTest(element: PsiElement): Boolean
+}
+
+internal fun probeTargetForSource(source: Path, isTestContext: () -> Boolean): Pair<EmbeddedCargoProject, String>? {
+    val path = source.toAbsolutePath().normalize()
+    val name = path.fileName?.toString() ?: return null
+    val manifest = name.equals("Cargo.toml", ignoreCase = true)
+    if (!manifest && !name.endsWith(".rs", ignoreCase = true)) return null
+    val dir = generateSequence(path.parent) { it.parent }
+        .firstOrNull(CargoEmbeddedDetector::isPackageDirectory) ?: return null
+    if (manifest && dir != path.parent) return null
+    val sourceBin = if (manifest) null else CargoEmbeddedDetector.binaryForSource(dir, path) ?: return null
+    val project = CargoEmbeddedDetector.detectProjects(dir).firstOrNull { it.projectDir == dir.toString() } ?: return null
+    if (!manifest && isTestContext()) return null
+    val bin = sourceBin ?: project.defaultBinary ?: project.binaryTargets.firstOrNull() ?: return null
+    return project to bin
 }
