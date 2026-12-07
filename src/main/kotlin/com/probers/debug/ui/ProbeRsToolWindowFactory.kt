@@ -2,7 +2,6 @@ package com.probers.debug.ui
 
 import com.intellij.execution.BeforeRunTaskProvider
 import com.intellij.execution.ProgramRunnerUtil
-import com.intellij.execution.RunContentExecutor
 import com.intellij.execution.RunManager
 import com.intellij.execution.RunManagerEx
 import com.intellij.execution.configurations.ConfigurationTypeUtil
@@ -10,10 +9,6 @@ import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.executors.DefaultDebugExecutor
 import com.intellij.execution.executors.DefaultRunExecutor
 import com.intellij.execution.impl.EditConfigurationsDialog
-import com.intellij.execution.process.KillableColoredProcessHandler
-import com.intellij.execution.process.ProcessEvent
-import com.intellij.execution.process.ProcessListener
-import com.intellij.execution.process.ProcessTerminatedListener
 import com.intellij.icons.AllIcons
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
@@ -51,6 +46,7 @@ import com.probers.debug.project.DefmtLogParser
 import com.probers.debug.project.ElfSizeAnalyzer
 import com.probers.debug.run.ProbeRsCargoBuildBeforeRunTaskProvider
 import com.probers.debug.run.ProbeRsCargoBuildRunner
+import com.probers.debug.run.ProbeRsCommandRun
 import com.probers.debug.run.ProbeRsConfigurationType
 import com.probers.debug.run.ProbeRsRunConfiguration
 import java.awt.Component
@@ -814,25 +810,17 @@ private class ProbeRsTargetExplorerPanel(private val project: Project) : SimpleT
                 if (workDir != null && workDir.isDirectory) {
                     cmd.withWorkDirectory(workDir)
                 }
-                val handler = KillableColoredProcessHandler(cmd)
-                if (tempCleanupFile != null) {
-                    handler.addProcessListener(object : ProcessListener {
-                        override fun processTerminated(event: ProcessEvent) {
-                            runCatching { tempCleanupFile.delete() }
-                        }
-                    })
-                }
-                ProcessTerminatedListener.attach(handler)
                 ApplicationManager.getApplication().invokeLater {
                     if (project.isDisposed) {
-                        handler.destroyProcess()
                         tempCleanupFile?.delete()
                         return@invokeLater
                     }
-                    RunContentExecutor(project, handler)
-                        .withTitle(tabTitle)
-                        .withActivateToolWindow(true)
-                        .run()
+                    try {
+                        ProbeRsCommandRun(tabTitle).start(project, cmd, tempCleanupFile)
+                    } catch (e: Exception) {
+                        tempCleanupFile?.delete()
+                        notifyBalloon("启动命令失败: ${e.message}", NotificationType.ERROR)
+                    }
                 }
             } catch (t: Throwable) {
                 tempCleanupFile?.delete()

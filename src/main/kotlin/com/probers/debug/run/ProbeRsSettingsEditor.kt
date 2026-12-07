@@ -38,12 +38,7 @@ import com.probers.debug.project.CargoEmbeddedDetector
 import com.probers.debug.ui.ChipProbeSettingsConfigurable
 import com.probers.debug.ui.ProbeRsEraseAndDumpDialog
 import com.probers.debug.ui.ProbeRsHardwareDialogs
-import com.intellij.execution.RunContentExecutor
 import com.intellij.execution.configurations.GeneralCommandLine
-import com.intellij.execution.process.KillableColoredProcessHandler
-import com.intellij.execution.process.ProcessEvent
-import com.intellij.execution.process.ProcessListener
-import com.intellij.execution.process.ProcessTerminatedListener
 import java.nio.charset.StandardCharsets
 import java.awt.BorderLayout
 import java.awt.Component
@@ -606,19 +601,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             if (workDir != null && workDir.isDirectory) {
                 cmd.withWorkDirectory(workDir)
             }
-            val handler = KillableColoredProcessHandler(cmd)
-            if (tempFile != null) {
-                handler.addProcessListener(object : ProcessListener {
-                    override fun processTerminated(event: ProcessEvent) {
-                        runCatching { tempFile.delete() }
-                    }
-                })
-            }
-            ProcessTerminatedListener.attach(handler)
-            RunContentExecutor(project, handler)
-                .withTitle(title)
-                .withActivateToolWindow(true)
-                .run()
+            ProbeRsCommandRun(title).start(project, cmd, tempFile)
         } catch (t: Throwable) {
             tempFile?.delete()
             Messages.showErrorDialog(project, "执行失败: ${t.message}", "ChipProbe")
