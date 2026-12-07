@@ -1,0 +1,7 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="io.github.griskzx.chipprobe">
+        <envSyncTarget implementation="com.probers.debug.env.ChipProbeRustEnvBridge"/>
+        <envSyncTarget implementation="com.probers.debug.env.ChipProbeExternalLinterEnvBridge"/>
+        <envSyncTarget implementation="com.probers.debug.env.ChipProbeRustfmtEnvBridge"/>
+    </extensions>
+</idea-plugin>

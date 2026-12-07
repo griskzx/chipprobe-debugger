@@ -38,6 +38,8 @@ dependencies {
         }
 
         testFramework(TestFrameworkType.Platform)
+        bundledPlugin("org.jetbrains.plugins.terminal")
+        bundledPlugin("com.jetbrains.rust")
         bundledModule("intellij.platform.buildView")
         bundledModule("intellij.platform.debugger")
         bundledModule("intellij.platform.debugger.impl")
