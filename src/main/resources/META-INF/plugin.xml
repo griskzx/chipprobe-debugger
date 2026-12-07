@@ -17,6 +17,16 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.2.1</h3>
+        <ul>
+            <li>Step Out handles inline frames and returns more reliably on Thumb targets. Stops in inlined Rust library code prefer workspace frames. The debugger skips opening oversized standard-library macro files that could exhaust IDE memory and identifies Embassy executor wait states.</li>
+            <li>Build reports show usage by RAM region. Half-chip erase ranges follow program flash banks on supported STM32 targets. The flash readback format selector stays visible in narrow dialogs.</li>
+            <li>The RTT console opens source locations embedded in probe-rs 0.32 defmt output, including workspace-member paths and paths containing parentheses. It reports unresolved locations.</li>
+            <li>The Peripherals view highlights changed core registers and displays target status. The Memory view keeps full addresses visible.</li>
+            <li>Run configurations show the active Cargo profile, and settings let you copy the resolved <code>probe-rs</code> path. The terminal guide stays silent while the managed environment remains empty.</li>
+            <li>Fixed the missing Run tab ID warning for standalone hardware commands.</li>
+        </ul>
+
         <h3>0.2.0</h3>
         <ul>
             <li>Cargo workspace discovery now resolves member binaries, inherited configuration and the shared target directory. Existing 0.1.0 run configurations migrate automatically. The chip selector searches over 4,300 variants.</li>

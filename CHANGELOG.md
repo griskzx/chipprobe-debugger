@@ -2,6 +2,23 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.2.1] - 2026-12-08
+
+### Changed
+
+- Stops in inlined standard-library code select the nearest available workspace frame. The debugger shortens long generic names, displays multiline values on one line and identifies Embassy executor wait states.
+- ELF build reports show the bytes used and capacity of each RAM region occupied by the firmware, alongside total chip RAM when the target memory map is available.
+- The Peripherals view highlights changed core registers and shows whether the target is running or halted. The Memory view keeps full addresses visible.
+- Run configurations show the active Cargo profile, and settings let you copy the resolved `probe-rs` path. The terminal guide stays silent while the managed environment remains empty and reports when the last variables are removed.
+
+### Fixed
+
+- **Step Out** uses the caller’s return address on supported Thumb targets to avoid overshooting into a later loop iteration, and skips intermediate stops in inlined Rust code.
+- The debugger skips automatic navigation into oversized Rust standard-library macro files that could exhaust IDE memory.
+- Flash capacity and half-chip erase ranges follow program flash banks on supported STM32 targets. The flash readback format selector stays visible even at minimum dialog width.
+- Fixed the missing Run tab ID warning when launching standalone hardware commands.
+- The RTT console opens source locations embedded in probe-rs 0.32 defmt output, including unambiguous workspace-member paths and paths containing parentheses. It reports unresolved locations.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
