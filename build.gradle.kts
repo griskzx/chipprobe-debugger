@@ -1,4 +1,5 @@
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
 
@@ -11,6 +12,7 @@ plugins {
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_21)
+        jvmDefault.set(JvmDefaultMode.NO_COMPATIBILITY)
     }
 }
 
@@ -23,10 +25,13 @@ dependencies {
     testImplementation(libs.junit)
 
     intellijPlatform {
-        val localIde = providers.gradleProperty("localIdePath")
-            .orElse(providers.environmentVariable("LOCAL_IDE_PATH"))
-            .orNull?.let { File(it) }
-        if (localIde != null && localIde.exists()) {
+        val ideCandidates = listOfNotNull(
+            providers.environmentVariable("LOCAL_IDE_PATH").orNull?.let(::File),
+            providers.gradleProperty("localIdePath").orNull?.let(::File),
+            System.getProperty("user.home")?.let { File(it, ".local/share/JetBrains/Toolbox/apps/rustrover") }
+        )
+        val localIde = ideCandidates.firstOrNull { it.exists() }
+        if (localIde != null) {
             local(localIde)
         } else {
             rustRover("2026.3.1")

@@ -65,20 +65,18 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
     private val probeExeField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
-            "选择 probe-rs 可执行文件",
-            null,
             project,
             FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor()
+                .withTitle("选择 probe-rs 可执行文件")
         )
         (textField as? JBTextField)?.emptyText?.text = "默认 probe-rs (自动从系统 PATH / ~/.cargo/bin 解析)"
     }
 
     private val workDirField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
-            "选择 Cargo 嵌入式工程目录",
-            null,
             project,
             FileChooserDescriptorFactory.createSingleFolderDescriptor()
+                .withTitle("选择 Cargo 嵌入式工程目录")
         )
     }
 
@@ -219,19 +217,17 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     }
     private val elfPathField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
-            "选择编译生成的固件 ELF 文件",
-            null,
             project,
             FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor()
+                .withTitle("选择编译生成的固件 ELF 文件")
         )
         (textField as? JBTextField)?.emptyText?.text = "留空则按 Workspace Target / Bin / Profile 自动推导"
     }
     private val svdPathField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
-            "选择 CMSIS-SVD 文件 (.svd)",
-            null,
             project,
             FileChooserDescriptorFactory.createSingleFileDescriptor("svd")
+                .withTitle("选择 CMSIS-SVD 文件 (.svd)")
         )
         (textField as? JBTextField)?.emptyText?.text = "可选 (.svd 外设寄存器定义文件)"
     }

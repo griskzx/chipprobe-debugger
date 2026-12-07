@@ -4,10 +4,13 @@ import com.google.gson.JsonParser
 import com.intellij.build.BuildViewManager
 import com.intellij.build.DefaultBuildDescriptor
 import com.intellij.build.FilePosition
+import com.intellij.build.events.FinishBuildEvent
 import com.intellij.build.events.MessageEvent
+import com.intellij.build.events.OutputBuildEvent
+import com.intellij.build.events.StartBuildEvent
 import com.intellij.build.events.impl.FailureResultImpl
 import com.intellij.build.events.impl.SuccessResultImpl
-import com.intellij.build.progress.BuildProgressDescriptorImpl
+import com.intellij.build.process.BuildProcessHandler
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.process.AnsiEscapeDecoder
 import com.intellij.execution.process.OSProcessHandler
@@ -16,21 +19,17 @@ import com.intellij.execution.process.ProcessListener
 import com.intellij.execution.process.ProcessOutputType
 import com.intellij.execution.process.ProcessOutputTypes
 import com.intellij.execution.runners.ExecutionEnvironment
-import com.intellij.icons.AllIcons
-import com.intellij.openapi.actionSystem.ActionUpdateThread
-import com.intellij.openapi.actionSystem.AnAction
-import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
 import com.intellij.util.execution.ParametersListUtil
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.project.CargoEmbeddedDetector
 import java.io.File
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicBoolean
@@ -214,11 +213,21 @@ object ProbeRsCargoBuildRunner {
             }, ModalityState.any())
         }
 
-        val buildProgress = BuildViewManager.createBuildProgress(project)
-        val buildId = buildProgress.id
+        val buildViewManager = project.getService(BuildViewManager::class.java)
+        val buildId = Any()
         val startTime = System.currentTimeMillis()
         val workDirPath = request.workingDirectory.trim().ifBlank { project.basePath.orEmpty() }
         val workDir = File(workDirPath.ifBlank { "." })
+
+        fun emitOutput(text: String, outputType: ProcessOutputType) {
+            buildViewManager.onEvent(
+                buildId,
+                OutputBuildEvent.builder(text)
+                    .withParentId(buildId)
+                    .withOutputType(outputType)
+                    .build()
+            )
+        }
 
         if (workDirPath.isBlank() || !File(workDir, "Cargo.toml").isFile) {
             val errDescriptor = DefaultBuildDescriptor(buildId, request.title, workDir.absolutePath, startTime).apply {
@@ -228,47 +237,56 @@ object ProbeRsCargoBuildRunner {
                     withExecutionEnvironment(request.executionEnvironment)
                 }
             }
-            val running = buildProgress.start(BuildProgressDescriptorImpl("检查 Cargo 工程目录...", errDescriptor))
-            running.output(
+            buildViewManager.onEvent(buildId, StartBuildEvent.builder("检查 Cargo 工程目录...", errDescriptor).build())
+            emitOutput(
                 "错误: 未在工程目录 '${workDir.absolutePath}' 下找到 Cargo.toml。\n" +
                     "请检查运行配置中的「工程目录」设置；若仅需直接烧录预编译 ELF 文件，可在「执行前(B)」中移除 Cargo Build (ChipProbe) 任务。\n",
                 ProcessOutputType.STDERR
             )
-            running.fail(System.currentTimeMillis(), "未找到 Cargo.toml")
+            buildViewManager.onEvent(
+                buildId,
+                FinishBuildEvent.builder(buildId, "未找到 Cargo.toml", FailureResultImpl())
+                    .withTime(System.currentTimeMillis())
+                    .build()
+            )
             return CargoBuildResult(false)
         }
 
         val cancelled = AtomicBoolean(false)
         var activeHandler: OSProcessHandler? = null
 
-        val stopAction: AnAction = object : DumbAwareAction(
-            "停止 Cargo 编译",
-            "终止当前正在运行的 cargo build 进程",
-            AllIcons.Actions.Suspend
-        ) {
-            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
-
-            override fun update(e: AnActionEvent) {
-                val h = activeHandler
-                e.presentation.isEnabled = h != null && !h.isProcessTerminated && !h.isProcessTerminating
-            }
-
-            override fun actionPerformed(e: AnActionEvent) {
+        val stopProcessBridge = object : BuildProcessHandler() {
+            override fun getExecutionName(): String = request.title
+            override fun detachIsDefault(): Boolean = false
+            override fun getProcessInput(): OutputStream? = activeHandler?.processInput
+            override fun destroyProcessImpl() {
                 cancelled.set(true)
                 activeHandler?.destroyProcess()
+                notifyProcessTerminated(-2)
+            }
+            override fun detachProcessImpl() {
+                cancelled.set(true)
+                activeHandler?.detachProcess()
+                notifyProcessDetached()
+            }
+            fun markFinished(exitCode: Int) {
+                if (!isProcessTerminated && !isProcessTerminating) {
+                    notifyProcessTerminated(exitCode)
+                }
             }
         }
 
         val descriptor = DefaultBuildDescriptor(buildId, request.title, workDir.absolutePath, startTime).apply {
             isActivateToolWindowWhenAdded = true
             isActivateToolWindowWhenFailed = true
-            withAction(stopAction)
+            withProcessHandler(stopProcessBridge, null)
             if (request.executionEnvironment != null) {
                 withExecutionEnvironment(request.executionEnvironment)
             }
         }
 
-        val running = buildProgress.start(BuildProgressDescriptorImpl("正在编译固件...", descriptor))
+        buildViewManager.onEvent(buildId, StartBuildEvent.builder("正在编译固件...", descriptor).build())
+        stopProcessBridge.startNotify()
 
         return try {
             val cargoExe = ProbeRsCliService.resolveExecutable(
@@ -300,7 +318,7 @@ object ProbeRsCargoBuildRunner {
             cmd.withEnvironment("CLICOLOR_FORCE", "1")
 
             val displayArgs = args.filterNot { it == "--message-format=json-diagnostic-rendered-ansi" }
-            running.output("> ${displayArgs.joinToString(" ")}\n", ProcessOutputType.SYSTEM)
+            emitOutput("> ${displayArgs.joinToString(" ")}\n", ProcessOutputType.SYSTEM)
 
             val handler = OSProcessHandler(cmd).apply {
                 setShouldDestroyProcessRecursively(true)
@@ -318,7 +336,7 @@ object ProbeRsCargoBuildRunner {
                     decoder.escapeText(ansiText, baseStreamKey) { chunk, attrs ->
                         val pType = (attrs as? ProcessOutputType)
                             ?: if (baseStreamKey === ProcessOutputTypes.STDERR) ProcessOutputType.STDERR else ProcessOutputType.STDOUT
-                        running.output(chunk, pType)
+                        emitOutput(chunk, pType)
                     }
                 }
             }
@@ -347,11 +365,17 @@ object ProbeRsCargoBuildRunner {
                 val spanFile = parsed.spanFile
                 if (kind != null && headline != null && !spanFile.isNullOrBlank()) {
                     val resolvedFile = resolveDiagnosticFile(workDir, spanFile)
-                    running.fileMessage(
-                        headline,
-                        parsed.renderedMessage ?: headline,
-                        kind,
-                        FilePosition(resolvedFile.toPath(), parsed.spanLineZeroBased, parsed.spanColZeroBased)
+                    val lineIdx = parsed.spanLineZeroBased
+                    val colIdx = parsed.spanColZeroBased
+                    val pos = FilePosition(resolvedFile.toPath(), lineIdx, colIdx, lineIdx, colIdx)
+                    buildViewManager.onEvent(
+                        buildId,
+                        MessageEvent.builder(headline, kind)
+                            .withParentId(buildId)
+                            .withGroup("Cargo Compiler")
+                            .withDescription(parsed.renderedMessage ?: headline)
+                            .withFilePosition(pos)
+                            .build()
                     )
                 }
             }
@@ -396,20 +420,42 @@ object ProbeRsCargoBuildRunner {
             }
 
             val exitCode = handler.exitCode ?: -1
+            stopProcessBridge.markFinished(exitCode)
             if (cancelled.get()) {
-                running.cancel(System.currentTimeMillis(), "编译已取消")
+                buildViewManager.onEvent(
+                    buildId,
+                    FinishBuildEvent.builder(buildId, "编译已取消", FailureResultImpl())
+                        .withTime(System.currentTimeMillis())
+                        .build()
+                )
                 CargoBuildResult(false)
             } else if (exitCode == 0) {
-                running.finish(System.currentTimeMillis(), "编译成功", SuccessResultImpl())
+                buildViewManager.onEvent(
+                    buildId,
+                    FinishBuildEvent.builder(buildId, "编译成功", SuccessResultImpl())
+                        .withTime(System.currentTimeMillis())
+                        .build()
+                )
                 CargoBuildResult(true, builtExecutable.get())
             } else {
-                running.finish(System.currentTimeMillis(), "cargo build 失败 (exit=$exitCode)", FailureResultImpl())
+                buildViewManager.onEvent(
+                    buildId,
+                    FinishBuildEvent.builder(buildId, "cargo build 失败 (exit=$exitCode)", FailureResultImpl())
+                        .withTime(System.currentTimeMillis())
+                        .build()
+                )
                 CargoBuildResult(false)
             }
         } catch (t: Throwable) {
+            stopProcessBridge.markFinished(-1)
             val msg = t.message ?: t.javaClass.simpleName
-            running.output("\n启动 cargo build 失败: $msg\n", ProcessOutputType.STDERR)
-            running.finish(System.currentTimeMillis(), "启动编译失败", FailureResultImpl(t))
+            emitOutput("\n启动 cargo build 失败: $msg\n", ProcessOutputType.STDERR)
+            buildViewManager.onEvent(
+                buildId,
+                FinishBuildEvent.builder(buildId, "启动编译失败", FailureResultImpl(t))
+                    .withTime(System.currentTimeMillis())
+                    .build()
+            )
             CargoBuildResult(false)
         }
     }
