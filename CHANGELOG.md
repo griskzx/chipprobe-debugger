@@ -2,6 +2,12 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.2.2] - 2026-12-08
+
+### Fixed
+
+- Standalone hardware commands now use the public `AsyncProgramRunner` and `CommandLineState` pipeline. A `ProcessListener` cleans up temporary files on exit. This removes the internal `RunProfileStarter` and process-handler API usages flagged by JetBrains Marketplace Verifier 1.410. Repeating an erase still requires a new confirmation.
+
 ## [0.2.1] - 2026-12-08
 
 ### Changed

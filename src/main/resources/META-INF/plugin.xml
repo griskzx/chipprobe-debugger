@@ -17,6 +17,11 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.2.2</h3>
+        <ul>
+            <li>Standalone hardware commands and temporary-file cleanup now use public execution APIs, removing the internal API references reported by Marketplace Verifier 1.410. Erase commands still require fresh confirmation.</li>
+        </ul>
+
         <h3>0.2.1</h3>
         <ul>
             <li>Step Out handles inline frames and returns more reliably on Thumb targets. Stops in inlined Rust library code prefer workspace frames. The debugger skips opening oversized standard-library macro files that could exhaust IDE memory and identifies Embassy executor wait states.</li>
