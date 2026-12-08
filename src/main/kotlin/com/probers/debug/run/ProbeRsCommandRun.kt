@@ -1,78 +1,74 @@
 package com.probers.debug.run
 
-import com.intellij.execution.DefaultExecutionResult
+import com.intellij.execution.ExecutionException
 import com.intellij.execution.ExecutionManager
 import com.intellij.execution.Executor
-import com.intellij.execution.RunProfileStarter
+import com.intellij.execution.configurations.CommandLineState
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.configurations.RunProfile
 import com.intellij.execution.executors.DefaultRunExecutor
-import com.intellij.execution.filters.TextConsoleBuilderFactory
 import com.intellij.execution.process.KillableColoredProcessHandler
-import com.intellij.execution.process.OSProcessHandler
+import com.intellij.execution.process.ProcessEvent
+import com.intellij.execution.process.ProcessHandler
+import com.intellij.execution.process.ProcessListener
 import com.intellij.execution.process.ProcessTerminatedListener
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.execution.runners.ExecutionEnvironmentBuilder
-import com.intellij.execution.runners.RunContentBuilder
-import com.intellij.execution.ui.RunContentDescriptor
-import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.probers.debug.icons.ProbeIcons
-import org.jetbrains.concurrency.AsyncPromise
-import org.jetbrains.concurrency.Promise
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
-/** One invocation of a hardware tool. Repeating an erase must go through its confirmation dialog. */
+/** Only start() supplies a confirmed hardware command. The Run tab cannot replay it. */
 internal class ProbeRsCommandRun(private val title: String) : RunProfile {
+    private data class Invocation(val command: GeneralCommandLine, val cleanup: Disposable?)
+    private val pending = AtomicReference<Invocation?>()
+
     override fun getName() = title
     override fun getIcon() = ProbeIcons.UsbProbe
-    override fun getState(executor: Executor, environment: ExecutionEnvironment) = null
 
-    fun start(project: Project, command: GeneralCommandLine, cleanup: File? = null) {
-        val executor = DefaultRunExecutor.getRunExecutorInstance()
-        val environment = ExecutionEnvironmentBuilder.create(project, executor, this).build()
-        val starter = object : RunProfileStarter() {
-            override fun executeAsync(environment: ExecutionEnvironment): Promise<RunContentDescriptor> {
-                val result = AsyncPromise<RunContentDescriptor>()
-                val app = ApplicationManager.getApplication()
-                val modality = ModalityState.defaultModalityState()
-                app.executeOnPooledThread {
-                    try {
-                        if (project.isDisposed) {
-                            cleanup?.delete()
-                            result.cancel()
-                            return@executeOnPooledThread
-                        }
-                        cleanup?.let { OSProcessHandler.deleteFileOnTermination(command, it) }
-                        val handler = KillableColoredProcessHandler(command)
-                        ProcessTerminatedListener.attach(handler)
-                        app.invokeLater({
-                            try {
-                                if (project.isDisposed) {
-                                    handler.startNotify()
-                                    result.cancel()
-                                    return@invokeLater
-                                }
-                                val console = TextConsoleBuilderFactory.getInstance().createBuilder(project).console
-                                console.attachToProcess(handler)
-                                val descriptor = RunContentBuilder(DefaultExecutionResult(console, handler), environment)
-                                    .showRunContent(null)
-                                result.setResult(descriptor)
-                            } catch (e: Exception) {
-                                if (!handler.isStartNotified) handler.startNotify()
-                                result.setError(e)
-                            }
-                        }, modality)
-                    } catch (e: Exception) {
-                        cleanup?.delete()
-                        result.setError(e)
+    override fun getState(executor: Executor, environment: ExecutionEnvironment): CommandLineState? {
+        val invocation = pending.getAndSet(null) ?: return null
+        return object : CommandLineState(environment) {
+            override fun startProcess(): ProcessHandler {
+                try {
+                    if (environment.project.isDisposed) throw ExecutionException("Project has been disposed")
+                    val handler = KillableColoredProcessHandler(invocation.command)
+                    invocation.cleanup?.let { cleanup ->
+                        handler.addProcessListener(object : ProcessListener {
+                            override fun processTerminated(event: ProcessEvent) = Disposer.dispose(cleanup)
+                        })
                     }
+                    ProcessTerminatedListener.attach(handler)
+                    return handler
+                } catch (e: Exception) {
+                    invocation.cleanup?.let(Disposer::dispose)
+                    throw e
                 }
-                return result
             }
         }
-        // ExecutionManager assigns the platform descriptor ID before showing the Run tab.
-        ExecutionManager.getInstance(project).startRunProfile(starter, environment)
+    }
+
+    fun start(project: Project, command: GeneralCommandLine, cleanup: File? = null) {
+        val lifetime = cleanup?.let { file ->
+            file.deleteOnExit()
+            Disposable { file.delete() }
+        }
+        val invocation = Invocation(command, lifetime)
+        try {
+            if (project.isDisposed || (lifetime != null && !Disposer.tryRegister(project, lifetime))) {
+                lifetime?.let(Disposer::dispose)
+                return
+            }
+            val environment = ExecutionEnvironmentBuilder.create(project, DefaultRunExecutor.getRunExecutorInstance(), this).build()
+            check(pending.compareAndSet(null, invocation)) { "A hardware command is already pending" }
+            ExecutionManager.getInstance(project).restartRunProfile(environment)
+        } catch (e: Exception) {
+            pending.compareAndSet(invocation, null)
+            lifetime?.let(Disposer::dispose)
+            throw e
+        }
     }
 }

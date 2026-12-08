@@ -11,6 +11,7 @@ import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.execution.runners.RunContentBuilder
 import com.intellij.execution.ui.RunContentDescriptor
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -31,12 +32,14 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
     override fun getRunnerId(): String = "ProbeRsVisualDebuggerRunner"
 
     override fun canRun(executorId: String, profile: RunProfile): Boolean {
+        if (profile is ProbeRsCommandRun) return executorId == DefaultRunExecutor.EXECUTOR_ID
         if (profile !is ProbeRsRunConfiguration) return false
         return executorId == DefaultDebugExecutor.EXECUTOR_ID ||
             executorId == DefaultRunExecutor.EXECUTOR_ID
     }
 
     override fun execute(environment: ExecutionEnvironment, state: RunProfileState): Promise<RunContentDescriptor?> {
+        if (environment.runProfile is ProbeRsCommandRun) return executeCommand(environment, state)
         FileDocumentManager.getInstance().saveAllDocuments()
         val config = environment.runProfile as ProbeRsRunConfiguration
         val justMigratedLegacyTask = config.ensureLegacyBeforeRunTaskMigrated()
@@ -130,6 +133,33 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
             }
         })
 
+        return promise
+    }
+
+    private fun executeCommand(environment: ExecutionEnvironment, state: RunProfileState): Promise<RunContentDescriptor?> {
+        val promise = AsyncPromise<RunContentDescriptor?>()
+        val app = ApplicationManager.getApplication()
+        val modality = ModalityState.defaultModalityState()
+        app.executeOnPooledThread {
+            try {
+                val result = state.execute(environment.executor, this)
+                app.invokeLater({
+                    try {
+                        if (result == null || environment.project.isDisposed) {
+                            result?.processHandler?.let { if (!it.isStartNotified) it.startNotify() }
+                            promise.setResult(null)
+                        } else {
+                            promise.setResult(RunContentBuilder(result, environment).showRunContent(environment.contentToReuse))
+                        }
+                    } catch (e: Throwable) {
+                        result?.processHandler?.let { if (!it.isStartNotified) it.startNotify() }
+                        promise.setError(e)
+                    }
+                }, modality)
+            } catch (e: Throwable) {
+                promise.setError(e)
+            }
+        }
         return promise
     }
 }
