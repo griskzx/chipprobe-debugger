@@ -17,6 +17,15 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.3.0</h3>
+        <ul>
+            <li>The ChipProbe sidebar keeps saved run configurations in sync with the main toolbar. Duplicate a configuration to run the same firmware with different features. Refreshing probes preserves your edits.</li>
+            <li>Cargo metadata identifies firmware binaries in mixed workspaces. ChipProbe imports configurations on first open and offers <b>Import Cargo Targets</b> for binaries added later.</li>
+            <li>Edit a complete build command in one expandable field. Existing configurations migrate automatically. An explicit <code>--profile</code> or <code>--release</code> takes precedence over the saved toolbar profile.</li>
+            <li>Run configurations and the flash manager validate chip names against the selected <code>probe-rs</code> catalog when available. ELF reports show the linked RAM origin and capacity when the firmware exports <code>_ram_start</code> and <code>_ram_end</code>.</li>
+            <li>Choose English, Simplified Chinese or the IDE language under <b>Settings | Tools | ChipProbe Debugger</b>. The sidebar updates when you apply the setting.</li>
+        </ul>
+
         <h3>0.2.2</h3>
         <ul>
             <li>Standalone hardware commands and temporary-file cleanup now use public execution APIs, removing the internal API references reported by Marketplace Verifier 1.410. Erase commands still require fresh confirmation.</li>

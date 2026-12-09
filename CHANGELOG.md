@@ -2,6 +2,21 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- The ChipProbe sidebar shows connected probes and saved run configurations. Selecting a configuration updates the main toolbar. Create, duplicate, edit or delete configurations in the sidebar to keep separate feature variants of the same firmware.
+- ChipProbe uses `cargo metadata --format-version 1 --no-deps` to discover firmware binaries in mixed workspaces, with a TOML fallback when metadata is unavailable. The first project open imports firmware configurations automatically. Use **Import Cargo Targets** to add newly discovered binaries later.
+- An expandable Cargo command field accepts package, binary, target, profile and feature options. Existing configurations migrate automatically. A custom ELF can be used with an empty command when the Cargo Build before-launch task is disabled.
+- Choose English, Simplified Chinese or the IDE language under **Settings | Tools | ChipProbe Debugger**. Applying the setting updates the sidebar immediately.
+
+### Fixed
+
+- The toolbar displays the profile specified by `--profile` or `--release`. Removing the flag restores the saved toolbar profile. Refreshing probes preserves edited configurations.
+- Run configurations and the flash manager validate chip names against the selected `probe-rs` catalog when available and accept differences in letter case.
+- ELF size reports read the linked RAM origin and capacity from `_ram_start` and `_ram_end` when both symbols are present. This accounts for feature-selected memory layouts and keeps total physical RAM visible when the chip memory map is available.
+
 ## [0.2.2] - 2026-12-08
 
 ### Fixed
