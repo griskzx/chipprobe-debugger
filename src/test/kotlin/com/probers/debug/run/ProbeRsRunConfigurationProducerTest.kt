@@ -34,6 +34,7 @@ class ProbeRsRunConfigurationProducerTest {
         assertEquals("device", probeTargetForSource(main) { false }?.second)
         assertEquals("monitor", probeTargetForSource(nested) { false }?.second)
         assertNull(probeTargetForSource(main) { true })
+        assertNull(probeTargetForSource(file("src/bin/host.rs", "use std::env;\nfn main() {}")) { false })
         for (path in listOf("src/lib.rs", "src/config.rs", "tests/board.rs", "examples/demo.rs", "benches/bench.rs")) {
             assertNull(probeTargetForSource(file(path)) { error("not a binary source") })
         }

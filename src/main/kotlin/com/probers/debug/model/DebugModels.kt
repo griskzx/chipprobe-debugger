@@ -248,7 +248,8 @@ data class EmbeddedCargoProject(
     val defaultBinary: String? = binaryTargets.firstOrNull(),
     val targetDirectory: String? = null,
     val workspaceRoot: String? = null,
-    val cargoEnv: Map<String, String> = emptyMap()
+    val cargoEnv: Map<String, String> = emptyMap(),
+    val binaryRequiredFeatures: Map<String, List<String>> = emptyMap()
 )
 
 enum class DefmtLogLevel {

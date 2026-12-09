@@ -70,7 +70,8 @@ internal fun probeTargetForSource(source: Path, isTestContext: () -> Boolean): P
         .firstOrNull(CargoEmbeddedDetector::isPackageDirectory) ?: return null
     if (manifest && dir != path.parent) return null
     val sourceBin = if (manifest) null else CargoEmbeddedDetector.binaryForSource(dir, path) ?: return null
-    val project = CargoEmbeddedDetector.detectProjects(dir).firstOrNull { it.projectDir == dir.toString() } ?: return null
+    val project = CargoEmbeddedDetector.detectPackageFromToml(dir) ?: return null
+    if (sourceBin != null && sourceBin !in project.binaryTargets) return null
     if (!manifest && isTestContext()) return null
     val bin = sourceBin ?: project.defaultBinary ?: project.binaryTargets.firstOrNull() ?: return null
     return project to bin

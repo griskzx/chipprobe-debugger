@@ -1,6 +1,7 @@
 package com.probers.debug.project
 
 import com.probers.debug.model.EmbeddedCargoProject
+import com.probers.debug.project.CargoMetadata.Dependency
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
@@ -15,31 +16,50 @@ object CargoEmbeddedDetector {
     private val runnerWord = Regex(""""[^"]*"|'[^']*'|[^\s"']+""")
     private val dependencyTable = Regex("""(?:(?:target\..+|workspace)\.)?(?:dependencies|dev-dependencies|build-dependencies)""")
     private val bareMetal = Regex("""(?:(?:thumbv|riscv|xtensa)[\w.-]*-none(?:-[\w.-]+)?|avr-[\w.-]+)""")
-    private val runtimes = setOf("cortex-m-rt", "riscv-rt", "esp-hal")
+    private val runtimes = setOf("cortex-m-rt", "riscv-rt", "esp-hal", "embassy-stm32", "embassy-rp", "embassy-nrf")
     private val espChips = setOf("esp32", "esp32c3", "esp32s3", "esp32c6", "esp32h2")
     private val builtInProfiles = setOf("dev", "release", "test", "bench")
 
-    fun detectProjects(workspaceRoot: Path): List<EmbeddedCargoProject> {
+    fun detectProjects(workspaceRoot: Path): List<EmbeddedCargoProject> =
+        detectProjects(workspaceRoot, CargoMetadata::read)
+
+    internal fun detectProjects(workspaceRoot: Path, metadataReader: (Path) -> CargoMetadata?): List<EmbeddedCargoProject> {
         val root = workspaceRoot.toAbsolutePath().normalize()
         if (!Files.isDirectory(root)) return emptyList()
         return buildList {
             fun scan(dir: Path, depth: Int) {
                 val manifest = tables(dir.resolve("Cargo.toml"))
-                val workspace = workspaceAt(dir, manifest)
-                if (workspace != null) {
-                    for (member in workspace.members) {
-                        val memberManifest = if (member == dir) manifest else tables(member.resolve("Cargo.toml"))
-                        readProject(member, memberManifest, workspace)?.let(::add)
+                val metadata = if (Files.isRegularFile(dir.resolve("Cargo.toml"))) metadataReader(dir) else null
+                if (metadata != null) {
+                    val workspace = Workspace(metadata.root, metadata.packages.map { it.directory })
+                    for (pkg in metadata.packages) {
+                        if (dir != metadata.root && dir != pkg.directory) continue
+                        readProject(pkg.directory, tables(pkg.directory.resolve("Cargo.toml")), workspace, pkg, metadata.targetDir)?.let(::add)
                     }
-                    return
-                }
-                if (manifest.any { it.name == "package" }) {
-                    readProject(dir, manifest, owningWorkspace(dir))?.let(::add)
+                    if (metadata.packages.size > 1 || dir != metadata.root || manifest.any { it.name == "workspace" }) return
+                } else {
+                    val workspace = workspaceAt(dir, manifest)
+                    if (workspace != null) {
+                        for (member in workspace.members) {
+                            val memberManifest = if (member == dir) manifest else tables(member.resolve("Cargo.toml"))
+                            readProject(member, memberManifest, workspace)?.let(::add)
+                        }
+                        return
+                    }
+                    if (manifest.any { it.name == "package" }) {
+                        readProject(dir, manifest, owningWorkspace(dir))?.let(::add)
+                    }
                 }
                 if (depth < 3) children(dir).filter(::isProjectDirectory).forEach { scan(it, depth + 1) }
             }
             scan(root, 0)
         }
+    }
+
+    /** IDE context actions run synchronously. Only inspect the one enclosing manifest there. */
+    internal fun detectPackageFromToml(directory: Path): EmbeddedCargoProject? {
+        val dir = directory.toAbsolutePath().normalize()
+        return readProject(dir, tables(dir.resolve("Cargo.toml")), owningWorkspace(dir))
     }
 
     fun resolveTargetDirectory(projectOrWorkspaceDir: Path): Path {
@@ -72,6 +92,14 @@ object CargoEmbeddedDetector {
         return binaryOwner(candidates.distinct(), binaryName)
     }
 
+    internal fun uniquePackageForBuild(base: Path, binaryName: String): Path? {
+        val current = tables(base.resolve("Cargo.toml"))
+        if (binaryName in binaries(base, current)) return base
+        return packageDirectories(base).singleOrNull { dir ->
+            binaryName in binaries(dir, tables(dir.resolve("Cargo.toml")))
+        }
+    }
+
     private fun binaryOwner(candidates: List<Path>, binaryName: String): Path? =
         candidates.firstOrNull { dir ->
             binaryName in binaries(dir, tables(dir.resolve("Cargo.toml"))).keys
@@ -90,7 +118,16 @@ object CargoEmbeddedDetector {
     }
 
     internal fun isPackageDirectory(dir: Path): Boolean =
-        tables(dir.resolve("Cargo.toml")).value("package", "name") != null
+        packageName(dir) != null
+
+    internal fun packageName(dir: Path): String? = tables(dir.resolve("Cargo.toml")).value("package", "name")
+
+    internal fun packageDirectories(dir: Path): List<Path> =
+        owningWorkspace(dir)?.members ?: listOf(dir)
+
+    internal fun configuredBuildTarget(dir: Path): String? =
+        cargoConfig(configDirectories(dir, owningWorkspace(dir)))
+            .firstOrNull { it.table == "build" && it.key == "target" }?.raw?.let(::string)
 
     internal fun workspaceRootFor(dir: Path): Path? =
         owningWorkspace(dir.toAbsolutePath().normalize())?.root
@@ -167,8 +204,14 @@ object CargoEmbeddedDetector {
             ?: (workspace?.root ?: dir).resolve("target")
     }
 
-    private fun readProject(dir: Path, manifest: List<Table>, workspace: Workspace?): EmbeddedCargoProject? {
-        val name = manifest.value("package", "name") ?: return null
+    private fun readProject(dir: Path, manifest: List<Table>, workspace: Workspace?,
+                            metadata: CargoMetadata.Package? = null, metadataTargetDir: Path? = null): EmbeddedCargoProject? {
+        val name = metadata?.name ?: manifest.value("package", "name") ?: return null
+        val tomlBinaries by lazy { binaries(dir, manifest) }
+        val sources = metadata?.binaries?.mapValues { (name, bin) -> bin.source ?: tomlBinaries[name] } ?: tomlBinaries
+        val evidence = sources.mapValues { (_, path) -> path?.let(::sourceEvidence) ?: SourceEvidence.UNKNOWN }
+        val bins = evidence.filterValues { it != SourceEvidence.HOST }.keys.toList()
+        if (bins.isEmpty()) return null
         val dirs = configDirectories(dir, workspace)
         val config = cargoConfig(dirs)
         val embedFiles = dirs.map { it.resolve("Embed.toml") }.filter(Files::isRegularFile)
@@ -176,7 +219,7 @@ object CargoEmbeddedDetector {
         val triple = config.firstOrNull { it.table == "build" && it.key == "target" }?.raw?.let(::string)
             ?: manifest.value("build", "target")
         val runners = config.filter { it.key == "runner" && it.table.startsWith("target.") }
-        val deps = dependencies(manifest, workspace)
+        val deps = metadata?.dependencies ?: dependencies(manifest, workspace)
         val chip = runners.sortedBy {
             val selector = it.table.removePrefix("target.")
             when {
@@ -190,14 +233,21 @@ object CargoEmbeddedDetector {
             ?: deps.firstNotNullOfOrNull(::featureChip)
         val env = cargoEnvironment(config)
         val defmtConfig = "DEFMT_LOG" in env || config.any { it.key == "rustflags" && "-Tdefmt.x" in it.raw }
+        // A workspace-wide cross-target runner is often also visible to a native host tool.
+        // Without an active bare-metal build target, require a signal from the member itself.
+        if (workspace != null && workspace.members.size > 1 && triple?.matches(bareMetal) != true) {
+            val localConfig = dir != workspace.root &&
+                (embedFiles.any { it.parent == dir } || runners.any { it.baseDir == dir && "probe-" in it.raw })
+            if (!localConfig && deps.none { it.name in runtimes || it.name in setOf("cortex-m", "defmt-rtt") || featureChip(it) != null } &&
+                !Files.isRegularFile(dir.resolve("memory.x")) && SourceEvidence.NO_STD !in evidence.values) return null
+        }
         if (chip == null && embedFiles.isEmpty() && triple?.matches(bareMetal) != true && !defmtConfig &&
             runners.none { "probe-rs" in it.raw || "probe-run" in it.raw } &&
-            !(deps.any { it.name in runtimes } && dirs.any { Files.isRegularFile(it.resolve("memory.x")) })
+            deps.none { it.name in runtimes } && SourceEvidence.NO_STD !in evidence.values
         ) return null
 
-        val bins = binaries(dir, manifest).keys.toList()
-        val defaultBin = defaultBinary(manifest, bins)
-        val targetDir = targetDirectory(dir, workspace, config)
+        val defaultBin = metadata?.defaultRun?.takeIf { it in bins } ?: defaultBinary(manifest, bins)
+        val targetDir = metadataTargetDir ?: targetDirectory(dir, workspace, config)
         val elf = resolvePath(targetDir, triple.orEmpty())?.resolve("debug")?.let { debug ->
             defaultBin?.let { resolvePath(debug, it) }
         }
@@ -214,8 +264,46 @@ object CargoEmbeddedDetector {
             defaultBinary = defaultBin,
             targetDirectory = targetDir.toString(),
             workspaceRoot = workspace?.root?.toString(),
-            cargoEnv = env
+            cargoEnv = env,
+            binaryRequiredFeatures = metadata?.binaries?.filterKeys { it in bins }
+                ?.mapValues { it.value.requiredFeatures }?.filterValues { it.isNotEmpty() }
+                ?: manifest.filter { it.name == "[bin]" }.mapNotNull {
+                    val bin = it.fields["name"]?.let(::string)?.takeIf { it in bins } ?: return@mapNotNull null
+                    strings(it.fields["required-features"]).takeIf(List<String>::isNotEmpty)?.let { features -> bin to features }
+                }.toMap()
         )
+    }
+
+    private enum class SourceEvidence { HOST, NO_STD, UNKNOWN }
+
+    private val noStd = Regex("""(?m)^\s*#!\s*\[\s*(?:no_std\b|cfg_attr\s*\([^\]]*\bno_std\b)""")
+    private val hostImport = Regex("""^(?:pub\s+)?(?:use\s+(?:::)?std\s*::|extern\s+crate\s+std\s*;)""")
+    private val mainStart = Regex("""^fn\s+main\s*\(\s*\)\s*\{\s*""")
+    private val hostCall = Regex("""^(?:let\s+(?:mut\s+)?\w+\s*=\s*)?(?:::)?std::(?:env|fs|net|process|thread)::""")
+
+    private fun sourceEvidence(source: Path): SourceEvidence = try {
+        Files.newBufferedReader(source).use { reader ->
+            val buffer = CharArray(8192)
+            val prefix = String(buffer, 0, reader.read(buffer).coerceAtLeast(0))
+            if (noStd.containsMatchIn(prefix)) return@use SourceEvidence.NO_STD
+            // Only inspect unconditional imports and the start of main. A cfg attribute, macro,
+            // string literal, inline module, or any unfamiliar syntax makes the answer unknown.
+            var inMain = false
+            for (sourceLine in prefix.lineSequence()) {
+                var line = sourceLine.trimStart()
+                if (line.isBlank() || line.startsWith("//")) continue
+                if (!inMain) mainStart.find(line)?.let { start ->
+                    inMain = true
+                    line = line.substring(start.range.last + 1)
+                }
+                if (line.isEmpty()) continue
+                if (hostImport.containsMatchIn(line) || (inMain && hostCall.containsMatchIn(line))) return@use SourceEvidence.HOST
+                if (!line.startsWith("use ") || !line.trimEnd().endsWith(';') || " as std" in line) break
+            }
+            SourceEvidence.UNKNOWN
+        }
+    } catch (_: IOException) {
+        SourceEvidence.UNKNOWN
     }
 
     private fun cargoEnvironment(config: List<Setting>): Map<String, String> =
@@ -272,8 +360,6 @@ object CargoEmbeddedDetector {
         val chip = if (words[index] == "--chip") words.getOrNull(index + 1) else words[index].substringAfter('=')
         return chip?.takeIf { it.isNotBlank() && !it.startsWith('-') }
     }
-
-    private data class Dependency(val name: String, val features: List<String>)
 
     private fun dependencies(manifest: List<Table>, workspace: Workspace?): List<Dependency> {
         val inherited by lazy {

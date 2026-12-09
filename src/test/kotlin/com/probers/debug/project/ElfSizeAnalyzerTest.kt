@@ -1,6 +1,7 @@
 package com.probers.debug.project
 
 import com.probers.debug.model.ChipMemoryRegion
+import com.probers.debug.i18n.ChipProbeBundle.message
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -86,10 +87,76 @@ class ElfSizeAnalyzerTest {
             assertEquals(mapOf(sram to 40L, ccm to 0L), summary.ramRegionUsage)
             val message = summary.formatSummary(2097152, 262144)
             assertTrue(message.contains("40 / 196608 B"))
-            assertTrue(message.contains("芯片总 RAM: 262144 B (256 KiB)"))
+            assertTrue(message.contains(com.probers.debug.i18n.ChipProbeBundle.message("elf.total.ram", 262144, "256 KiB")))
             address(1, 0x10000000) // code executing from CCM also occupies physical RAM
             image.writeBytes(bytes.array())
             assertEquals(mapOf(sram to 40L, ccm to 64L), ElfSizeAnalyzer.analyze(image, regions)!!.ramRegionUsage)
+        }
+    }
+
+    // Retain a gap before .data and place SP below the end of the linker region. Neither a
+    // section address nor the initial stack pointer represents the two declared RAM limits.
+    private fun firmwareWithLinkerSymbols(is64: Boolean, origin: Int, withEnd: Boolean): ByteArray {
+        val stride = if (is64) 64 else 40
+        val symSize = if (is64) 24 else 16
+        val symOffset = 256 + 8 * stride
+        val strOffset = symOffset + 4 * symSize
+        val strings = "\u0000_ram_start\u0000_ram_end\u0000_stack_start\u0000"
+        val buf = ByteBuffer.wrap(elf(is64).copyOf(strOffset + strings.length)).order(ByteOrder.LITTLE_ENDIAN)
+        fun word(at: Int, value: Int) {
+            if (is64) buf.putLong(at, value.toLong()) else buf.putInt(at, value)
+        }
+        buf.putShort(if (is64) 60 else 48, 8)
+        fun section(index: Int, type: Int, fileOffset: Int, size: Int) {
+            val at = 256 + index * stride
+            buf.putInt(at + 4, type)
+            word(at + if (is64) 24 else 16, fileOffset)
+            word(at + if (is64) 32 else 20, size)
+        }
+        section(6, 2, symOffset, 4 * symSize)
+        section(7, 3, strOffset, strings.length)
+        buf.putInt(256 + 6 * stride + if (is64) 40 else 24, 7)
+        word(256 + 6 * stride + if (is64) 56 else 36, symSize)
+        buf.position(strOffset)
+        buf.put(strings.toByteArray(Charsets.US_ASCII))
+        fun symbol(index: Int, name: String, address: Int, defined: Boolean = true) {
+            val pos = symOffset + index * symSize
+            buf.putInt(pos, strings.indexOf(name))
+            buf.put(pos + if (is64) 4 else 12, 0x10)
+            buf.putShort(pos + if (is64) 6 else 14, if (defined) 0xfff1.toShort() else 0)
+            word(pos + if (is64) 8 else 4, address)
+        }
+        symbol(1, "_stack_start", 0x20020000)
+        symbol(2, "_ram_start", origin)
+        symbol(3, "_ram_end", 0x20030000, withEnd)
+        word(256 + 3 * stride + if (is64) 16 else 12, origin + 64)
+        word(256 + 4 * stride + if (is64) 16 else 12, origin + 72)
+        return buf.array()
+    }
+
+    @Test
+    fun linkedRamFollowsFinalElfSymbolsAcrossFeaturesAndKeepsPhysicalChipCapacity() {
+        val image = folder.newFile("same-bin")
+        val physical = listOf(
+            ChipMemoryRegion("RAM", 0x20000000, 0x20030000, 196608, "192 KiB"),
+            ChipMemoryRegion("RAM", 0x10000000, 0x10010000, 65536, "64 KiB")
+        )
+        for (is64 in listOf(false, true)) {
+            for (base in listOf(0x20000000, 0x20010000)) {
+                image.writeBytes(firmwareWithLinkerSymbols(is64, base, withEnd = true))
+                val summary = ElfSizeAnalyzer.analyze(image, physical)!!
+                val capacity = (0x20030000 - base).toLong()
+                assertEquals(physical[0].slice(base.toLong(), 0x20030000), summary.linkedRam)
+                assertEquals(40L, summary.linkedRamBytes)
+                val formatted = summary.formatSummary()
+                assertTrue(formatted.contains(message("elf.linked.ram").format(base) + "40 / $capacity B"))
+                assertTrue(formatted.contains(message("elf.total.ram", 262144, "256 KiB")))
+                assertEquals(summary.linkedRam, ElfSizeAnalyzer.analyze(image)!!.linkedRam)
+            }
+            image.writeBytes(firmwareWithLinkerSymbols(is64, 0x20010000, withEnd = false))
+            val partial = ElfSizeAnalyzer.analyze(image, physical)!!
+            assertNull(partial.linkedRam)
+            assertTrue(partial.formatSummary().contains(message("elf.bank.ram").format(0x20000000)))
         }
     }
 
