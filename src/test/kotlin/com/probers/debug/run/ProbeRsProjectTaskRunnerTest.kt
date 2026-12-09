@@ -27,6 +27,7 @@ class ProbeRsProjectTaskRunnerTest {
         val task = stub<ModuleBuildTask>()
         assertTrue(runner.canRun(chipProbe.project, task, ProjectTaskContext(null, chipProbe)))
         assertFalse(runner.canRun(chipProbe.project, task, ProjectTaskContext(null, other)))
+        assertFalse(runner.canRun(chipProbe.project, task, ProjectTaskContext(123L, chipProbe)))
     }
 
     @Test

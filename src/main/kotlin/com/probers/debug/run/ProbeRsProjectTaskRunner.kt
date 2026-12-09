@@ -2,6 +2,7 @@ package com.probers.debug.run
 
 import com.intellij.execution.RunManager
 import com.intellij.execution.configurations.RunConfiguration
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
@@ -12,12 +13,17 @@ import com.intellij.task.ProjectModelBuildTask
 import com.intellij.task.ProjectTask
 import com.intellij.task.ProjectTaskContext
 import com.intellij.task.ProjectTaskRunner
+import com.probers.debug.i18n.ChipProbeBundle.message
+import com.probers.debug.ui.ProbeRsExplorerOperations
 import org.jetbrains.concurrency.AsyncPromise
 import org.jetbrains.concurrency.Promise
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ProbeRsProjectTaskRunner : ProjectTaskRunner() {
     override fun canRun(project: Project, projectTask: ProjectTask, context: ProjectTaskContext?): Boolean {
+        // A Make task invoked by Before Launch belongs to the IDE's native builder. Taking it over
+        // here would re-enter the very same list of before-launch tasks.
+        if (context?.sessionId != null && context.runConfiguration != null) return false
         val target = targetConfiguration(projectTask, context?.runConfiguration) {
             RunManager.getInstance(project).selectedConfiguration?.configuration
         } ?: return false
@@ -44,8 +50,27 @@ class ProbeRsProjectTaskRunner : ProjectTaskRunner() {
             return promise
         }
 
+        val settings = RunManager.getInstance(project).findSettings(target)
+        if (settings != null) {
+            ApplicationManager.getApplication().invokeLater {
+                if (project.isDisposed) complete(BuildOutcome.ABORTED)
+                else try {
+                    ProbeRsExplorerOperations(project).build(settings) { success, cancelled ->
+                        complete(when {
+                            cancelled -> BuildOutcome.ABORTED
+                            success -> BuildOutcome.SUCCESS
+                            else -> BuildOutcome.FAILURE
+                        })
+                    }
+                } catch (e: Exception) {
+                    promise.setError(e)
+                }
+            }
+            return promise
+        }
+
         // ProjectTaskManager groups the workspace's module tasks by runner. Build the selected bin once.
-        object : Task.Backgroundable(project, "Cargo Build (${target.name})", true) {
+        object : Task.Backgroundable(project, message("cmd.build.title", target.name), true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.checkCanceled()
                 val build = ProbeRsCargoBuildRunner.runCargoBuild(project, target)
