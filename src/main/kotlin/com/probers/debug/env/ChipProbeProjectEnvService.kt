@@ -61,10 +61,10 @@ data class ChipProbeEnvState(
     var managedKeysByTarget: Map<String, List<String>> = emptyMap(),
     var backedUpValuesByTarget: Map<String, Map<String, String>> = emptyMap()
 ) {
-    internal fun envFiles(root: File?, packageDir: File?): List<File> {
+    internal fun envFiles(root: File?, packageDir: File?, discoverWorkspace: Boolean = true): List<File> {
         val projectDir = root?.normalizedPath()
         val member = packageDir?.normalizedPath() ?: projectDir
-        val workspace = member?.let(CargoEmbeddedDetector::workspaceRootFor)
+        val workspace = if (discoverWorkspace) member?.let(CargoEmbeddedDetector::workspaceRootFor) else null
         // The IDE can open a workspace, a directory containing it, or an individual member.
         val roots = if (workspace != null && projectDir?.startsWith(workspace) == true) {
             listOfNotNull(workspace, projectDir, member)
@@ -213,6 +213,12 @@ class ChipProbeProjectEnvService(
     fun resolveIdeOverlay(workspaceRoot: File? = null, packageDir: File? = null): Map<String, String> {
         val snapshot = settings
         return snapshot.overlay(snapshot.envFiles(workspaceRoot ?: root, packageDir))
+    }
+
+    /** Prebuilt firmware can live outside Cargo. All explicit .env and IDE settings still apply. */
+    internal fun resolvePrebuiltOverlay(workDir: File): Map<String, String> {
+        val snapshot = settings
+        return snapshot.overlay(snapshot.envFiles(root, workDir, discoverWorkspace = false))
     }
 
     @Synchronized

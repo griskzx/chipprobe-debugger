@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.execution.BeforeRunTask
 import com.intellij.execution.BeforeRunTaskProvider
 import com.intellij.execution.configurations.RunConfiguration
@@ -8,6 +9,7 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.util.Key
 import com.probers.debug.model.DebugSessionMode
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.Icon
 
 class ProbeRsCargoBuildBeforeRunTask : BeforeRunTask<ProbeRsCargoBuildBeforeRunTask>(ProbeRsCargoBuildBeforeRunTaskProvider.ID) {
@@ -24,10 +26,10 @@ class ProbeRsCargoBuildBeforeRunTaskProvider : BeforeRunTaskProvider<ProbeRsCarg
 
     override fun getId(): Key<ProbeRsCargoBuildBeforeRunTask> = ID
 
-    override fun getName(): String = "Cargo Build (ChipProbe)"
+    override fun getName(): String = message("build.task")
 
     override fun getDescription(task: ProbeRsCargoBuildBeforeRunTask): String =
-        "执行 cargo build 编译固件"
+        message("build.task.description")
 
     override fun getIcon(): Icon = AllIcons.Toolwindows.ToolWindowBuild
 
@@ -54,18 +56,37 @@ class ProbeRsCargoBuildBeforeRunTaskProvider : BeforeRunTaskProvider<ProbeRsCarg
         task: ProbeRsCargoBuildBeforeRunTask
     ): Boolean {
         val probeConfig = configuration as? ProbeRsRunConfiguration ?: return true
+        if (probeConfig.cargoCommand.isBlank() && probeConfig.programBinary.isNotBlank()) return true
         // Never rebuild firmware when hot-attaching to an already-running MCU!
-        if (probeConfig.sessionMode == DebugSessionMode.ATTACH) {
+        if (probeConfig.sessionMode == DebugSessionMode.ATTACH && env.getUserData(FIRMWARE_PREPARATION) != true) {
             return true
         }
         val result = ProbeRsCargoBuildRunner.runCargoBuild(env.project, probeConfig, env)
         if (result.success && !result.executablePath.isNullOrBlank()) {
-            env.putUserData(BUILT_EXECUTABLE_PATH_KEY, result.executablePath)
+            recordExecutable(env, result.executablePath)
         }
         return result.success
     }
 
     companion object {
+        val FIRMWARE_PREPARATION = Key.create<Boolean>("ChipProbe.PrepareFirmware")
+        private val BUILD_RESULT = Key.create<AtomicReference<String?>>("ChipProbe.CargoBuildResult")
+
+        // The IDE copies user data into a child ExecutionEnvironment for each Before Launch task.
+        // Give one launch and its task environments the same holder, including concurrent launches of one config.
+        fun prepareBuildResult(environment: ExecutionEnvironment) {
+            environment.putUserData(BUILD_RESULT, AtomicReference(null))
+            environment.putUserData(BUILT_EXECUTABLE_PATH_KEY, null)
+        }
+
+        fun builtExecutable(environment: ExecutionEnvironment): String? =
+            environment.getUserData(BUILD_RESULT)?.get() ?: environment.getUserData(BUILT_EXECUTABLE_PATH_KEY)
+
+        internal fun recordExecutable(environment: ExecutionEnvironment, executable: String) {
+            environment.getUserData(BUILD_RESULT)?.set(executable)
+            environment.putUserData(BUILT_EXECUTABLE_PATH_KEY, executable)
+        }
+
         @JvmField
         val ID: Key<ProbeRsCargoBuildBeforeRunTask> = Key.create("ChipProbe.CargoBuildBeforeRunTask")
 

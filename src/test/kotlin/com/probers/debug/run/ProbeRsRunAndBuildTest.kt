@@ -3,9 +3,11 @@ package com.probers.debug.run
 import com.intellij.build.events.MessageEvent
 import com.intellij.execution.process.ProcessOutputType
 import com.intellij.execution.process.ProcessOutputTypes
+import com.intellij.execution.runners.ExecutionEnvironment
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.project.CargoEmbeddedDetector
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -21,6 +23,22 @@ class ProbeRsRunAndBuildTest {
 
     @get:Rule
     val folder = TemporaryFolder()
+
+    @Test
+    fun cargoArtifactReturnsFromCopiedBeforeLaunchEnvironmentOnlyToItsOwnLaunch() {
+        val a = ExecutionEnvironment()
+        val b = ExecutionEnvironment()
+        val bridge = ProbeRsCargoBuildBeforeRunTaskProvider
+        bridge.prepareBuildResult(a)
+        bridge.prepareBuildResult(b)
+        val taskA = ExecutionEnvironment().also(a::copyUserDataTo)
+        val taskB = ExecutionEnvironment().also(b::copyUserDataTo)
+        bridge.recordExecutable(taskA, "output A")
+        assertNull(bridge.builtExecutable(b))
+        bridge.recordExecutable(taskB, "output B")
+        assertEquals("output A", bridge.builtExecutable(a))
+        assertEquals("output B", bridge.builtExecutable(b))
+    }
 
     @Test
     fun parsesDotEnvAndRespectsPrecedenceAcrossCargoEnvDotEnvAndUserOverrides() {
@@ -272,6 +290,66 @@ class ProbeRsRunAndBuildTest {
         assertEquals(8, parsedDiag.spanColZeroBased)
 
         assertNull(ProbeRsCargoBuildRunner.parseCargoJsonLine("plain non-json output"))
+    }
+
+    @Test
+    fun sameBinDifferentPackagesHostAndDependenciesNeverReplaceTheSelectedFirmware() {
+        val workspace = folder.root
+        workspace.resolve("Cargo.toml").writeText("[workspace]\nmembers = [\"host\", \"boards/red\", \"boards/blue\"]")
+        fun member(dir: String, pkg: String): File = workspace.resolve(dir).apply {
+            mkdirs()
+            resolve("Cargo.toml").writeText("[package]\nname = \"$pkg\"\n[[bin]]\nname = \"main\"")
+        }
+        val host = member("host", "host")
+        val red = member("boards/red", "board-red")
+        val blue = member("boards/blue", "board-blue")
+        val args = ProbeRsCargoBuildRunner.buildCargoCommandArgs(workspace, "cargo", "main", "thumbv6m-none-eabi",
+            false, "-pboard-blue --features \"feature-a feature-b\" --no-default-features")
+        assertTrue("--package" !in args)
+        assertEquals(listOf("-pboard-blue", "--features", "feature-a feature-b", "--no-default-features"), args.takeLast(4))
+        val selection = CargoBuildSelection(workspace, args.drop(2))
+        val targets = selection.expectedTargets(emptyMap())
+        val cross = "out/thumbv6m-none-eabi/debug/main"
+        fun event(dir: File, executable: String, name: String = "main", test: Boolean = false): ProbeRsCargoBuildRunner.ParsedCargoJsonEvent {
+            val manifest = dir.resolve("Cargo.toml").invariantSeparatorsPath
+            return ProbeRsCargoBuildRunner.parseCargoJsonLine(
+                """{"reason":"compiler-artifact","manifest_path":"$manifest","target":{"kind":["bin"],"name":"$name"},"profile":{"test":$test},"executable":"$executable","fresh":true}"""
+            )!!
+        }
+        assertTrue(selection.artifactMatches(event(blue, cross), targets))
+        assertFalse(selection.artifactMatches(event(host, cross), targets))
+        assertFalse(selection.artifactMatches(event(red, cross), targets))
+        assertFalse(selection.artifactMatches(event(blue, "out/debug/main"), targets))
+        assertFalse(selection.artifactMatches(event(blue, cross, "aux"), targets))
+        assertFalse(selection.artifactMatches(event(blue, cross, test = true), targets))
+        val implicit = member("path-dependencies/device", "device-fw")
+        blue.resolve("Cargo.toml").appendText("\n[dependencies]\ndevice-fw = { path = \"../../path-dependencies/device\" }\n")
+        val implicitSelection = CargoBuildSelection(workspace, listOf("-p", "device-fw", "--bin", "main"))
+        assertTrue(implicitSelection.artifactMatches(event(implicit, cross), targets))
+        assertFalse(CargoBuildSelection(workspace, listOf("--bin", "main")).artifactMatches(event(implicit, cross), targets))
+
+        val elf = workspace.resolve(cross)
+        elf.parentFile.mkdirs()
+        val elfHeader = ByteArray(52).apply {
+            "\u007fELF".toByteArray().copyInto(this)
+            this[4] = 1
+            this[5] = 1
+            this[18] = 40 // EM_ARM
+        }
+        elf.writeBytes(elfHeader)
+        val selected = CargoArtifactCollector(workspace, args.drop(2), emptyMap())
+        assertNull("An existing ELF on disk is insufficient", selected.firmware())
+        selected.accept(event(blue, cross))
+        selected.accept(event(host, cross))
+        assertEquals(elf, selected.firmware())
+        val all = CargoArtifactCollector(workspace, listOf("--workspace", "--bin", "main", "--target", "thumbv6m-none-eabi"), emptyMap())
+        all.accept(event(red, cross))
+        all.accept(event(blue, cross))
+        assertTrue(all.ambiguous)
+        assertNull("Cargo can report two packages for the very same output path", all.firmware())
+        elfHeader[18] = 62 // EM_X86_64
+        elf.writeBytes(elfHeader)
+        assertNull(selected.firmware())
     }
 
     @Test

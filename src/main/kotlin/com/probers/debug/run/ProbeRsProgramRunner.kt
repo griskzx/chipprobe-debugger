@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.execution.ExecutionException
 import com.intellij.execution.configurations.RunProfile
 import com.intellij.execution.configurations.RunProfileState
@@ -16,6 +17,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
+import com.intellij.openapi.util.Key
 import com.intellij.xdebugger.XDebugProcess
 import com.intellij.xdebugger.XDebugProcessStarter
 import com.intellij.xdebugger.XDebugSession
@@ -28,6 +30,11 @@ import org.jetbrains.concurrency.Promise
 import java.io.File
 
 class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
+
+    companion object {
+        // One invocation can attach without rewriting the user's persistent launch configuration.
+        internal val ATTACH_OVERRIDE = Key.create<Boolean>("ChipProbe.AttachThisSession")
+    }
 
     override fun getRunnerId(): String = "ProbeRsVisualDebuggerRunner"
 
@@ -42,44 +49,30 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
         if (environment.runProfile is ProbeRsCommandRun) return executeCommand(environment, state)
         FileDocumentManager.getInstance().saveAllDocuments()
         val config = environment.runProfile as ProbeRsRunConfiguration
-        val justMigratedLegacyTask = config.ensureLegacyBeforeRunTaskMigrated()
         val promise = AsyncPromise<RunContentDescriptor?>()
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             environment.project,
-            "启动嵌入式调试会话 (${config.chip})",
+            message("debug.starting", config.chip),
             true
         ) {
             override fun run(indicator: ProgressIndicator) {
                 try {
-                    // If a pre-v0.1.1 config with empty <method v="2"/> was launched before opening settings,
-                    // run the migrated Cargo Build once for this launch too so the fresh ELF exists!
-                    if (justMigratedLegacyTask && config.sessionMode != DebugSessionMode.ATTACH) {
-                        val buildRes = ProbeRsCargoBuildRunner.runCargoBuild(environment.project, config, environment)
-                        if (!buildRes.success) {
-                            promise.setResult(null)
-                            return
-                        }
-                        if (!buildRes.executablePath.isNullOrBlank()) {
-                            environment.putUserData(
-                                ProbeRsCargoBuildBeforeRunTaskProvider.BUILT_EXECUTABLE_PATH_KEY,
-                                buildRes.executablePath
-                            )
-                        }
-                    }
-
                     if (indicator.isCanceled || environment.project.isDisposed) {
                         promise.setResult(null)
                         return
                     }
 
-                    val builtExe = environment.getUserData(ProbeRsCargoBuildBeforeRunTaskProvider.BUILT_EXECUTABLE_PATH_KEY)
-                    val settings = config.toLaunchSettings(builtExe)
+                    val builtExe = ProbeRsCargoBuildBeforeRunTaskProvider.builtExecutable(environment)
+                    val configured = config.toLaunchSettings(builtExe)
+                    val chip = config.validatedChip(configured.envVars)
+                    val settings = if (environment.getUserData(ATTACH_OVERRIDE) == true)
+                        configured.copy(chip = chip, mode = DebugSessionMode.ATTACH) else configured.copy(chip = chip)
                     val binaryFile = File(settings.programBinary)
                     if (!binaryFile.isFile) {
                         throw ExecutionException(
-                            "未找到固件 ELF 文件: ${settings.programBinary}\n" +
-                                "请确认已在「执行前(B)」启用 Cargo Build (ChipProbe)，或检查工程目录 / Bin / Target 配置。"
+                            message("debug.elf.missing", settings.programBinary) +
+                                message("debug.elf.hint")
                         )
                     }
 

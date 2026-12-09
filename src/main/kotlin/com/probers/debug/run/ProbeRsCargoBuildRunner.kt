@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.google.gson.JsonParser
 import com.intellij.build.BuildViewManager
 import com.intellij.build.DefaultBuildDescriptor
@@ -36,7 +37,6 @@ import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 /** One instance per process stream so an unfinished escape never consumes another stream's text. */
 internal class CargoOutputDecoder(
@@ -94,9 +94,6 @@ internal class OscStripper {
  * produced ELF artifact path into IntelliJ / RustRover's native Build Tool Window.
  */
 object ProbeRsCargoBuildRunner {
-
-    // Short flags can be grouped, e.g. -vr. A value such as -Ftrace must not select a profile.
-    private val shortReleaseOption = Regex("-[vqh]*r.*")
 
     data class CargoBuildResult(
         val success: Boolean,
@@ -167,24 +164,21 @@ object ProbeRsCargoBuildRunner {
         useJsonMessageFormat: Boolean = true,
         cargoProfile: String = ""
     ): List<String> {
-        val packageName = resolveWorkspacePackageIfNeeded(workDir, cargoBinaryName)
-        val parsedExtra = if (cargoExtraArgs.isNotBlank()) {
-            ParametersListUtil.parse(cargoExtraArgs)
-        } else {
-            emptyList()
-        }
-        val hasCustomMessageFormat = parsedExtra.any {
-            it == "--message-format" || it.startsWith("--message-format=")
-        }
+        val suppliedArgs = ParametersListUtil.parse(cargoExtraArgs)
+        val parsedExtra = if (useJsonMessageFormat) FirmwareCargoCommand.withoutOptions(suppliedArgs, "--message-format") else suppliedArgs
+        val selection = CargoBuildSelection(workDir, parsedExtra)
+        val packageName = if (selection.packages.isEmpty() && "--workspace" !in parsedExtra && "--all" !in parsedExtra)
+            resolveWorkspacePackageIfNeeded(selection.manifestDir.toFile(), selection.bins.singleOrNull() ?: cargoBinaryName)
+        else null
         return buildList {
             add(cargoExecutable)
             add("build")
-            if (useJsonMessageFormat && !hasCustomMessageFormat) {
+            if (useJsonMessageFormat) {
                 add("--message-format=json-diagnostic-rendered-ansi")
             } else if (parsedExtra.none { it == "--color" || it.startsWith("--color=") }) {
                 add("--color=always")
             }
-            if (!packageName.isNullOrBlank() && parsedExtra.none { it == "-p" || it == "--package" || it.startsWith("--package=") }) {
+            if (!packageName.isNullOrBlank()) {
                 add("--package")
                 add(packageName)
             }
@@ -196,7 +190,7 @@ object ProbeRsCargoBuildRunner {
                 add("--target")
                 add(cargoTargetTriple)
             }
-            if (parsedExtra.none { it == "--release" || it == "--profile" || it.startsWith("--profile=") || shortReleaseOption.matches(it) }) {
+            if (!selection.release && selection.profile == null) {
                 val profile = cargoProfile.trim().ifEmpty { if (cargoReleaseBuild) "release" else "dev" }
                 when (profile) {
                     "dev" -> Unit
@@ -215,12 +209,10 @@ object ProbeRsCargoBuildRunner {
         if (cargoBinaryName.isBlank() || !workDir.isDirectory) return null
         val workPath = workDir.toPath().toAbsolutePath().normalize()
         val pkgDir = runCatching {
-            CargoEmbeddedDetector.findPackageDirectoryForBinary(workPath, cargoBinaryName)
+            CargoEmbeddedDetector.uniquePackageForBuild(workPath, cargoBinaryName)
         }.getOrNull() ?: return null
         if (pkgDir == workPath) return null
-        return runCatching {
-            CargoEmbeddedDetector.detectProjects(pkgDir).firstOrNull { it.projectDir == pkgDir.toString() }?.name
-        }.getOrNull()
+        return CargoEmbeddedDetector.packageName(pkgDir)
     }
 
     internal data class ParsedCargoJsonEvent(
@@ -232,7 +224,9 @@ object ProbeRsCargoBuildRunner {
         val spanColZeroBased: Int = 0,
         val artifactExecutable: String? = null,
         val artifactTargetName: String? = null,
-        val isBinArtifact: Boolean = false
+        val isBinArtifact: Boolean = false,
+        val artifactManifestPath: String? = null,
+        val testArtifact: Boolean = false
     )
 
     internal fun parseCargoJsonLine(line: String): ParsedCargoJsonEvent? {
@@ -251,7 +245,9 @@ object ProbeRsCargoBuildRunner {
                 ParsedCargoJsonEvent(
                     artifactExecutable = exe,
                     artifactTargetName = targetName,
-                    isBinArtifact = "bin" in kinds
+                    isBinArtifact = "bin" in kinds,
+                    artifactManifestPath = obj.get("manifest_path")?.takeIf { it.isJsonPrimitive }?.asString,
+                    testArtifact = obj.getAsJsonObject("profile")?.get("test")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
                 )
             }
             "compiler-message" -> {
@@ -291,9 +287,8 @@ object ProbeRsCargoBuildRunner {
         executionEnvironment: ExecutionEnvironment? = null
     ): CargoBuildResult {
         val targetName = configuration.cargoBinaryName.ifBlank { configuration.name }
-        val effectiveEnv = configuration.resolveEffectiveEnvironment()
-        val workDirFile = configuration.workingDirectory.trim().takeIf { it.isNotEmpty() }?.let(::File)
-            ?: project.basePath?.let(::File)
+        val effectiveEnv = configuration.resolveEffectiveEnvironment(forCargoBuild = true)
+        val workDirFile = configuration.effectiveWorkingDirectory()
         val memInfo = configuration.chip.trim().takeIf { it.isNotEmpty() }?.let { chipName ->
             ProbeRsHardwareOps.getChipMemoryInfo(
                 chipName = chipName,
@@ -304,12 +299,12 @@ object ProbeRsCargoBuildRunner {
             )
         }
         val request = CargoBuildRequest(
-            title = "Cargo Build ($targetName)",
-            workingDirectory = configuration.workingDirectory,
+            title = message("cmd.build.title", targetName),
+            workingDirectory = workDirFile.path,
             cargoBinaryName = configuration.cargoBinaryName,
             cargoTargetTriple = configuration.cargoTargetTriple,
             cargoReleaseBuild = configuration.cargoReleaseBuild,
-            cargoExtraArgs = configuration.cargoExtraArgs,
+            cargoExtraArgs = ParametersListUtil.join(FirmwareCargoCommand.arguments(configuration.cargoCommand)),
             effectiveEnv = effectiveEnv,
             passParentEnvs = configuration.envData.isPassParentEnvs,
             executionEnvironment = executionEnvironment,
@@ -318,7 +313,7 @@ object ProbeRsCargoBuildRunner {
             flashCapacityBytes = memInfo?.totalFlashBytes?.takeIf { it > 0 },
             ramCapacityBytes = memInfo?.totalRamBytes?.takeIf { it > 0 }
         )
-        return runCargoBuild(project, request, memInfo?.mappedRamRegions.orEmpty())
+        return runCargoBuild(project, request, memInfo?.mappedRamRegions.orEmpty(), configuration.programBinary.isBlank())
     }
 
     @JvmOverloads
@@ -326,6 +321,13 @@ object ProbeRsCargoBuildRunner {
         project: Project,
         request: CargoBuildRequest,
         ramRegions: List<ChipMemoryRegion> = emptyList()
+    ): CargoBuildResult = runCargoBuild(project, request, ramRegions, requireArtifact = true)
+
+    private fun runCargoBuild(
+        project: Project,
+        request: CargoBuildRequest,
+        ramRegions: List<ChipMemoryRegion>,
+        requireArtifact: Boolean
     ): CargoBuildResult {
         if (project.isDisposed) return CargoBuildResult(false, cancelled = true)
 
@@ -356,7 +358,8 @@ object ProbeRsCargoBuildRunner {
             )
         }
 
-        if (workDirPath.isBlank() || !File(workDir, "Cargo.toml").isFile) {
+        val selection = CargoBuildSelection(workDir, ParametersListUtil.parse(request.cargoExtraArgs))
+        if (workDirPath.isBlank() || !workDir.isDirectory || !selection.manifestDir.resolve("Cargo.toml").toFile().isFile) {
             val errDescriptor = DefaultBuildDescriptor(buildId, request.title, workDir.absolutePath, startTime).apply {
                 isActivateToolWindowWhenAdded = true
                 isActivateToolWindowWhenFailed = true
@@ -364,15 +367,15 @@ object ProbeRsCargoBuildRunner {
                     withExecutionEnvironment(request.executionEnvironment)
                 }
             }
-            buildViewManager.onEvent(buildId, StartBuildEvent.builder("检查 Cargo 工程目录...", errDescriptor).build())
+            buildViewManager.onEvent(buildId, StartBuildEvent.builder(message("cmd.build.check"), errDescriptor).build())
             emitOutput(
-                "错误: 未在工程目录 '${workDir.absolutePath}' 下找到 Cargo.toml。\n" +
-                    "请检查运行配置中的「工程目录」设置；若仅需直接烧录预编译 ELF 文件，可在「执行前(B)」中移除 Cargo Build (ChipProbe) 任务。\n",
+                message("cmd.build.manifest.missing", workDir.absolutePath) +
+                    message("cmd.build.manifest.help"),
                 ProcessOutputType.STDERR
             )
             buildViewManager.onEvent(
                 buildId,
-                FinishBuildEvent.builder(buildId, "未找到 Cargo.toml", FailureResultImpl())
+                FinishBuildEvent.builder(buildId, message("cmd.build.no.manifest"), FailureResultImpl())
                     .withTime(System.currentTimeMillis())
                     .build()
             )
@@ -412,7 +415,7 @@ object ProbeRsCargoBuildRunner {
             }
         }
 
-        buildViewManager.onEvent(buildId, StartBuildEvent.builder("正在编译固件...", descriptor).build())
+        buildViewManager.onEvent(buildId, StartBuildEvent.builder(message("cmd.build.start"), descriptor).build())
         stopProcessBridge.startNotify()
 
         return try {
@@ -423,7 +426,7 @@ object ProbeRsCargoBuildRunner {
                 workDir
             )
             if (File(cargoExe).parent == null && !File(cargoExe).isAbsolute) {
-                throw IllegalStateException("未在当前环境变量 PATH 或 ~/.cargo/bin 中找到 'cargo' 可执行文件")
+                throw IllegalStateException(message("cmd.build.no.cargo"))
             }
 
             val args = buildCargoCommandArgs(
@@ -446,8 +449,7 @@ object ProbeRsCargoBuildRunner {
             cmd.withEnvironment("CARGO_TERM_HYPERLINKS", "false")
             cmd.withEnvironment("CLICOLOR_FORCE", "1")
 
-            val displayArgs = args.filterNot { it == "--message-format=json-diagnostic-rendered-ansi" }
-            emitOutput("> ${displayArgs.joinToString(" ")}\n", ProcessOutputType.SYSTEM)
+            emitOutput("> ${ParametersListUtil.join(args)}\n", ProcessOutputType.SYSTEM)
 
             val handler = OSProcessHandler(cmd).apply {
                 setShouldDestroyProcessRecursively(true)
@@ -457,7 +459,7 @@ object ProbeRsCargoBuildRunner {
             val stdoutDecoder = CargoOutputDecoder()
             val stderrDecoder = CargoOutputDecoder()
             val stdoutLineBuf = StringBuilder()
-            val builtExecutable = AtomicReference<String?>(null)
+            val artifacts = CargoArtifactCollector(workDir, args.drop(2), request.effectiveEnv)
 
             fun handleStdoutLine(rawLine: String) {
                 val parsed = parseCargoJsonLine(rawLine)
@@ -467,13 +469,7 @@ object ProbeRsCargoBuildRunner {
                     }
                     return
                 }
-                if (!parsed.artifactExecutable.isNullOrBlank() && parsed.isBinArtifact) {
-                    if (request.cargoBinaryName.isBlank() || parsed.artifactTargetName == request.cargoBinaryName) {
-                        builtExecutable.set(parsed.artifactExecutable)
-                    } else if (builtExecutable.get() == null) {
-                        builtExecutable.set(parsed.artifactExecutable)
-                    }
-                }
+                artifacts.accept(parsed)
                 if (!parsed.renderedMessage.isNullOrEmpty()) {
                     val text = if (parsed.renderedMessage.endsWith('\n')) parsed.renderedMessage else "${parsed.renderedMessage}\n"
                     stdoutDecoder.emit(text, ::emitOutput)
@@ -490,7 +486,7 @@ object ProbeRsCargoBuildRunner {
                         buildId,
                         MessageEvent.builder(headline, kind)
                             .withParentId(buildId)
-                            .withGroup("Cargo Compiler")
+                            .withGroup(message("cmd.build.compiler"))
                             .withDescription(parsed.renderedMessage ?: headline)
                             .withFilePosition(pos)
                             .build()
@@ -542,13 +538,20 @@ object ProbeRsCargoBuildRunner {
             if (cancelled.get()) {
                 buildViewManager.onEvent(
                     buildId,
-                    FinishBuildEvent.builder(buildId, "编译已取消", FailureResultImpl())
+                    FinishBuildEvent.builder(buildId, message("cmd.build.cancelled"), FailureResultImpl())
                         .withTime(System.currentTimeMillis())
                         .build()
                 )
                 CargoBuildResult(false, cancelled = true)
             } else if (exitCode == 0) {
-                val artifact = builtExecutable.get()
+                val artifact = artifacts.firmware()?.path
+                if (requireArtifact && artifact == null) {
+                    val detail = if (artifacts.ambiguous) message("cmd.build.ambiguous") else message("cmd.build.no.artifact")
+                    emitOutput(message("cmd.build.artifact.help", detail), ProcessOutputType.STDERR)
+                    buildViewManager.onEvent(buildId, FinishBuildEvent.builder(buildId, detail, FailureResultImpl())
+                        .withTime(System.currentTimeMillis()).build())
+                    return CargoBuildResult(false)
+                }
                 if (artifact != null) {
                     ElfSizeAnalyzer.analyze(workDir.resolve(artifact), ramRegions)?.let { size ->
                         val summary = size.formatSummary(request.flashCapacityBytes, request.ramCapacityBytes)
@@ -557,7 +560,7 @@ object ProbeRsCargoBuildRunner {
                 }
                 buildViewManager.onEvent(
                     buildId,
-                    FinishBuildEvent.builder(buildId, "编译成功", SuccessResultImpl())
+                    FinishBuildEvent.builder(buildId, message("cmd.build.success"), SuccessResultImpl())
                         .withTime(System.currentTimeMillis())
                         .build()
                 )
@@ -565,7 +568,7 @@ object ProbeRsCargoBuildRunner {
             } else {
                 buildViewManager.onEvent(
                     buildId,
-                    FinishBuildEvent.builder(buildId, "cargo build 失败 (exit=$exitCode)", FailureResultImpl())
+                    FinishBuildEvent.builder(buildId, message("cmd.build.exit", exitCode), FailureResultImpl())
                         .withTime(System.currentTimeMillis())
                         .build()
                 )
@@ -574,10 +577,10 @@ object ProbeRsCargoBuildRunner {
         } catch (t: Throwable) {
             stopProcessBridge.markFinished(-1)
             val msg = t.message ?: t.javaClass.simpleName
-            emitOutput("\n启动 cargo build 失败: $msg\n", ProcessOutputType.STDERR)
+            emitOutput(message("cmd.build.failed", msg), ProcessOutputType.STDERR)
             buildViewManager.onEvent(
                 buildId,
-                FinishBuildEvent.builder(buildId, "启动编译失败", FailureResultImpl(t))
+                FinishBuildEvent.builder(buildId, message("cmd.build.failure.title"), FailureResultImpl(t))
                     .withTime(System.currentTimeMillis())
                     .build()
             )

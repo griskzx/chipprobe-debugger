@@ -374,6 +374,14 @@ object ProbeRsCliService {
         }.orEmpty()
     }
 
+    fun cachedChips(resolvedExecutable: String): List<ProbeChipTarget>? = chipCache[resolvedExecutable]
+
+    /** Match complete built-in variant names, never prefixes or a manufacturer's series name. */
+    fun canonicalChip(input: String, catalog: List<ProbeChipTarget>): String? {
+        val name = input.trim()
+        return if (catalog.isEmpty()) name else catalog.firstOrNull { it.name.equals(name, ignoreCase = true) }?.name
+    }
+
     fun searchChipTargets(query: String, chips: List<ProbeChipTarget>, limit: Int = 300): List<ProbeChipTarget> {
         val needle = query.trim()
         if (needle.isEmpty()) return if (limit > 0) chips.take(limit) else chips

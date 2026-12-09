@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.execution.ExecutionTarget
 import com.intellij.execution.ExecutionTargetListener
 import com.intellij.execution.ExecutionTargetManager
@@ -23,12 +24,12 @@ class ProbeRsBuildProfileExecutionTarget(val profileName: String) : ExecutionTar
 
     override fun getDisplayName(): String = profileName
 
-    override fun getGroupName(): String = "Cargo Build Profiles"
+    override fun getGroupName(): String = message("build.profiles")
 
     override fun getIcon(): Icon? = null
 
     override fun canRun(configuration: RunConfiguration): Boolean =
-        configuration is ProbeRsRunConfiguration
+        configuration is ProbeRsRunConfiguration && configuration.commandCargoProfile().let { it == null || it == profileName }
 
     companion object {
         const val ID_PREFIX = "ChipProbeBuildProfile:"
@@ -41,7 +42,8 @@ class ProbeRsBuildProfileExecutionTargetProvider : ExecutionTargetProvider() {
 
     override fun getTargets(project: Project, configuration: RunConfiguration): List<ExecutionTarget> {
         if (configuration !is ProbeRsRunConfiguration) return emptyList()
-        val activeProfile = configuration.effectiveCargoProfileName()
+        configuration.commandCargoProfile()?.let { return listOf(ProbeRsBuildProfileExecutionTarget(it)) }
+        val activeProfile = configuration.fallbackCargoProfileName()
         val customProfiles = configuration.detectAvailableCustomProfiles()
 
         val orderedNames = LinkedHashSet<String>().apply {
@@ -88,14 +90,24 @@ class ProbeRsProfileRunManagerListener(private val project: Project) : RunManage
     }
 
     private fun syncToolbarTarget(settings: RunnerAndConfigurationSettings?) {
-        val config = settings?.configuration as? ProbeRsRunConfiguration ?: return
-        val profile = config.effectiveCargoProfileName()
+        if (settings?.configuration !is ProbeRsRunConfiguration) return
         ApplicationManager.getApplication().invokeLater {
             if (project.isDisposed) return@invokeLater
-            val desired = ProbeRsBuildProfileExecutionTarget(profile)
+            val desired = targetForSelection(settings, RunManager.getInstance(project).selectedConfiguration)
+                ?: return@invokeLater
             if (ExecutionTargetManager.getActiveTarget(project) != desired) {
                 ExecutionTargetManager.setActiveTarget(project, desired)
             }
+        }
+    }
+
+    companion object {
+        internal fun targetForSelection(
+            scheduled: RunnerAndConfigurationSettings, selected: RunnerAndConfigurationSettings?
+        ): ProbeRsBuildProfileExecutionTarget? {
+            if (scheduled !== selected) return null
+            val config = scheduled.configuration as? ProbeRsRunConfiguration ?: return null
+            return ProbeRsBuildProfileExecutionTarget(config.effectiveCargoProfileName())
         }
     }
 }

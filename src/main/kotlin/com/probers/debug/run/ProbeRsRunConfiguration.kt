@@ -1,9 +1,7 @@
 package com.probers.debug.run
 
-import com.intellij.execution.BeforeRunTaskProvider
 import com.intellij.execution.ExecutionTarget
 import com.intellij.execution.Executor
-import com.intellij.execution.RunManagerEx
 import com.intellij.execution.configuration.EnvironmentVariablesData
 import com.intellij.execution.configurations.CommandLineState
 import com.intellij.execution.configurations.ConfigurationFactory
@@ -22,6 +20,8 @@ import com.intellij.execution.process.ProcessTerminatedListener
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.openapi.options.SettingsEditor
 import com.intellij.openapi.project.Project
+import com.intellij.util.execution.ParametersListUtil
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
@@ -36,12 +36,15 @@ import com.probers.debug.project.CargoEmbeddedDetector
 import org.jdom.Element
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.nio.file.Paths
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.util.ThrowableComputable
+import javax.swing.SwingUtilities
+import com.probers.debug.model.ProbeChipTarget
 
 class ProbeRsConfigurationType : ConfigurationTypeBase(
     ID,
     "ChipProbe (probe-rs)",
-    "独立嵌入式 Rust 可视化调试配置（支持固件烧录、硬件断点、SVD 寄存器位域与 RTT/defmt 实时流）",
+    message("cmd.run.description"),
     ProbeIcons.Mcu
 ) {
     init {
@@ -78,6 +81,7 @@ class ProbeRsRunConfigurationOptions : LocatableRunConfigurationOptions() {
     var cargoReleaseBuild by property(false)
     var cargoProfile by string("")
     var cargoExtraArgs by string("")
+    var cargoCommand by string(null)
     var programBinary by string("")
     var chip by string("")
     var probeSelector by string("")
@@ -107,7 +111,7 @@ class ProbeRsRunConfiguration(
 ) : LocatableConfigurationBase<ProbeRsRunConfigurationOptions>(project, factory, name), TargetAwareRunProfile {
 
     override fun canRunOn(target: ExecutionTarget): Boolean =
-        target is ProbeRsBuildProfileExecutionTarget
+        target is ProbeRsBuildProfileExecutionTarget && target.canRun(this)
 
     var envData: EnvironmentVariablesData = EnvironmentVariablesData.DEFAULT
     var envFilePaths: List<String> = emptyList()
@@ -117,6 +121,14 @@ class ProbeRsRunConfiguration(
 
     override fun readExternal(element: Element) {
         super.readExternal(element)
+        if (options.cargoCommand == null && cargoCommand.isNotEmpty()) cargoCommand = cargoCommand
+        // An explicit IDE task list (including an empty or disabled one) belongs to the user.
+        // Migrate only records that still explicitly requested the old buildBeforeLaunch switch.
+        val method = element.getChild("method")
+        val legacyBuild = element.getChildren("option").any {
+            it.getAttributeValue("name") == "buildBeforeLaunch" && it.getAttributeValue("value") == "true"
+        }
+        if (method != null && (!legacyBuild || method.children.isNotEmpty())) beforeRunTaskMigrated = true
         envData = EnvironmentVariablesData.readExternal(element)
         val filesEl = element.getChild(ENV_FILES_TAG)
         envFilePaths = filesEl?.getChildren(ENV_FILE_ITEM_TAG)
@@ -148,20 +160,6 @@ class ProbeRsRunConfiguration(
     override fun onNewConfigurationCreated() {
         super.onNewConfigurationCreated()
         beforeRunTaskMigrated = true
-        if (chip.isBlank() && cargoBinaryName.isBlank() && programBinary.isBlank()) {
-            val base = workingDirectory.ifBlank { project.basePath.orEmpty() }
-            if (base.isNotBlank()) {
-                val detected = runCatching { CargoEmbeddedDetector.detectProjects(Paths.get(base)) }
-                    .getOrNull()?.firstOrNull()
-                if (detected != null) {
-                    applyDetectedProject(detected)
-                    if (name.isBlank() || name == "Unnamed" || name == "未命名" || name == "probe-rs Debug") {
-                        val bin = cargoBinaryName.ifBlank { detected.name }
-                        name = if (!detected.chip.isNullOrBlank()) "$bin (${detected.chip})" else "${detected.name}: $bin"
-                    }
-                }
-            }
-        }
     }
 
     /**
@@ -171,22 +169,10 @@ class ProbeRsRunConfiguration(
     fun ensureLegacyBeforeRunTaskMigrated(): Boolean {
         if (beforeRunTaskMigrated) return false
         beforeRunTaskMigrated = true
-        if (!buildBeforeLaunch || sessionMode == DebugSessionMode.ATTACH) return false
-        return runCatching {
-            val runManagerEx = RunManagerEx.getInstanceEx(project)
-            val currentTasks = runManagerEx.getBeforeRunTasks(this).toMutableList()
-            val existing = currentTasks.filter { it.providerId == ProbeRsCargoBuildBeforeRunTaskProvider.ID }
-            if (existing.isEmpty()) {
-                val provider = BeforeRunTaskProvider.getProvider(project, ProbeRsCargoBuildBeforeRunTaskProvider.ID)
-                val created = provider?.createTask(this)?.apply { isEnabled = true }
-                if (created != null) {
-                    currentTasks.add(0, created)
-                    runManagerEx.setBeforeRunTasks(this, currentTasks)
-                    return true
-                }
-            }
-            false
-        }.getOrDefault(false)
+        if (!buildBeforeLaunch || sessionMode == DebugSessionMode.ATTACH || programBinary.isNotBlank()) return false
+        if (beforeRunTasks.isNotEmpty()) return false
+        beforeRunTasks = listOf(ProbeRsCargoBuildBeforeRunTask())
+        return true
     }
 
     var sessionMode: DebugSessionMode
@@ -201,6 +187,11 @@ class ProbeRsRunConfiguration(
         get() = options.workingDirectory ?: (project.basePath ?: "")
         set(value) { options.workingDirectory = value }
 
+    fun effectiveWorkingDirectory(): File {
+        val base = project.basePath?.let(::File) ?: File(".")
+        return base.resolve(workingDirectory.trim()).absoluteFile.normalize()
+    }
+
     var buildBeforeLaunch: Boolean
         get() = options.buildBeforeLaunch
         set(value) { options.buildBeforeLaunch = value }
@@ -211,11 +202,11 @@ class ProbeRsRunConfiguration(
 
     var cargoTargetTriple: String
         get() = options.cargoTargetTriple ?: ""
-        set(value) { options.cargoTargetTriple = value }
+        set(value) { options.cargoCommand = null; options.cargoTargetTriple = value }
 
     var cargoBinaryName: String
         get() = options.cargoBinaryName ?: ""
-        set(value) { options.cargoBinaryName = value }
+        set(value) { options.cargoCommand = null; options.cargoBinaryName = value }
 
     var cargoReleaseBuild: Boolean
         get() = options.cargoReleaseBuild || options.cargoProfile == "release"
@@ -239,27 +230,50 @@ class ProbeRsRunConfiguration(
             }
         }
 
-    fun effectiveCargoProfileName(): String {
-        val explicit = cargoProfile.trim()
-        if (explicit.isNotEmpty()) return explicit
-        return if (options.cargoReleaseBuild) "release" else "dev"
+    internal fun commandCargoProfile(): String? {
+        // Persisted commands can be incomplete (e.g. an imported or manually edited configuration).
+        val args = try {
+            FirmwareCargoCommand.arguments(cargoCommand)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        return CargoBuildSelection(File("."), args).explicitProfile
     }
 
+    internal fun fallbackCargoProfileName(): String =
+        cargoProfile.trim().ifEmpty { if (options.cargoReleaseBuild) "release" else "dev" }
+
+    fun effectiveCargoProfileName(): String = commandCargoProfile() ?: fallbackCargoProfileName()
+
     fun setActiveCargoProfile(profileName: String) {
+        if (commandCargoProfile() != null) return
         val normalized = profileName.trim().ifEmpty { "dev" }
         cargoProfile = normalized
         options.cargoReleaseBuild = (normalized == "release")
     }
 
     fun detectAvailableCustomProfiles(): List<String> {
-        val base = workingDirectory.trim().ifBlank { runCatching { project.basePath.orEmpty() }.getOrDefault("") }
-        if (base.isBlank()) return emptyList()
-        return runCatching { CargoEmbeddedDetector.detectCustomProfiles(Paths.get(base)) }.getOrDefault(emptyList())
+        if (programBinary.isNotBlank() && beforeRunTasks.none { it.isEnabled && it.providerId == ProbeRsCargoBuildBeforeRunTaskProvider.ID }) {
+            return emptyList()
+        }
+        return runCatching { CargoEmbeddedDetector.detectCustomProfiles(effectiveWorkingDirectory().toPath()) }.getOrDefault(emptyList())
     }
 
     var cargoExtraArgs: String
         get() = options.cargoExtraArgs ?: ""
-        set(value) { options.cargoExtraArgs = value }
+        set(value) { options.cargoCommand = null; options.cargoExtraArgs = value }
+
+    var cargoCommand: String
+        get() = options.cargoCommand ?: FirmwareCargoCommand.fromLegacy(cargoBinaryName, cargoTargetTriple, cargoExtraArgs)
+        set(value) {
+            val args = FirmwareCargoCommand.arguments(value)
+            val selectors = CargoBuildSelection(File("."), args)
+            // Keep the old fields as projections for sidebar summaries and configurations opened by older versions.
+            options.cargoBinaryName = selectors.bins.singleOrNull().orEmpty()
+            options.cargoTargetTriple = selectors.targets.singleOrNull().orEmpty()
+            options.cargoExtraArgs = ParametersListUtil.join(FirmwareCargoCommand.withoutOptions(args, "--bin", "--target"))
+            options.cargoCommand = value.trim()
+        }
 
     var programBinary: String
         get() = options.programBinary ?: ""
@@ -344,35 +358,41 @@ class ProbeRsRunConfiguration(
     fun applyDetectedProject(detected: EmbeddedCargoProject, selectedBin: String? = null) {
         workingDirectory = detected.projectDir
         chip = detected.chip.orEmpty()
-        cargoTargetTriple = detected.targetTriple.orEmpty()
         val bin = selectedBin ?: detected.defaultBinary ?: detected.binaryTargets.firstOrNull() ?: detected.name
-        cargoBinaryName = bin
+        cargoCommand = FirmwareCargoCommand.discovered(detected.name, bin, detected.targetTriple,
+            detected.binaryRequiredFeatures[bin].orEmpty())
         // Leave explicit programBinary blank so switching --release or Cargo Bin always derives the fresh artifact!
         programBinary = ""
         rttDataFormat = if (detected.usesDefmt) RttDataFormat.DEFMT else RttDataFormat.STRING
         svdFilePath = detected.svdCandidatePath.orEmpty()
     }
 
-    fun resolveEffectiveEnvironment(): Map<String, String> {
+    fun resolveEffectiveEnvironment(): Map<String, String> = resolveEffectiveEnvironment(forCargoBuild = programBinary.isBlank())
+
+    internal fun resolveEffectiveEnvironment(forCargoBuild: Boolean): Map<String, String> {
         val allEnvFiles = buildList {
             addAll(envFilePaths)
             envData.environmentFile?.takeIf { it.isNotBlank() }?.let { add(it) }
         }.distinct()
-        val workDir = workingDirectory.trim().takeIf { it.isNotEmpty() }?.let(::File)
-        val projectDir = runCatching { project.basePath?.let(::File) }.getOrNull()
-        val packageDir = if (workDir != null && cargoBinaryName.isNotBlank()) {
-            runCatching { CargoEmbeddedDetector.findPackageDirectoryForBinary(workDir.toPath(), cargoBinaryName)?.toFile() }
-                .getOrNull() ?: workDir
-        } else {
-            workDir
-        }
+        val workDir = effectiveWorkingDirectory()
+        val projectDir = project.basePath?.let(::File)
+        val cargo = if (forCargoBuild && envData.isPassParentEnvs) {
+            val selection = CargoBuildSelection(workDir, FirmwareCargoCommand.arguments(cargoCommand))
+            val packageDir = selection.selectedPackageDir(cargoBinaryName) ?: selection.manifestDir
+            CargoEmbeddedDetector.environmentForBinary(packageDir, "")
+        } else null
         val globalEnvService = runCatching { project.getService(ChipProbeProjectEnvService::class.java) }.getOrNull()
         val ignoreDotEnv = globalEnvService?.isIgnoringDotEnv() == true
-        val globalOverlay = globalEnvService?.resolveIdeOverlay(projectDir, packageDir).orEmpty()
-        return ProbeRsCliService.resolveProjectEnvironment(
+        val globalOverlay = when {
+            !envData.isPassParentEnvs -> emptyMap()
+            cargo == null -> globalEnvService?.resolvePrebuiltOverlay(workDir).orEmpty()
+            else -> globalEnvService?.resolveIdeOverlay(projectDir, cargo.packageDir.toFile()).orEmpty()
+        }
+        return ProbeRsCliService.mergeConfiguredEnvironment(
+            cargoDefaults = cargo?.defaults.orEmpty(),
             baseDir = workDir,
-            projectDir = projectDir,
-            binaryName = cargoBinaryName,
+            workspaceRoot = cargo?.workspaceRoot?.toFile() ?: projectDir,
+            packageDir = cargo?.packageDir?.toFile() ?: workDir,
             envFilePaths = allEnvFiles,
             userEnvs = envData.envs,
             passParentEnvs = envData.isPassParentEnvs,
@@ -382,37 +402,36 @@ class ProbeRsRunConfiguration(
     }
 
     fun resolveEffectiveBinaryPath(builtExecutableOverride: String? = null): String {
-        if (programBinary.isNotBlank()) return programBinary
-        if (!builtExecutableOverride.isNullOrBlank()) return builtExecutableOverride
-        if (workingDirectory.isNotBlank() && cargoBinaryName.isNotBlank()) {
-            val workPath = runCatching { Paths.get(workingDirectory).toAbsolutePath().normalize() }.getOrNull()
-                ?: return ""
+        val workDir = effectiveWorkingDirectory()
+        if (programBinary.isNotBlank()) return workDir.resolve(programBinary.trim()).normalize().path
+        if (!builtExecutableOverride.isNullOrBlank()) return workDir.resolve(builtExecutableOverride).normalize().path
+        val selection = CargoBuildSelection(workDir, FirmwareCargoCommand.arguments(cargoCommand))
+        val bin = selection.bins.singleOrNull() ?: cargoBinaryName
+        if (bin.isNotBlank()) {
+            val workPath = workDir.toPath()
             val env = resolveEffectiveEnvironment()
-            val customTargetDir = env["CARGO_TARGET_DIR"]?.takeIf { it.isNotBlank() }?.let { raw ->
-                val p = Paths.get(raw)
-                if (p.isAbsolute) p.normalize() else workPath.resolve(p).normalize()
-            }
+            val customTargetDir = (selection.targetDir ?: env["CARGO_TARGET_DIR"])
+                ?.takeIf(String::isNotBlank)?.let { workPath.resolve(it).normalize() }
             val activeProfile = effectiveCargoProfileName()
             val profile = when (activeProfile) {
-                "", "dev", "test", "bench" -> "debug"
+                "", "dev", "test" -> "debug"
+                "bench" -> "release"
                 else -> activeProfile
             }
             val targetDir = customTargetDir
-                ?: runCatching { CargoEmbeddedDetector.resolveTargetDirectory(workPath) }
+                ?: runCatching { CargoEmbeddedDetector.resolveTargetDirectory(selection.manifestDir) }
                     .getOrElse { workPath.resolve("target") }
-            val effectiveTriple = cargoTargetTriple.ifBlank {
-                runCatching {
-                    val pkgDir = CargoEmbeddedDetector.findPackageDirectoryForBinary(workPath, cargoBinaryName) ?: workPath
-                    CargoEmbeddedDetector.detectProjects(pkgDir).firstOrNull()?.targetTriple.orEmpty()
-                }.getOrDefault("")
+            val target = selection.targets.singleOrNull() ?: cargoTargetTriple.ifBlank {
+                selection.expectedTargets(env).singleOrNull().orEmpty()
             }
+            val effectiveTriple = File(target).name.removeSuffix(".json")
             val binFileName = if (File.separatorChar == '\\' &&
-                !cargoBinaryName.endsWith(".exe", true) &&
+                !bin.endsWith(".exe", true) &&
                 effectiveTriple.contains("windows", true)
             ) {
-                "$cargoBinaryName.exe"
+                "$bin.exe"
             } else {
-                cargoBinaryName
+                bin
             }
             return if (effectiveTriple.isNotBlank()) {
                 targetDir.resolve(effectiveTriple).resolve(profile).resolve(binFileName).toString()
@@ -424,11 +443,11 @@ class ProbeRsRunConfiguration(
     }
 
     fun toLaunchSettings(builtExecutableOverride: String? = null): ProbeRsLaunchSettings {
-        val effectiveEnv = resolveEffectiveEnvironment()
+        val effectiveEnv = resolveEffectiveEnvironment(forCargoBuild = programBinary.isBlank() || builtExecutableOverride != null)
         return ProbeRsLaunchSettings(
             mode = sessionMode,
             probeRsExecutable = probeRsExecutable.ifBlank { "probe-rs" },
-            workingDirectory = workingDirectory,
+            workingDirectory = effectiveWorkingDirectory().path,
             buildBeforeLaunch = buildBeforeLaunch,
             cargoTargetTriple = cargoTargetTriple,
             cargoBinaryName = cargoBinaryName,
@@ -451,7 +470,7 @@ class ProbeRsRunConfiguration(
             catchHardfault = catchHardfault,
             catchReset = catchReset,
             coreIndex = coreIndex,
-            svdFilePath = svdFilePath,
+            svdFilePath = svdFilePath.trim().takeIf(String::isNotEmpty)?.let { effectiveWorkingDirectory().resolve(it).normalize().path }.orEmpty(),
             rttEnabled = rttEnabled,
             rttChannels = listOf(
                 RttChannelConfig(
@@ -471,18 +490,41 @@ class ProbeRsRunConfiguration(
 
     override fun checkConfiguration() {
         if (chip.isBlank()) {
-            throw RuntimeConfigurationError("请填写目标芯片型号 (Chip)，例如 STM32G071GB 或 STM32F439ZI")
+            throw RuntimeConfigurationError(message("chip.required"))
         }
-        if (resolveEffectiveBinaryPath().isBlank()) {
-            throw RuntimeConfigurationError("请指定固件 ELF 路径，或填写工程目录与 Cargo Binary 名称")
+        if (programBinary.isBlank() && cargoCommand.isBlank()) {
+            throw RuntimeConfigurationError(message("cargo.command.required"))
         }
+        try {
+            FirmwareCargoCommand.arguments(cargoCommand)
+        } catch (e: IllegalArgumentException) {
+            throw RuntimeConfigurationError(message("cargo.command.invalid"))
+        }
+        val canonical = validatedChip()
+        if (canonical != chip) chip = canonical
+    }
+
+    internal fun validatedChip(env: Map<String, String> = resolveEffectiveEnvironment()): String {
+        if (chip.isBlank()) throw RuntimeConfigurationError(message("chip.required"))
+        val executable = ProbeRsCliService.resolveExecutable(probeRsExecutable, env, envData.isPassParentEnvs, effectiveWorkingDirectory())
+        if (!File(executable).isFile) return chip.trim()
+        val catalog = ProbeRsCliService.cachedChips(executable) ?: if (SwingUtilities.isEventDispatchThread()) {
+            ProgressManager.getInstance().runProcessWithProgressSynchronously(
+                ThrowableComputable<List<ProbeChipTarget>, RuntimeException> { ProbeRsCliService.listChips(executable, env, envData.isPassParentEnvs) },
+                message("chip.loading"), true, project)
+        } else ProbeRsCliService.listChips(executable, env, envData.isPassParentEnvs)
+        return ProbeRsCliService.canonicalChip(chip, catalog)
+            ?: throw RuntimeConfigurationError(message("chip.unsupported", chip))
     }
 
     override fun getState(executor: Executor, environment: ExecutionEnvironment): RunProfileState {
+        ensureLegacyBeforeRunTaskMigrated()
+        ProbeRsCargoBuildBeforeRunTaskProvider.prepareBuildResult(environment)
         return object : CommandLineState(environment) {
             override fun startProcess(): ProcessHandler {
-                val builtExe = environment.getUserData(ProbeRsCargoBuildBeforeRunTaskProvider.BUILT_EXECUTABLE_PATH_KEY)
-                val settings = toLaunchSettings(builtExe)
+                val builtExe = ProbeRsCargoBuildBeforeRunTaskProvider.builtExecutable(environment)
+                val configured = toLaunchSettings(builtExe)
+                val settings = configured.copy(chip = validatedChip(configured.envVars))
                 val workDir = settings.workingDirectory.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isDirectory }
                 val resolvedProbeExe = ProbeRsCliService.resolveExecutable(
                     settings.probeRsExecutable.ifBlank { "probe-rs" },
@@ -492,7 +534,7 @@ class ProbeRsRunConfiguration(
                 )
                 if (File(resolvedProbeExe).parent == null && !File(resolvedProbeExe).isAbsolute) {
                     throw com.intellij.execution.ExecutionException(
-                        "未在当前环境变量 PATH 或 ~/.cargo/bin 中找到可执行文件 '$resolvedProbeExe'"
+                        message("cmd.run.tool.missing", resolvedProbeExe)
                     )
                 }
                 val args = buildRunExecutorCommandArgs(settings.copy(probeRsExecutable = resolvedProbeExe))

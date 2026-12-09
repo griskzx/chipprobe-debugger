@@ -1,0 +1,152 @@
+package com.probers.debug.run
+
+import com.intellij.execution.configurations.RuntimeConfigurationError
+import com.intellij.execution.configuration.EnvironmentVariablesTextFieldWithBrowseButton
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.options.ConfigurationException
+import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.openapi.util.io.FileUtil
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.ui.components.fields.ExpandableTextField
+import com.intellij.ui.components.JBTextField
+import com.intellij.util.execution.ParametersListUtil
+import com.intellij.util.ui.UIUtil
+import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.i18n.ChipProbeLanguage
+import com.probers.debug.i18n.ChipProbeLanguageSettings
+import com.probers.debug.model.ProbeChipTarget
+import com.probers.debug.model.WireProtocol
+import com.probers.debug.ui.ProbeRsEraseAndDumpDialog
+import org.jdom.Element
+import java.io.File
+import javax.swing.JLabel
+import javax.swing.JTextField
+
+class ProbeRsCargoPreviewTest : BasePlatformTestCase() {
+    private val factory get() = ProbeRsConfigurationFactory(ProbeRsConfigurationType())
+
+    fun testEnvironmentPlaceholderUsesPluginLanguageAfterEnvFileChooserInstallation() {
+        val languages = ApplicationManager.getApplication().getService(ChipProbeLanguageSettings::class.java)
+        val original = languages.language
+        val config = ProbeRsRunConfiguration(project, factory, "environment")
+        try {
+            for ((language, expected) in mapOf(ChipProbeLanguage.ENGLISH to "Environment variables or .env files",
+                ChipProbeLanguage.SIMPLIFIED_CHINESE to "环境变量或 .env 文件")) {
+                languages.select(language)
+                val editor = ProbeRsSettingsEditor(project)
+                Disposer.register(testRootDisposable, editor)
+                val browse = UIUtil.uiTraverser(editor.component)
+                    .filter(EnvironmentVariablesTextFieldWithBrowseButton::class.java).toList().single()
+                editor.resetCargoFieldsFrom(config)
+                assertEquals(expected, (browse.textField as JBTextField).emptyText.text)
+            }
+        } finally {
+            languages.select(original)
+        }
+    }
+
+    fun testEditorMigratesLegacyConfigurationAndKeepsExplicitProfile() {
+        val config = ProbeRsRunConfiguration(project, factory, "board")
+        val old = Element("configuration")
+        for ((name, value) in mapOf("cargoBinaryName" to "board", "cargoTargetTriple" to "thumbv6m-none-eabi",
+            "cargoExtraArgs" to "--features trace", "chip" to "STM32F439ZI", "cargoProfile" to "small")) {
+            old.addContent(Element("option").setAttribute("name", name).setAttribute("value", value))
+        }
+        config.readExternal(old)
+        assertEquals(listOf("build", "--bin", "board", "--target", "thumbv6m-none-eabi", "--features", "trace"),
+            ParametersListUtil.parse(config.cargoCommand))
+        val editor = ProbeRsSettingsEditor(project)
+        Disposer.register(testRootDisposable, editor)
+        val tree = UIUtil.uiTraverser(editor.component)
+        editor.resetCargoFieldsFrom(config)
+        val field = tree.filter(ExpandableTextField::class.java).toList().single { it.name == "chipprobe.cargo.command" }
+        assertEquals(config.cargoCommand, field.text)
+        field.text = "cargo build -p alternate --bin next --features \"trace logs\" --profile production"
+        assertTrue(tree.filter(JLabel::class.java).any { it.text.orEmpty().contains("production") })
+        editor.applyTo(config)
+        assertEquals("next", config.cargoBinaryName)
+        val saved = Element("configuration")
+        config.writeExternal(saved)
+        val copy = ProbeRsRunConfiguration(project, factory, "copy").apply { readExternal(saved) }
+        assertEquals(config.cargoCommand, copy.cargoCommand)
+        assertEquals(listOf("-p", "alternate", "--bin", "next", "--features", "trace logs", "--profile", "production"),
+            FirmwareCargoCommand.arguments(copy.cargoCommand))
+        copy.programBinary = "custom.elf"
+        copy.cargoCommand = ""
+        assertEquals("", copy.cargoBinaryName)
+        assertEquals("", copy.cargoExtraArgs)
+    }
+
+    fun testCatalogChecksExactChipAndRejectsUnlistedChipInRunConfiguration() {
+        val binDir = FileUtil.createTempDirectory("catalog", null, true)
+        val windows = File.separatorChar == '\\'
+        val exe = binDir.resolve(if (windows) "probe-test.cmd" else "probe-test")
+        val lines = listOf("Available chips:", "STM32F4", "    Variants:", "        STM32F439ZI")
+        exe.writeText(if (windows) "@echo off\r\n" + lines.joinToString("\r\n") { "echo($it" }
+            else "#!/bin/sh\nprintf '%s\\n' " + lines.joinToString(" ") { "'$it'" } + "\n")
+        exe.setExecutable(true)
+        val catalog = ProbeRsCliService.listChips(exe.absolutePath)
+        assertEquals(listOf(ProbeChipTarget("STM32F439ZI", "STM32F4")), catalog)
+        val config = ProbeRsRunConfiguration(project, factory, "chip").apply {
+            programBinary = "test.elf"
+            workingDirectory = binDir.absolutePath
+            probeRsExecutable = exe.absolutePath
+            chip = "stm32f439zi"
+        }
+        config.checkConfiguration()
+        assertEquals("STM32F439ZI", config.chip)
+        for (bad in listOf("STM32F4", "STM32F439", "unknown")) {
+            config.chip = bad
+            assertInstanceOf(runCatching { config.checkConfiguration() }.exceptionOrNull(), RuntimeConfigurationError::class.java)
+        }
+
+        val editor = ProbeRsSettingsEditor(project)
+        Disposer.register(testRootDisposable, editor)
+        val tree = UIUtil.uiTraverser(editor.component)
+        editor.resetFrom(config)
+        val input = tree.filter(JTextField::class.java).toList().single { it.text == "unknown" }
+        PlatformTestUtil.waitWithEventsDispatching("invalid chip is not indicated", {
+            tree.filter(JLabel::class.java).any { it.isVisible && it.text.orEmpty().contains("unknown") }
+        }, 10)
+        assertInstanceOf(runCatching { editor.applyTo(config) }.exceptionOrNull(), ConfigurationException::class.java)
+        input.text = "stm32f439zi"
+        editor.applyTo(config)
+        assertEquals("STM32F439ZI", config.chip)
+
+        val dialog = ProbeRsEraseAndDumpDialog(project, "invalid-target", null, WireProtocol.SWD, 4000, false,
+            exe.absolutePath, emptyMap(), true, binDir)
+        try {
+            val validate = dialog.javaClass.getDeclaredMethod("doValidate").apply { isAccessible = true }
+            PlatformTestUtil.waitWithEventsDispatching("unknown chip accepted in erase/readback dialog", {
+                (validate.invoke(dialog) as? ValidationInfo)?.message?.contains("invalid-target") == true
+            }, 10)
+            dialog.javaClass.getDeclaredMethod("doOKAction").apply { isAccessible = true }.invoke(dialog)
+            assertNull(dialog.selectedActionResult)
+        } finally {
+            Disposer.dispose(dialog.disposable)
+        }
+
+        config.probeRsExecutable = binDir.resolve("uninstalled-probe").absolutePath
+        config.chip = "not-in-other-catalog"
+        config.checkConfiguration()
+        assertNull(ProbeRsCliService.cachedChips(config.probeRsExecutable))
+        config.probeRsExecutable = exe.absolutePath
+        assertInstanceOf(runCatching { config.checkConfiguration() }.exceptionOrNull(), RuntimeConfigurationError::class.java)
+    }
+
+    fun testInjectedOutputFormatAndExplicitProfileDriveTheActualProcessArguments() {
+        val workDir = FileUtil.createTempDirectory("cargo-command", null, true)
+        val cmd = "cargo build --package fw --bin main --target thumbv7em-none-eabi --release " +
+            "--message-format short --message-format=human --features log --no-default-features"
+        val arguments = ProbeRsCargoBuildRunner.buildCargoCommandArgs(workDir, "cargo", "", "", false,
+            ParametersListUtil.join(FirmwareCargoCommand.arguments(cmd)), true, "small")
+        assertEquals(listOf("cargo", "build", "--message-format=json-diagnostic-rendered-ansi", "--package", "fw",
+            "--bin", "main", "--target", "thumbv7em-none-eabi", "--release", "--features", "log",
+            "--no-default-features"), arguments)
+        val config = ProbeRsRunConfiguration(project, factory, "invalid").apply { chip = "STM32F439ZI" }
+        config.getOptions().cargoCommand = "cargo clean"
+        assertInstanceOf(runCatching { config.checkConfiguration() }.exceptionOrNull(), RuntimeConfigurationError::class.java)
+    }
+}

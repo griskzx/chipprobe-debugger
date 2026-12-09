@@ -1,5 +1,6 @@
 package com.probers.debug.ui
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
@@ -26,9 +27,11 @@ import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.probers.debug.cli.ProbeRsHardwareOps
+import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.cli.ProbeRsToolchainManager
 import com.probers.debug.model.ChipMemoryRegion
 import com.probers.debug.model.ChipTargetMemoryInfo
+import com.probers.debug.model.ProbeChipTarget
 import com.probers.debug.model.ProbeTargetSniffResult
 import com.probers.debug.model.WireProtocol
 import java.awt.BorderLayout
@@ -49,7 +52,7 @@ object ProbeRsHardwareDialogs {
 
     internal fun readbackFields(start: JComponent, size: JComponent, format: JComponent, path: JComponent): JPanel =
         JPanel(GridBagLayout()).apply {
-            val rows = listOf("起始地址:" to start, "读取长度:" to size, "导出格式:" to format, "保存文件路径:" to path)
+            val rows = listOf(message("hw.start") to start, message("hw.length") to size, message("hw.format") to format, message("hw.output") to path)
             for ((row, entry) in rows.withIndex()) {
                 val (name, field) = entry
                 val c = GridBagConstraints().apply {
@@ -77,7 +80,7 @@ object ProbeRsHardwareDialogs {
         var result: ProbeRsToolchainManager.InstalledToolchainStatus? = null
         var failure: Throwable? = null
 
-        ProgressManager.getInstance().run(object : Task.Modal(project, "下载并安装 probe-rs 工具链", true) {
+        ProgressManager.getInstance().run(object : Task.Modal(project, message("hw.install"), true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = false
                 try {
@@ -95,18 +98,18 @@ object ProbeRsHardwareDialogs {
             if (err != null) {
                 Messages.showErrorDialog(
                     project,
-                    "自动下载安装 probe-rs 失败：\n${err.message ?: err.javaClass.simpleName}\n\n" +
-                        "提示：请检查网络连接或 IDE HTTP 代理设置，也可在终端运行 cargo install probe-rs-tools 后选择自定义路径。",
-                    "下载 probe-rs 失败"
+                    message("hw.install.error", err.message ?: err.javaClass.simpleName) +
+                        message("hw.install.help"),
+                    message("hw.install.error.title")
                 )
             } else if (ok != null) {
                 onInstalled(ok)
                 Messages.showInfoMessage(
                     project,
-                    "已成功将官方 probe-rs 安装到 IDE 受管目录：\n" +
-                        "版本：${ok.versionText ?: "已就绪"}\n" +
-                        "路径：${ok.resolvedPath}",
-                    "probe-rs 安装完成"
+                    message("hw.install.ok") +
+                        message("hw.version", ok.versionText ?: message("tool.ready")) +
+                        message("hw.path", ok.resolvedPath),
+                    message("hw.install.done")
                 )
             }
         }, ModalityState.any())
@@ -129,10 +132,10 @@ object ProbeRsHardwareDialogs {
         workDir: File?
     ) {
         var sniffResult: ProbeTargetSniffResult? = null
-        ProgressManager.getInstance().run(object : Task.Modal(project, "正在嗅探调试探针与目标 MCU 连接...", true) {
+        ProgressManager.getInstance().run(object : Task.Modal(project, message("hw.detect"), true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
-                indicator.text = "正在扫描 USB 调试探针与 ${protocol.displayName} 总线..."
+                indicator.text = message("hw.scan", protocol.displayName)
                 sniffResult = ProbeRsHardwareOps.sniffTargetConnection(
                     chipName = chipName,
                     probeSelector = probeSelector,
@@ -158,8 +161,8 @@ class ProbeRsSniffResultDialog(
 ) : DialogWrapper(project, true) {
 
     init {
-        title = "MCU 硬件连接嗅探诊断报告"
-        setOKButtonText("关闭")
+        title = message("hw.report")
+        setOKButtonText(message("hw.close"))
         init()
     }
 
@@ -182,7 +185,7 @@ class ProbeRsSniffResultDialog(
             foreground = headlineColor
         }
 
-        val probeLine = JBLabel("调试探针: ${result.selectedProbeLabel} (在线探针数: ${result.connectedProbes.size})")
+        val probeLine = JBLabel(message("hw.connected.probes", result.selectedProbeLabel, result.connectedProbes.size))
 
         val detailsText = buildString {
             if (result.detectedDetails.isNotEmpty()) {
@@ -209,9 +212,9 @@ class ProbeRsSniffResultDialog(
             .addComponent(headline)
             .addVerticalGap(4)
             .addComponent(probeLine)
-            .addComponent(TitledSeparator("诊断结果与硬件建议"))
+            .addComponent(TitledSeparator(message("hw.results")))
             .addComponent(JBScrollPane(adviceArea).apply { preferredSize = Dimension(JBUI.scale(540), JBUI.scale(130)) })
-            .addComponent(TitledSeparator("probe-rs 原始总线探测日志"))
+            .addComponent(TitledSeparator(message("hw.raw")))
             .panel
 
         return JPanel(BorderLayout(0, 6)).apply {
@@ -254,33 +257,34 @@ class ProbeRsEraseAndDumpDialog(
         private set
 
     private val chipField = JBTextField(initialChip, 22).apply {
-        emptyText.text = "例如 STM32G070CB 或 STM32F439ZI"
+        emptyText.text = message("hw.chip.example")
     }
-    private val detectLayoutButton = JButton("读取 Flash 布局", AllIcons.Actions.Refresh)
-    private val memoryMapLabel = JBLabel("正在查询芯片 Flash 扇区布局...").apply {
+    @Volatile private var supportedChips: List<ProbeChipTarget>? = null
+    private val detectLayoutButton = JButton(message("hw.layout"), AllIcons.Actions.Refresh)
+    private val memoryMapLabel = JBLabel(message("hw.query.layout")).apply {
         foreground = UIUtil.getContextHelpForeground()
     }
 
     private val tabs = JBTabbedPane()
 
     // Erase tab controls
-    private val fullEraseRadio = JBRadioButton("全片擦除 (Full Chip Erase — 擦除全部非易失性 Flash)", true)
-    private val firstHalfRadio = JBRadioButton("前半区擦除 (前 50% 主 Flash，自动保留其余区域)")
-    private val secondHalfRadio = JBRadioButton("后半区擦除 (后 50% 主 Flash，自动保留其余区域)")
-    private val customRangeRadio = JBRadioButton("指定地址区间擦除 (按起始地址 + 长度精准擦除，保留跨扇区未触及字节)")
+    private val fullEraseRadio = JBRadioButton(message("hw.full"), true)
+    private val firstHalfRadio = JBRadioButton(message("hw.first"))
+    private val secondHalfRadio = JBRadioButton(message("hw.second"))
+    private val customRangeRadio = JBRadioButton(message("hw.range"))
 
     private val nvmRegionComboModel = DefaultComboBoxModel<String>()
     private val nvmRegionCombo = ComboBox(nvmRegionComboModel)
     private val customStartField = JBTextField("0x08000000", 14).apply {
-        emptyText.text = "如 0x08008000"
+        emptyText.text = message("hw.start.example")
     }
     private val customSizeField = JBTextField("64KiB", 12).apply {
-        emptyText.text = "如 64KiB 或 0x10000"
+        emptyText.text = message("hw.size.example")
     }
 
-    private val connectUnderResetCheck = JBCheckBox("Connect under Reset (NRST 硬件复位连接)", initialConnectUnderReset)
-    private val verifyEraseCheck = JBCheckBox("区间擦除后回读校验 (Verify 0xFF)", false)
-    private val allowEraseAllCheck = JBCheckBox("允许擦除受保护区域 (--allow-erase-all，含锁定位/密钥区，慎用)", false)
+    private val connectUnderResetCheck = JBCheckBox(message("hw.under.reset"), initialConnectUnderReset)
+    private val verifyEraseCheck = JBCheckBox(message("hw.verify"), false)
+    private val allowEraseAllCheck = JBCheckBox(message("hw.unprotect"), false)
 
     // Readback / Dump tab controls
     private val dumpStartField = JBTextField("0x08000000", 14)
@@ -290,7 +294,7 @@ class ProbeRsEraseAndDumpDialog(
         addBrowseFolderListener(
             project,
             FileChooserDescriptorFactory.singleFile()
-                .withTitle("选择固件回读导出保存路径 (.bin / .hex)")
+                .withTitle(message("hw.output.choose"))
         )
         val defaultDir = workDir?.absolutePath ?: project.basePath.orEmpty()
         val defaultName = if (initialChip.isNotBlank()) "${initialChip.lowercase()}-dump.bin" else "firmware-dump.bin"
@@ -303,9 +307,9 @@ class ProbeRsEraseAndDumpDialog(
     private var currentNvmRegions: List<ChipMemoryRegion> = emptyList()
 
     init {
-        title = "Flash 擦除与固件回读管理"
-        setOKButtonText("执行操作")
-        setCancelButtonText("取消")
+        title = message("hw.title")
+        setOKButtonText(message("hw.execute"))
+        setCancelButtonText(message("hw.cancel"))
 
         val group = ButtonGroup()
         group.add(fullEraseRadio)
@@ -336,6 +340,10 @@ class ProbeRsEraseAndDumpDialog(
 
         init()
         updateEraseFieldEnablement()
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val executable = ProbeRsCliService.resolveExecutable(probeRsExecutable, customEnv, passParentEnvs, workDir)
+            supportedChips = ProbeRsCliService.listChips(executable, customEnv, passParentEnvs)
+        }
         reloadChipMemoryLayoutAsync()
     }
 
@@ -350,10 +358,10 @@ class ProbeRsEraseAndDumpDialog(
     private fun reloadChipMemoryLayoutAsync() {
         val chip = chipField.text.trim()
         if (chip.isEmpty()) {
-            memoryMapLabel.text = "请先填写目标芯片型号以查询 Flash 地址映射"
+            memoryMapLabel.text = message("hw.chip.prompt")
             return
         }
-        memoryMapLabel.text = "正在查询 $chip 的 Flash 存储器映射..."
+        memoryMapLabel.text = message("hw.chip.loading", chip)
         detectLayoutButton.isEnabled = false
         Thread({
             val info = ProbeRsHardwareOps.getChipMemoryInfo(
@@ -373,19 +381,19 @@ class ProbeRsEraseAndDumpDialog(
                 if (info != null && info.nvmRegions.isNotEmpty()) {
                     val primary = info.programFlashExtents.first()
                     val map = info.programFlashExtents.joinToString { it.formattedRange }
-                    memoryMapLabel.text = "主 Flash: $map | RAM: ${ProbeRsHardwareOps.formatByteSize(info.totalRamBytes)}"
+                    memoryMapLabel.text = message("hw.chip.map", map, ProbeRsHardwareOps.formatByteSize(info.totalRamBytes))
                     memoryMapLabel.toolTipText = memoryMapLabel.text
                     info.nvmRegions.forEachIndexed { i, reg ->
                         val bank = info.programFlashExtents.any { reg.startAddress >= it.startAddress && reg.endAddress <= it.endAddress }
                         nvmRegionComboModel.addElement("${if (bank) "Flash" else "NVM"} #${i + 1}: ${reg.formattedRange}")
                     }
-                    firstHalfRadio.text = "前半区擦除: ${info.flashHalf(false).joinToString { it.formattedRange }}"
-                    secondHalfRadio.text = "后半区擦除: ${info.flashHalf(true).joinToString { it.formattedRange }}"
+                    firstHalfRadio.text = message("hw.first.range", info.flashHalf(false).joinToString { it.formattedRange })
+                    secondHalfRadio.text = message("hw.second.range", info.flashHalf(true).joinToString { it.formattedRange })
                     nvmRegionCombo.selectedIndex = info.nvmRegions.indexOfFirst { it.startAddress == primary.startAddress }
                     dumpStartField.text = "0x%08X".format(primary.startAddress)
                     dumpSizeField.text = primary.sizeBytes.toString()
                 } else {
-                    memoryMapLabel.text = "未能从 probe-rs 查询到 '$chip' 的预设 Flash 区间（仍可执行全片擦除或手动输入地址区间）"
+                    memoryMapLabel.text = message("hw.no.layout", chip)
                 }
                 updateEraseFieldEnablement()
             }, ModalityState.any())
@@ -397,52 +405,52 @@ class ProbeRsEraseAndDumpDialog(
             add(chipField, BorderLayout.CENTER)
             add(detectLayoutButton, BorderLayout.EAST)
         }
-        val probeSummary = probeSelector?.takeIf { it.isNotBlank() } ?: "自动选择在线探针"
+        val probeSummary = probeSelector?.takeIf { it.isNotBlank() } ?: message("hw.auto.probe")
         val headerPanel = FormBuilder.createFormBuilder()
-            .addLabeledComponent("目标芯片 (Chip):", chipRow)
-            .addLabeledComponent("探针与总线:", JBLabel("$probeSummary | ${protocol.displayName} @ ${speedKhz} kHz"))
-            .addLabeledComponent("存储器映射:", memoryMapLabel)
+            .addLabeledComponent(message("hw.target"), chipRow)
+            .addLabeledComponent(message("hw.bus"), JBLabel("$probeSummary | ${protocol.displayName} @ ${speedKhz} kHz"))
+            .addLabeledComponent(message("hw.map"), memoryMapLabel)
             .addComponent(connectUnderResetCheck)
             .panel
 
         val rangeInputsRow = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
             border = JBUI.Borders.emptyLeft(20)
-            add(JBLabel("起始地址:"))
+            add(JBLabel(message("hw.start")))
             add(customStartField)
-            add(JBLabel("擦除长度:"))
+            add(JBLabel(message("hw.erase.length")))
             add(customSizeField)
         }
         val regionPresetRow = JPanel(BorderLayout(6, 0)).apply {
             border = JBUI.Borders.empty(0, 20, 0, 0)
-            add(JBLabel("快速选择 NVM 分区:"), BorderLayout.WEST)
+            add(JBLabel(message("hw.region")), BorderLayout.WEST)
             add(nvmRegionCombo, BorderLayout.CENTER)
         }
 
         val erasePanel = FormBuilder.createFormBuilder()
-            .addComponent(TitledSeparator("选择擦除范围"))
+            .addComponent(TitledSeparator(message("hw.scope")))
             .addComponent(fullEraseRadio)
             .addComponent(firstHalfRadio)
             .addComponent(secondHalfRadio)
             .addComponent(customRangeRadio)
             .addComponent(regionPresetRow)
             .addComponent(rangeInputsRow)
-            .addComponent(TitledSeparator("高级保护与校验选项"))
+            .addComponent(TitledSeparator(message("hw.protection")))
             .addComponent(verifyEraseCheck)
             .addComponent(allowEraseAllCheck)
             .panel.apply { border = JBUI.Borders.empty(8) }
 
         val dumpPanel = FormBuilder.createFormBuilder()
-            .addComponent(TitledSeparator("片上 Flash 数据回读备份 (不修改芯片内容)"))
+            .addComponent(TitledSeparator(message("hw.backup")))
             .addComponent(ProbeRsHardwareDialogs.readbackFields(dumpStartField, dumpSizeField, dumpFormatCombo, dumpOutputField))
             .addComponent(
-                JBLabel("支持原始二进制和 Intel HEX 格式。").apply {
+                JBLabel(message("hw.formats")).apply {
                     foreground = UIUtil.getContextHelpForeground()
                 }
             )
             .panel.apply { border = JBUI.Borders.empty(8) }
 
-        tabs.addTab("Flash 擦除", AllIcons.Actions.GC, erasePanel)
-        tabs.addTab("Flash 回读导出", AllIcons.Actions.MenuSaveall, dumpPanel)
+        tabs.addTab(message("hw.erase.tab"), AllIcons.Actions.GC, erasePanel)
+        tabs.addTab(message("hw.read.tab"), AllIcons.Actions.MenuSaveall, dumpPanel)
 
         return JPanel(BorderLayout(0, 8)).apply {
             border = JBUI.Borders.empty(4)
@@ -455,41 +463,50 @@ class ProbeRsEraseAndDumpDialog(
     override fun doValidate(): ValidationInfo? {
         val chip = chipField.text.trim()
         if (chip.isEmpty()) {
-            return ValidationInfo("请填写目标芯片型号", chipField)
+            return ValidationInfo(message("hw.enter.chip"), chipField)
         }
+        val catalog = supportedChips
+            ?: return ValidationInfo(message("chip.loading"), chipField)
+        if (ProbeRsCliService.canonicalChip(chip, catalog) == null)
+            return ValidationInfo(message("chip.unsupported", chip), chipField)
         if (tabs.selectedIndex == 0) {
             if ((firstHalfRadio.isSelected || secondHalfRadio.isSelected) &&
                 (currentMemoryInfo?.primaryFlashRegion == null || layoutChip != chip)) {
-                return ValidationInfo("尚未获取到该芯片的主 Flash 大小，请先点击「读取 Flash 布局」或改用「指定地址区间擦除」")
+                return ValidationInfo(message("hw.read.layout.first"))
             }
             if (customRangeRadio.isSelected) {
                 val start = ProbeRsHardwareOps.parseHexOrSizeNumber(customStartField.text)
-                    ?: return ValidationInfo("请输入有效的起始地址，如 0x08008000", customStartField)
-                if (start < 0) return ValidationInfo("起始地址不能为负数", customStartField)
+                    ?: return ValidationInfo(message("hw.invalid.erase.start"), customStartField)
+                if (start < 0) return ValidationInfo(message("hw.negative.start"), customStartField)
                 val size = ProbeRsHardwareOps.parseHexOrSizeNumber(customSizeField.text)
-                    ?: return ValidationInfo("请输入有效的擦除长度，如 64KiB、32K 或 0x10000", customSizeField)
+                    ?: return ValidationInfo(message("hw.invalid.erase.length"), customSizeField)
                 if (size !in 1L..(64L * 1024L * 1024L)) {
-                    return ValidationInfo("擦除长度必须在 1 B ~ 64 MiB 之间", customSizeField)
+                    return ValidationInfo(message("hw.erase.bounds"), customSizeField)
                 }
             }
         } else {
             val start = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpStartField.text)
-                ?: return ValidationInfo("请输入有效的起始地址，如 0x08000000", dumpStartField)
-            if (start < 0) return ValidationInfo("起始地址不能为负数", dumpStartField)
+                ?: return ValidationInfo(message("hw.invalid.read.start"), dumpStartField)
+            if (start < 0) return ValidationInfo(message("hw.negative.start"), dumpStartField)
             val size = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpSizeField.text)
-                ?: return ValidationInfo("请输入有效的读取长度，如 128KiB 或 0x20000", dumpSizeField)
+                ?: return ValidationInfo(message("hw.invalid.read.length"), dumpSizeField)
             if (size !in 1L..(64L * 1024L * 1024L)) {
-                return ValidationInfo("回读长度必须在 1 B ~ 64 MiB 之间", dumpSizeField)
+                return ValidationInfo(message("hw.read.bounds"), dumpSizeField)
             }
             if (dumpOutputField.text.trim().isEmpty()) {
-                return ValidationInfo("请选择导出文件保存路径", dumpOutputField)
+                return ValidationInfo(message("hw.choose.output"), dumpOutputField)
             }
         }
         return null
     }
 
     override fun doOKAction() {
-        val chip = chipField.text.trim()
+        doValidate()?.let {
+            setErrorText(it.message, it.component)
+            startTrackingValidation()
+            return
+        }
+        val chip = ProbeRsCliService.canonicalChip(chipField.text, supportedChips.orEmpty()) ?: return
         try {
             if (tabs.selectedIndex == 0) {
                 val kind = when {
@@ -500,11 +517,11 @@ class ProbeRsEraseAndDumpDialog(
                 }
                 val confirmMsg = when (kind) {
                     ProbeRsHardwareOps.StandaloneEraseKind.FULL_CHIP ->
-                        "确定要全片擦除目标芯片 $chip 的全部 Flash 存储器吗？此操作不可恢复。"
+                        message("hw.confirm.full", chip)
                     else ->
-                        "确定要对目标芯片 $chip 执行「${kind.displayName}」吗？"
+                        message("hw.confirm.range", chip, kind.displayName)
                 }
-                val ok = Messages.showYesNoDialog(project, confirmMsg, "确认执行 Flash 擦除", Messages.getWarningIcon())
+                val ok = Messages.showYesNoDialog(project, confirmMsg, message("hw.confirm.title"), Messages.getWarningIcon())
                 if (ok != Messages.YES) return
 
                 val plan = ProbeRsHardwareOps.createStandaloneErasePlan(
@@ -544,14 +561,14 @@ class ProbeRsEraseAndDumpDialog(
                     connectUnderReset = connectUnderResetCheck.isSelected
                 )
                 selectedActionResult = DialogActionResult.Readback(
-                    title = "Readback: $chip -> ${outFile.name}",
+                    title = message("hw.readback.title", chip, outFile.name),
                     commandArgs = args,
                     outputFile = outFile
                 )
             }
             super.doOKAction()
         } catch (t: Throwable) {
-            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "操作参数错误")
+            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, message("hw.invalid"))
         }
     }
 }
