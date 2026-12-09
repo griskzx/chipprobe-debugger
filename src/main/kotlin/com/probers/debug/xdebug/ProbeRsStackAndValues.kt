@@ -1,5 +1,6 @@
 package com.probers.debug.xdebug
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -38,7 +39,7 @@ class ProbeRsSuspendContext(
     private val activeStack: ProbeRsExecutionStack?
 
     init {
-        val effectiveThreads = threads.ifEmpty { listOf(DapThread(activeThreadId, "Core $activeThreadId")) }
+        val effectiveThreads = threads.ifEmpty { listOf(DapThread(activeThreadId, message("debug.core", activeThreadId))) }
         stacks = effectiveThreads.map { thread ->
             val preloaded = if (thread.id == activeThreadId) preloadedTopTrace else null
             ProbeRsExecutionStack(dapClient, thread, preloaded, workspace)
@@ -84,7 +85,7 @@ class ProbeRsExecutionStack(
         dapClient.stackTracePage(thread.id, startFrame = firstFrameIndex, levels = count)
             .whenCompleteAsync { res, err ->
                 if (err != null || res == null) {
-                    container.errorOccurred(err?.message ?: "读取调用栈失败")
+                    container.errorOccurred(err?.message ?: message("stack.read.failed"))
                 } else {
                     val isLast = isLastPage(firstFrameIndex, res.stackFrames.size, res.totalFrames, pageSize)
                     val mapped = res.stackFrames.map { ProbeRsStackFrame(dapClient, thread.id, it, workspace) }
@@ -151,7 +152,7 @@ class ProbeRsStackFrame(
     override fun computeChildren(node: XCompositeNode) {
         dapClient.scopes(dapFrame.id).whenComplete { scopes, err ->
             if (err != null) {
-                node.setErrorMessage(err.message ?: "读取变量作用域失败")
+                node.setErrorMessage(err.message ?: message("stack.scope.failed"))
                 return@whenComplete
             }
             if (scopes.isEmpty()) {
@@ -212,7 +213,7 @@ class ProbeRsScopeValueGroup(
     override fun computeChildren(node: XCompositeNode) {
         dapClient.variables(scope.variablesReference).whenComplete { vars, err ->
             if (err != null) {
-                node.setErrorMessage(err.message ?: "无法展开 ${scope.name}")
+                node.setErrorMessage(err.message ?: message("stack.expand.failed", scope.name))
                 return@whenComplete
             }
             val list = XValueChildrenList()
@@ -254,7 +255,7 @@ class ProbeRsNamedValue(
         }
         dapClient.variables(variable.variablesReference).whenComplete { children, err ->
             if (err != null) {
-                node.setErrorMessage(err.message ?: "读取子字段失败")
+                node.setErrorMessage(err.message ?: message("stack.children.failed"))
                 return@whenComplete
             }
             val list = XValueChildrenList()
@@ -277,7 +278,7 @@ class ProbeRsNamedValue(
                     .whenComplete { _, err ->
                         ApplicationManager.getApplication().invokeLater {
                             if (err != null) {
-                                callback.errorOccurred(err.cause?.message ?: err.message ?: "修改变量值失败")
+                                callback.errorOccurred(err.cause?.message ?: err.message ?: message("stack.set.failed"))
                             } else {
                                 callback.valueModified()
                             }
@@ -300,12 +301,12 @@ class ProbeRsDebuggerEvaluator(
     ) {
         val trimmed = expression.trim()
         if (trimmed.isEmpty()) {
-            callback.errorOccurred("表达式为空")
+            callback.errorOccurred(message("stack.empty.expression"))
             return
         }
         dapClient.evaluate(trimmed, frameId, context = "watch").whenComplete { res, err ->
             if (err != null) {
-                callback.errorOccurred(err.cause?.message ?: err.message ?: "表达式求值失败")
+                callback.errorOccurred(err.cause?.message ?: err.message ?: message("stack.eval.failed"))
             } else {
                 val syntheticVar = DapVariable(
                     name = trimmed,

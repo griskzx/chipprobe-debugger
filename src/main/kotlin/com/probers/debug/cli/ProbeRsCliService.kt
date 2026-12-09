@@ -1,6 +1,7 @@
 package com.probers.debug.cli
 
 import com.intellij.util.EnvironmentUtil
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.model.ProbeChipTarget
 import com.probers.debug.model.ProbeInfo
 import com.probers.debug.project.CargoEmbeddedDetector
@@ -277,7 +278,7 @@ object ProbeRsCliService {
             timeoutSeconds = timeoutSeconds,
             passParentEnvs = passParentEnvs
         )
-        val error = if (result.isSuccess) null else result.combinedOutput.ifBlank { "Exit code ${result.exitCode}" }
+        val error = if (result.isSuccess) null else result.combinedOutput.ifBlank { message("cmd.cli.exit", result.exitCode) }
         return ProbeScanResult(parseProbeListOutput(result.combinedOutput), error, resolved)
     }
 
@@ -420,7 +421,7 @@ object ProbeRsCliService {
             val executable = resolveExecutable(command.first(), environment, directory)
             // ProcessBuilder otherwise searches the IDE's own PATH for a bare command.
             if (File(executable).parent == null && !File(executable).isAbsolute) {
-                return CliCommandResult(-1, "", "Executable '$executable' not found in the configured PATH or user bin directories.")
+                return CliCommandResult(-1, "", message("cmd.run.tool.missing", executable))
             }
             val pb = ProcessBuilder(listOf(executable) + command.drop(1)).directory(directory)
             pb.environment().clear()
@@ -440,11 +441,11 @@ object ProbeRsCliService {
             while (process.isAlive) {
                 if (isCancelled()) {
                     process.destroyForcibly()
-                    return CliCommandResult(-2, stdout, "$stderr\nCommand cancelled by user")
+                    return CliCommandResult(-2, stdout, "$stderr\n" + message("cmd.cli.cancelled"))
                 }
                 if (System.nanoTime() >= deadlineNanos) {
                     process.destroyForcibly()
-                    return CliCommandResult(-1, stdout, "$stderr\nCommand timed out after ${timeoutSeconds}s")
+                    return CliCommandResult(-1, stdout, "$stderr\n" + message("cmd.cli.timeout", timeoutSeconds))
                 }
                 process.waitFor(100, TimeUnit.MILLISECONDS)
             }

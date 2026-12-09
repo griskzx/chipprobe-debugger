@@ -1,14 +1,17 @@
 package com.probers.debug.model
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 enum class DebugSessionMode {
     LAUNCH,
     ATTACH
 }
 
-enum class FlashEraseMode(val displayName: String) {
-    SECTOR_ERASE("按固件扇区擦除 (Sector Erase)"),
-    RESTORE_UNWRITTEN("保留扇区内未写字节 (Restore Unwritten)"),
-    FULL_CHIP_ERASE("全片擦除 (Full Chip Erase)");
+enum class FlashEraseMode(private val labelKey: String) {
+    SECTOR_ERASE("flash.mode.sector"),
+    RESTORE_UNWRITTEN("flash.mode.restore"),
+    FULL_CHIP_ERASE("flash.mode.all");
+
+    val displayName: String get() = message(labelKey)
 
     override fun toString(): String = displayName
 
@@ -18,10 +21,12 @@ enum class FlashEraseMode(val displayName: String) {
     }
 }
 
-enum class ProbeRsToolchainMode(val displayName: String) {
-    AUTO_OR_MANAGED("自动检测 / IDE 受管"),
-    IDE_MANAGED("使用 IDE 下载的 probe-rs"),
-    CUSTOM_PATH("自定义独立安装路径");
+enum class ProbeRsToolchainMode(private val labelKey: String) {
+    AUTO_OR_MANAGED("tool.mode.auto"),
+    IDE_MANAGED("tool.mode.managed"),
+    CUSTOM_PATH("tool.mode.custom");
+
+    val displayName: String get() = message(labelKey)
 
     override fun toString(): String = displayName
 
@@ -41,10 +46,12 @@ enum class WireProtocol(val dapValue: String, val displayName: String) {
     }
 }
 
-enum class RttDataFormat(val dapValue: String, val displayName: String) {
-    DEFMT("Defmt", "defmt (结构化日志)"),
-    STRING("String", "String (纯文本)"),
-    BINARY_LE("BinaryLE", "BinaryLE (十六进制字节)");
+enum class RttDataFormat(val dapValue: String, private val labelKey: String) {
+    DEFMT("Defmt", "format.defmt"),
+    STRING("String", "format.text"),
+    BINARY_LE("BinaryLE", "format.hex");
+
+    val displayName: String get() = message(labelKey)
 
     companion object {
         fun fromDapValue(value: String?): RttDataFormat =

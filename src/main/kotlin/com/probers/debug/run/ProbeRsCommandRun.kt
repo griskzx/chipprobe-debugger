@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.execution.ExecutionException
 import com.intellij.execution.ExecutionManager
 import com.intellij.execution.Executor
@@ -34,7 +35,7 @@ internal class ProbeRsCommandRun(private val title: String) : RunProfile {
         return object : CommandLineState(environment) {
             override fun startProcess(): ProcessHandler {
                 try {
-                    if (environment.project.isDisposed) throw ExecutionException("Project has been disposed")
+                    if (environment.project.isDisposed) throw ExecutionException(message("command.disposed"))
                     val handler = KillableColoredProcessHandler(invocation.command)
                     invocation.cleanup?.let { cleanup ->
                         handler.addProcessListener(object : ProcessListener {
@@ -63,7 +64,7 @@ internal class ProbeRsCommandRun(private val title: String) : RunProfile {
                 return
             }
             val environment = ExecutionEnvironmentBuilder.create(project, DefaultRunExecutor.getRunExecutorInstance(), this).build()
-            check(pending.compareAndSet(null, invocation)) { "A hardware command is already pending" }
+            check(pending.compareAndSet(null, invocation)) { message("command.pending") }
             ExecutionManager.getInstance(project).restartRunProfile(environment)
         } catch (e: Exception) {
             pending.compareAndSet(invocation, null)

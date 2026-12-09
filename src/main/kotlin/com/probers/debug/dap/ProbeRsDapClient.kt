@@ -1,5 +1,6 @@
 package com.probers.debug.dap
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.probers.debug.cli.ProbeRsCliService
@@ -63,7 +64,7 @@ class ProbeRsDapClient private constructor(
                 workDir
             )
             if (File(resolvedExe).parent == null && !File(resolvedExe).isAbsolute) {
-                throw java.io.IOException("未在当前环境变量 PATH 或 ~/.cargo/bin 中找到可执行文件 '$resolvedExe'")
+                throw java.io.IOException(message("exec.missing", resolvedExe))
             }
             val cmd = mutableListOf(
                 resolvedExe,

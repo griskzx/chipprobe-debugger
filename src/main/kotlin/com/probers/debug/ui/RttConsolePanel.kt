@@ -1,5 +1,6 @@
 package com.probers.debug.ui
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -65,13 +66,13 @@ class RttConsolePanel(
             if (existing != null) {
                 val idx = tabbedPane.indexOfComponent(existing)
                 if (idx >= 0) {
-                    tabbedPane.setTitleAt(idx, "Ch$channelNumber: $channelName")
+                    tabbedPane.setTitleAt(idx, message("rtt.named.channel", channelNumber, channelName))
                 }
                 return@invokeLater
             }
             val view = SingleRttChannelView(project, dapClient, channelNumber, workingDirectory)
             channelViews[channelNumber] = view
-            tabbedPane.addTab("Ch$channelNumber: $channelName", view)
+            tabbedPane.addTab(message("rtt.named.channel", channelNumber, channelName), view)
         }
     }
 
@@ -79,7 +80,7 @@ class RttConsolePanel(
         ApplicationManager.getApplication().invokeLater {
             val view = channelViews.computeIfAbsent(channelNumber) { ch ->
                 val created = SingleRttChannelView(project, dapClient, ch, workingDirectory)
-                tabbedPane.addTab("Ch$ch", created)
+                tabbedPane.addTab(message("rtt.channel", ch), created)
                 created
             }
             view.appendChunk(textChunk)
@@ -102,13 +103,13 @@ private class SingleRttChannelView(
     private var autoScroll: Boolean = true
 
     private val levelFilterCombo = ComboBox(
-        arrayOf("All (TRACE+)", "DEBUG+", "INFO+", "WARN+", "ERROR Only")
+        arrayOf(message("rtt.level.all"), "DEBUG+", "INFO+", "WARN+", message("rtt.level.errors"))
     )
     private val searchField = SearchTextField(false).apply {
-        textEditor.emptyText.text = "筛选 defmt / RTT 日志..."
+        textEditor.emptyText.text = message("rtt.search")
     }
     private val inputField = JBTextField().apply {
-        emptyText.text = "输入下行命令发送至 RTT Channel $channelNumber (Enter 发送)"
+        emptyText.text = message("rtt.send", channelNumber)
     }
     private val navigationStatus = JBLabel().apply { isVisible = false }
     private var navigationRequest = 0L
@@ -116,14 +117,14 @@ private class SingleRttChannelView(
     init {
         // Left vertical JetBrains ActionToolbar (just like IntelliJ Run/Debug Console!)
         val leftActions = DefaultActionGroup().apply {
-            add(object : ToggleAction("自动滚动到底部", "新日志到达时自动滚动到末尾", AllIcons.RunConfigurations.Scroll_down) {
+            add(object : ToggleAction(message("rtt.scroll"), message("rtt.scroll.hint"), AllIcons.RunConfigurations.Scroll_down) {
                 override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
                 override fun isSelected(e: AnActionEvent): Boolean = autoScroll
                 override fun setSelected(e: AnActionEvent, state: Boolean) {
                     autoScroll = state
                 }
             })
-            add(object : DumbAwareAction("清空终端日志", "清空当前 RTT 通道缓存日志", AllIcons.Actions.GC) {
+            add(object : DumbAwareAction(message("rtt.clear"), message("rtt.clear.hint"), AllIcons.Actions.GC) {
                 override fun actionPerformed(e: AnActionEvent) {
                     allEntries.clear()
                     trailingPartialLine = ""
@@ -142,7 +143,7 @@ private class SingleRttChannelView(
             )
             val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
                 border = JBUI.Borders.empty()
-                add(JBLabel("Level:"))
+                add(JBLabel(message("rtt.level")))
                 add(levelFilterCombo)
             }
             add(left, BorderLayout.WEST)
@@ -150,7 +151,7 @@ private class SingleRttChannelView(
         }
 
         logList.font = Font(Font.MONOSPACED, Font.PLAIN, 12)
-        logList.emptyText.text = "等待目标芯片输出 RTT / defmt 数据流..."
+        logList.emptyText.text = message("rtt.waiting")
         logList.cellRenderer = object : ColoredListCellRenderer<ParsedLogLine>() {
             override fun customizeCellRenderer(
                 list: JList<out ParsedLogLine>,
@@ -313,7 +314,7 @@ private class SingleRttChannelView(
                 if (virtualFile != null && doc != null && oneBasedLine in 1..doc.lineCount) {
                     OpenFileDescriptor(project, virtualFile, oneBasedLine - 1, 0).navigate(true)
                 } else {
-                    navigationStatus.text = "无法定位源码  $rawSourceFile:$oneBasedLine"
+                    navigationStatus.text = message("rtt.source.missing", rawSourceFile, oneBasedLine)
                     navigationStatus.isVisible = true
                 }
             }

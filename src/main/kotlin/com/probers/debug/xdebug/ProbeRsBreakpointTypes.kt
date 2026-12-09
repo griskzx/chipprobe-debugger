@@ -1,5 +1,6 @@
 package com.probers.debug.xdebug
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
@@ -23,7 +24,7 @@ import javax.swing.JPanel
 
 class ProbeRsLineBreakpointType : XLineBreakpointType<XBreakpointProperties<*>>(
     "probe-rs-line",
-    "probe-rs 硬件代码断点"
+    message("bp.line.type")
 ) {
     private val supportedExtensions = setOf("rs", "s", "asm", "c", "cc", "cpp", "h", "hpp")
 
@@ -59,13 +60,13 @@ class ProbeRsFunctionBreakpointProperties(
 class ProbeRsFunctionBreakpointType :
     XBreakpointType<XBreakpoint<ProbeRsFunctionBreakpointProperties>, ProbeRsFunctionBreakpointProperties>(
         "probe-rs-function",
-        "probe-rs 函数符号断点"
+        message("bp.function.type")
     ) {
 
     override fun getDisplayText(breakpoint: XBreakpoint<ProbeRsFunctionBreakpointProperties>): String {
-        val fn = breakpoint.properties?.functionName?.ifBlank { "<未指定函数>" } ?: "<未指定函数>"
+        val fn = breakpoint.properties?.functionName?.ifBlank { message("bp.no.function") } ?: message("bp.no.function")
         val note = breakpoint.properties?.runtimeStatusNote?.let { " [$it]" } ?: ""
-        return "函数: $fn()$note"
+        return message("bp.function", fn, note)
     }
 
     override fun getEnabledIcon(): Icon = AllIcons.Debugger.Db_method_breakpoint
@@ -76,8 +77,8 @@ class ProbeRsFunctionBreakpointType :
     override fun addBreakpoint(project: Project, parentComponent: JComponent?): XBreakpoint<ProbeRsFunctionBreakpointProperties>? {
         val dialog = SimpleInputDialog(
             project = project,
-            title = "添加 probe-rs 函数符号断点",
-            labelText = "函数/异常符号名 (如 main, HardFault, rust_begin_unwind):",
+            title = message("bp.add.function"),
+            labelText = message("bp.function.symbol"),
             defaultValue = "HardFault"
         )
         if (!dialog.showAndGet()) return null
@@ -107,14 +108,14 @@ class ProbeRsWatchpointProperties(
 class ProbeRsWatchpointType :
     XBreakpointType<XBreakpoint<ProbeRsWatchpointProperties>, ProbeRsWatchpointProperties>(
         "probe-rs-watchpoint",
-        "probe-rs DWT 数据观察点"
+        message("bp.watch.type")
     ) {
 
     override fun getDisplayText(breakpoint: XBreakpoint<ProbeRsWatchpointProperties>): String {
-        val expr = breakpoint.properties?.targetExpression?.ifBlank { "<未指定地址>" } ?: "<未指定地址>"
-        val access = breakpoint.properties?.accessType ?: "write"
+        val expr = breakpoint.properties?.targetExpression?.ifBlank { message("bp.no.address") } ?: message("bp.no.address")
+        val access = accessLabel(breakpoint.properties?.accessType ?: "write")
         val note = breakpoint.properties?.runtimeStatusNote?.let { " [$it]" } ?: ""
-        return "观察点: $expr ($access)$note"
+        return message("bp.watch", expr, access, note)
     }
 
     override fun getEnabledIcon(): Icon = AllIcons.Debugger.Db_watch
@@ -160,15 +161,22 @@ private class SimpleInputDialog(
     override fun getPreferredFocusedComponent(): JComponent = inputField
 }
 
+private fun accessLabel(mode: String) = when (mode) {
+    "read" -> message("watch.read")
+    "readWrite" -> message("watch.read.write")
+    else -> message("watch.write")
+}
+
 private class WatchpointInputDialog(project: Project) : DialogWrapper(project) {
     private val exprField = JBTextField("0x20000000", 28)
-    private val accessCombo = JComboBox(arrayOf("write", "read", "readWrite"))
+    private val accessModes = listOf("write", "read", "readWrite")
+    private val accessCombo = JComboBox(accessModes.map(::accessLabel).toTypedArray())
 
     val expression: String get() = exprField.text
-    val accessType: String get() = accessCombo.selectedItem?.toString() ?: "write"
+    val accessType: String get() = accessModes[accessCombo.selectedIndex]
 
     init {
-        title = "添加 probe-rs 硬件数据观察点 (DWT Watchpoint)"
+        title = message("bp.add.watch")
         init()
     }
 
@@ -178,12 +186,12 @@ private class WatchpointInputDialog(project: Project) : DialogWrapper(project) {
             anchor = GridBagConstraints.WEST
             insets = Insets(4, 4, 4, 4)
         }
-        add(JBLabel("监控内存地址或符号:"), c)
+        add(JBLabel(message("bp.address")), c)
         c.gridx = 1; c.weightx = 1.0; c.fill = GridBagConstraints.HORIZONTAL
         add(exprField, c)
 
         c.gridx = 0; c.gridy = 1; c.weightx = 0.0; c.fill = GridBagConstraints.NONE
-        add(JBLabel("触发访问方式:"), c)
+        add(JBLabel(message("bp.access")), c)
         c.gridx = 1; c.weightx = 1.0; c.fill = GridBagConstraints.HORIZONTAL
         add(accessCombo, c)
     }

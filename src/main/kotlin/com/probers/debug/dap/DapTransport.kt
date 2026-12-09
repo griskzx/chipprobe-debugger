@@ -1,5 +1,6 @@
 package com.probers.debug.dap
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -41,7 +42,7 @@ class DapTransport(
     private var readerThread: Thread? = null
 
     fun start() {
-        check(readerThread == null) { "DapTransport already started" }
+        check(readerThread == null) { message("dap.duplicate") }
         readerThread = Thread({ readLoop() }, "probe-rs-dap-reader").apply {
             isDaemon = true
             start()
@@ -51,7 +52,7 @@ class DapTransport(
     fun sendRequest(command: String, arguments: Any? = null): CompletableFuture<JsonObject> {
         val future = CompletableFuture<RawDapResponse>()
         if (closed.get()) {
-            future.completeExceptionally(IOException("DAP transport is closed"))
+            future.completeExceptionally(IOException(message("dap.closed")))
             return future.thenApply { JsonObject() }
         }
 
@@ -87,7 +88,7 @@ class DapTransport(
             if (!raw.success) {
                 val detail = raw.message
                     ?: raw.body?.takeIf { it.isJsonObject }?.asJsonObject?.get("error")?.toString()
-                    ?: "Unknown DAP error"
+                    ?: message("dap.unknown")
                 throw DapRequestException(command, detail)
             }
             when {
@@ -139,7 +140,7 @@ class DapTransport(
                 val value = line.substring(colonIdx + 1).trim()
                 if (name.equals("Content-Length", ignoreCase = true)) {
                     contentLength = value.toIntOrNull()
-                        ?: throw IOException("Invalid Content-Length header: $line")
+                        ?: throw IOException(message("dap.length", line))
                 }
             }
         }
@@ -149,7 +150,7 @@ class DapTransport(
         while (offset < contentLength) {
             val read = input.read(bodyBytes, offset, contentLength - offset)
             if (read < 0) {
-                throw EOFException("Unexpected EOF while reading DAP frame body ($offset/$contentLength bytes)")
+                throw EOFException(message("dap.eof", offset, contentLength))
             }
             offset += read
         }
@@ -216,7 +217,7 @@ class DapTransport(
     private fun shutdownInternal(cause: Throwable?) {
         if (closed.compareAndSet(false, true)) {
             closeWriter()
-            val cancelError = cause ?: IOException("DAP session closed")
+            val cancelError = cause ?: IOException(message("dap.session.closed"))
             for ((seq, fut) in pendingRequests) {
                 if (pendingRequests.remove(seq, fut)) {
                     fut.completeExceptionally(cancelError)

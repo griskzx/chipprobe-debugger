@@ -1,5 +1,6 @@
 package com.probers.debug.ui
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
@@ -40,8 +41,8 @@ class MemoryAndDiagPanel(
     // --- Memory Viewer state ---
     private val memAddrField = JBTextField("0x20000000", 14)
     private val memLengthCombo = JComboBox(arrayOf(64, 128, 256, 512, 1024)).apply { selectedItem = 256 }
-    private val liveWatchCheck = JBCheckBox("Live Watch (500ms 不停机刷新)", false)
-    private val memStatusLabel = JBLabel("输入 SRAM (0x20000000) 或 Flash (0x08000000) 地址读取内存")
+    private val liveWatchCheck = JBCheckBox(message("mem.watch"), false)
+    private val memStatusLabel = JBLabel(message("mem.address.help"))
     private val memoryModel = HexMemoryTableModel()
     private val memoryTable = JBTable(memoryModel).apply {
         font = Font(Font.MONOSPACED, Font.PLAIN, 12)
@@ -69,13 +70,13 @@ class MemoryAndDiagPanel(
         lineWrap = true
         wrapStyleWord = true
         font = Font(Font.MONOSPACED, Font.PLAIN, 13)
-        text = "点击上方「一键读取 SCB 故障寄存器并诊断」，插件将通过 SWD 读取 0xE000ED28..0xE000ED3B (CFSR / HFSR / DFSR / MMFAR / BFAR) 并自动解码 Cortex-M 硬件故障原因。"
+        text = message("mem.fault.help")
     }
 
     init {
-        subTabs.addTab("Memory Hex / Live Watch", ProbeIcons.MemoryMatrix, buildMemoryTab())
-        subTabs.addTab("Disassembly", null, buildDisassemblyTab())
-        subTabs.addTab("Cortex-M Fault Analyzer", ProbeIcons.FaultDiagnosis, buildFaultAnalyzerTab())
+        subTabs.addTab(message("mem.hex"), ProbeIcons.MemoryMatrix, buildMemoryTab())
+        subTabs.addTab(message("mem.disasm"), null, buildDisassemblyTab())
+        subTabs.addTab(message("mem.fault"), ProbeIcons.FaultDiagnosis, buildFaultAnalyzerTab())
         add(subTabs, BorderLayout.CENTER)
     }
 
@@ -99,11 +100,11 @@ class MemoryAndDiagPanel(
 
     private fun buildMemoryTab(): JPanel {
         val bar = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
-            add(JBLabel("起始地址:"))
+            add(JBLabel(message("mem.start")))
             add(memAddrField)
-            add(JBLabel("字节数:"))
+            add(JBLabel(message("mem.length")))
             add(memLengthCombo)
-            add(JButton("读取内存").apply {
+            add(JButton(message("mem.read")).apply {
                 addActionListener { refreshMemoryView(silentErrors = false) }
             })
             add(liveWatchCheck)
@@ -147,12 +148,12 @@ class MemoryAndDiagPanel(
 
     private fun buildDisassemblyTab(): JPanel {
         val bar = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
-            add(JBLabel("反汇编地址 / PC:"))
+            add(JBLabel(message("mem.pc")))
             add(disasmAddrField)
-            add(JButton("读取汇编").apply {
+            add(JButton(message("mem.disasm.read")).apply {
                 addActionListener { refreshDisassembly(disasmAddrField.text.trim()) }
             })
-            add(JButton("汇编级单步 (Step Instruction)").apply {
+            add(JButton(message("mem.step")).apply {
                 addActionListener {
                     dapClient.stepIn(0, instructionGranularity = true)
                 }
@@ -166,7 +167,7 @@ class MemoryAndDiagPanel(
 
     private fun buildFaultAnalyzerTab(): JPanel {
         val bar = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
-            add(JButton("一键读取 SCB 故障寄存器并诊断 (CFSR / HFSR / MMFAR / BFAR)").apply {
+            add(JButton(message("mem.diagnose")).apply {
                 addActionListener { runHardwareFaultAnalysis() }
             })
         }
@@ -184,7 +185,7 @@ class MemoryAndDiagPanel(
         val addrStr = memAddrField.text.trim()
         val baseAddr = PeripheralRegistersPanel.parseNumericLiteral(addrStr) ?: run {
             if (!silentErrors) {
-                Messages.showWarningDialog(project, "请输入合法的内存地址，如 0x20000000", "地址格式错误")
+                Messages.showWarningDialog(project, message("mem.invalid.address"), message("mem.invalid.title"))
             }
             onDone()
             return
@@ -197,13 +198,13 @@ class MemoryAndDiagPanel(
             ApplicationManager.getApplication().invokeLater {
                 if (err != null || res == null) {
                     if (!silentErrors) {
-                        memStatusLabel.text = "读取失败: ${err?.cause?.message ?: err?.message}"
+                        memStatusLabel.text = message("mem.read.failed", err?.cause?.message ?: err?.message)
                     }
                     return@invokeLater
                 }
                 sizeMemoryAddressColumn(memoryTable, baseAddr, res.data.size)
                 memoryModel.updateMemory(baseAddr, res.data)
-                memStatusLabel.text = "✓ 已读取 ${res.data.size} 字节 @ ${PeripheralRegistersPanel.formatHexAddress(baseAddr)} (双击字节可在线写内存)"
+                memStatusLabel.text = message("mem.read.result", res.data.size, PeripheralRegistersPanel.formatHexAddress(baseAddr))
             }
         }
     }
@@ -230,7 +231,7 @@ class MemoryAndDiagPanel(
         dapClient.readMemory(scbAddr, 20).whenComplete { res, err ->
             ApplicationManager.getApplication().invokeLater {
                 if (err != null || res == null || res.data.size < 20) {
-                    faultOutputArea.text = "读取 SCB 故障寄存器失败 (${scbAddr}): ${err?.cause?.message ?: err?.message ?: "返回字节不足 20B"}"
+                    faultOutputArea.text = message("mem.fault.failed", scbAddr, err?.cause?.message ?: err?.message ?: message("mem.fault.short"))
                     return@invokeLater
                 }
                 val bytes = res.data
@@ -242,29 +243,29 @@ class MemoryAndDiagPanel(
 
                 val report = CortexMFaultAnalyzer.analyze(cfsr, hfsr, mmfar, bfar)
                 faultOutputArea.text = buildString {
-                    appendLine("=== Cortex-M 硬件异常诊断报告 ===")
-                    appendLine("结论摘要: ${report.summary}")
+                    appendLine(message("mem.fault.report"))
+                    appendLine(message("mem.fault.summary", report.summary))
                     appendLine()
-                    appendLine("原始 SCB 寄存器快照:")
+                    appendLine(message("mem.fault.raw"))
                     appendLine("  CFSR  (0xE000ED28) = 0x${cfsr.toString(16).uppercase().padStart(8, '0')}")
                     appendLine("  HFSR  (0xE000ED2C) = 0x${hfsr.toString(16).uppercase().padStart(8, '0')}")
                     appendLine("  DFSR  (0xE000ED30) = 0x${dfsr.toString(16).uppercase().padStart(8, '0')}")
                     appendLine(
-                        "  MMFAR (0xE000ED34) = 0x${mmfar.toString(16).uppercase().padStart(8, '0')}" +
-                            if (report.mmfarValid) "  [★ MMARVALID 有效故障地址]" else "  (无效/未锁存)"
+                        "  MMFAR (0xE000ED34) = 0x${mmfar.toString(16).uppercase().padStart(8, '0')}" + " " +
+                            if (report.mmfarValid) message("mem.fault.mmvalid") else message("mem.fault.invalid")
                     )
                     appendLine(
-                        "  BFAR  (0xE000ED38) = 0x${bfar.toString(16).uppercase().padStart(8, '0')}" +
-                            if (report.bfarValid) "  [★ BFARVALID 有效故障地址]" else "  (无效/未锁存)"
+                        "  BFAR  (0xE000ED38) = 0x${bfar.toString(16).uppercase().padStart(8, '0')}" + " " +
+                            if (report.bfarValid) message("mem.fault.bvalid") else message("mem.fault.invalid")
                     )
                     appendLine()
                     if (report.activeFlags.isEmpty()) {
-                        appendLine("✓ 当前未检测到任何置位的 MemManage / BusFault / UsageFault / HardFault 异常标志。")
+                        appendLine(message("mem.fault.none"))
                     } else {
-                        appendLine("触发的异常位详情 (${report.activeFlags.size} 项):")
+                        appendLine(message("mem.fault.flags", report.activeFlags.size))
                         for ((idx, flag) in report.activeFlags.withIndex()) {
                             appendLine("  ${idx + 1}. [${flag.registerName}.${flag.bitName}] ${flag.title}")
-                            appendLine("     排查建议: ${flag.explanation}")
+                            appendLine(message("mem.fault.advice", flag.explanation))
                         }
                     }
                 }
@@ -301,7 +302,7 @@ class MemoryAndDiagPanel(
         override fun getColumnCount(): Int = 18
 
         override fun getColumnName(column: Int): String = when (column) {
-            0 -> "Address"
+            0 -> message("mem.address")
             in 1..16 -> "+%02X".format(column - 1)
             else -> "ASCII"
         }
@@ -347,9 +348,9 @@ class MemoryAndDiagPanel(
                             previousData = currentData.copyOf()
                             currentData[idx] = byteVal.toByte()
                             fireTableRowsUpdated(rowIndex, rowIndex)
-                            memStatusLabel.text = "✓ 已向 ${PeripheralRegistersPanel.formatHexAddress(targetAddr)} 写入 0x${"%02X".format(byteVal)}"
+                            memStatusLabel.text = message("mem.write.result", "%02X".format(byteVal), PeripheralRegistersPanel.formatHexAddress(targetAddr))
                         } else {
-                            memStatusLabel.text = "写入内存失败: ${err.cause?.message ?: err.message}"
+                            memStatusLabel.text = message("mem.write.failed", err.cause?.message ?: err.message)
                         }
                     }
                 }
@@ -357,7 +358,7 @@ class MemoryAndDiagPanel(
     }
 
     private class DisassemblyTableModel : AbstractTableModel() {
-        private val cols = arrayOf("PC", "地址", "机器码", "汇编指令", "符号 / 源码")
+        private val cols = arrayOf("PC", message("mem.disasm.address"), message("mem.disasm.bytes"), message("mem.disasm.instruction"), message("mem.disasm.symbol"))
         private var items: List<DapDisassembledInstruction> = emptyList()
         private var normalizedPc: Long? = null
 

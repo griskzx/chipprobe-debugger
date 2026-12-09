@@ -315,7 +315,7 @@ class ProbeRsToolchainAndHardwareTest {
 
         val bothSucceeded = sniff(0, topology, 0, "00000000")
         assertTrue(bothSucceeded.mcuConnected)
-        assertEquals("目标芯片握手成功 (STM32G071GB @ 0x20000000 = 0x00000000)", bothSucceeded.detectedDetails.first())
+        assertEquals(com.probers.debug.i18n.ChipProbeBundle.message("probe.handshake", "STM32G071GB", " @ 0x20000000 = 0x00000000"), bothSucceeded.detectedDetails.first())
         assertTrue(bothSucceeded.rawOutput.contains(topology))
         val probeFlags = "--protocol swd --speed 4000 --probe 1366:1020:000608888112"
         assertEquals("info --verbose $probeFlags", tempFolder.root.resolve("info.args").readText().trim())
@@ -324,14 +324,14 @@ class ProbeRsToolchainAndHardwareTest {
 
         val chipSucceeded = sniff(1, error, 0, "20000000: 0x1234abcd\nRead complete")
         assertTrue(chipSucceeded.mcuConnected)
-        assertEquals("目标芯片握手成功 (STM32G071GB @ 0x20000000 = 0x1234ABCD)", chipSucceeded.detectedDetails.first())
+        assertEquals(com.probers.debug.i18n.ChipProbeBundle.message("probe.handshake", "STM32G071GB", " @ 0x20000000 = 0x1234ABCD"), chipSucceeded.detectedDetails.first())
         assertFalse(chipSucceeded.rawOutput.contains("probe-rs info"))
         assertFalse(chipSucceeded.rawOutput.contains(error))
         assertTrue(chipSucceeded.rawOutput.contains("1234abcd"))
 
         val busOnly = sniff(0, topology, 1, "Error: target memory is protected")
         assertTrue(busOnly.mcuConnected)
-        assertTrue(busOnly.summaryTitle.contains("附加受限"))
+        assertEquals(com.probers.debug.i18n.ChipProbeBundle.message("probe.partial", "STM32G071GB"), busOnly.summaryTitle)
         assertTrue(busOnly.rawOutput.contains(topology))
         assertTrue(busOnly.rawOutput.contains("target memory is protected"))
 

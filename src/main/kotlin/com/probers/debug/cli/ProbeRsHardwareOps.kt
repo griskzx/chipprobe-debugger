@@ -1,5 +1,6 @@
 package com.probers.debug.cli
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.model.ChipMemoryRegion
 import com.probers.debug.model.ChipTargetMemoryInfo
 import com.probers.debug.model.FlashEraseMode
@@ -20,18 +21,22 @@ import java.util.concurrent.TimeUnit
  */
 object ProbeRsHardwareOps {
 
-    enum class StandaloneEraseKind(val displayName: String) {
-        FULL_CHIP("全片擦除 (Full Chip Erase)"),
-        FIRST_HALF("前半区擦除 (前 50% 主 Flash)"),
-        SECOND_HALF("后半区擦除 (后 50% 主 Flash)"),
-        CUSTOM_RANGE("指定地址区间擦除 (Custom Range)");
+    enum class StandaloneEraseKind(private val labelKey: String) {
+        FULL_CHIP("erase.mode.full"),
+        FIRST_HALF("erase.mode.first"),
+        SECOND_HALF("erase.mode.second"),
+        CUSTOM_RANGE("erase.mode.range");
+
+        val displayName: String get() = message(labelKey)
 
         override fun toString(): String = displayName
     }
 
-    enum class ReadbackDumpFormat(val cliFormat: String, val extension: String, val displayName: String) {
-        BINARY("binary", "bin", "原始二进制 (.bin)"),
-        INTEL_HEX("ihex", "hex", "Intel HEX (.hex)");
+    enum class ReadbackDumpFormat(val cliFormat: String, val extension: String, private val labelKey: String) {
+        BINARY("binary", "bin", "readback.format.bin"),
+        INTEL_HEX("ihex", "hex", "readback.format.hex");
+
+        val displayName: String get() = message(labelKey)
 
         override fun toString(): String = displayName
     }
@@ -198,10 +203,10 @@ object ProbeRsHardwareOps {
                 probeFound = false,
                 mcuConnected = false,
                 connectedProbes = emptyList(),
-                selectedProbeLabel = "不可用",
+                selectedProbeLabel = message("probe.unavailable"),
                 detectedDetails = emptyList(),
                 chipMemoryInfo = null,
-                summaryTitle = "无法启动 probe-rs 工具",
+                summaryTitle = message("probe.start.failed"),
                 diagnosticAdvice = scan.errorMessage,
                 rawOutput = scan.errorMessage
             )
@@ -212,12 +217,12 @@ object ProbeRsHardwareOps {
                 probeFound = false,
                 mcuConnected = false,
                 connectedProbes = emptyList(),
-                selectedProbeLabel = "未检测到 USB 调试探针",
+                selectedProbeLabel = message("probe.none.usb"),
                 detectedDetails = emptyList(),
                 chipMemoryInfo = null,
-                summaryTitle = "未检测到调试探针 (USB)",
-                diagnosticAdvice = "请检查 ST-Link / J-Link / CMSIS-DAP USB 数据线是否插稳（排除纯充电线）；Linux 下请确认已配置 probe-rs udev 权限规则。",
-                rawOutput = "No debug probes were found."
+                summaryTitle = message("probe.none"),
+                diagnosticAdvice = message("probe.none.advice"),
+                rawOutput = message("probe.none.raw")
             )
         }
 
@@ -229,7 +234,7 @@ object ProbeRsHardwareOps {
         }
         val activeSelector = probeSelector.trim().ifBlank { matchedProbe?.probeSelector.orEmpty() }
         val selectedLabel = matchedProbe?.displayLabel
-            ?: if (probeSelector.isNotBlank()) "指定探针 ($probeSelector - 当前未在线)" else scan.probes.first().displayLabel
+            ?: if (probeSelector.isNotBlank()) message("probe.offline", probeSelector) else scan.probes.first().displayLabel
 
         if (probeSelector.isNotBlank() && matchedProbe == null) {
             return ProbeTargetSniffResult(
@@ -237,10 +242,10 @@ object ProbeRsHardwareOps {
                 mcuConnected = false,
                 connectedProbes = scan.probes,
                 selectedProbeLabel = selectedLabel,
-                detectedDetails = scan.probes.map { "在线探针: ${it.displayLabel}" },
+                detectedDetails = scan.probes.map { message("probe.online", it.displayLabel) },
                 chipMemoryInfo = null,
-                summaryTitle = "指定的调试探针未在线",
-                diagnosticAdvice = "当前连接了 ${scan.probes.size} 个探针，但未匹配到 '$probeSelector'。请清空调试探针下拉框（使用自动选择）或切换为当前在线探针。",
+                summaryTitle = message("probe.offline.title"),
+                diagnosticAdvice = message("probe.mismatch", scan.probes.size, probeSelector),
                 rawOutput = scan.probes.joinToString("\n") { it.rawLine }
             )
         }
@@ -300,7 +305,7 @@ object ProbeRsHardwareOps {
                     READ_WORD_REGEX.matchEntire(it.trim())?.groupValues?.get(1)
                 }.firstOrNull()
                 val sample = word?.let { " @ $addrHex = 0x${it.uppercase(Locale.ROOT).padStart(8, '0')}" }.orEmpty()
-                details.add("目标芯片握手成功 ($trimmedChip$sample)")
+                details.add(message("probe.handshake", trimmedChip, sample))
             }
         }
 
@@ -308,25 +313,25 @@ object ProbeRsHardwareOps {
         if (showBusInfo) details.addAll(extractBusDetails(infoOutcome.output))
         if (memInfo != null) {
             if (memInfo.cores.isNotEmpty()) {
-                details.add("内核架构: ${memInfo.cores.joinToString(", ")}")
+                details.add(message("probe.cores", memInfo.cores.joinToString(", ")))
             }
             if (memInfo.programFlashExtents.isNotEmpty()) {
-                details.add("主 Flash: ${memInfo.programFlashExtents.joinToString { it.formattedRange }}")
+                details.add(message("probe.flash", memInfo.programFlashExtents.joinToString { it.formattedRange }))
             }
             if (memInfo.totalRamBytes > 0) {
-                details.add("总 RAM: ${formatByteSize(memInfo.totalRamBytes)}")
+                details.add(message("probe.ram", formatByteSize(memInfo.totalRamBytes)))
             }
         }
 
         val combinedRaw = buildString {
             if (showBusInfo) {
                 appendLine("=== probe-rs info --verbose (${protocol.displayName}, ${speedKhz} kHz) ===")
-                appendLine(infoOutcome.output.trim().ifEmpty { "(无输出)" })
+                appendLine(infoOutcome.output.trim().ifEmpty { message("probe.empty.output") })
             }
             if (trimmedChip.isNotEmpty()) {
                 if (showBusInfo) appendLine()
                 appendLine("=== probe-rs read ($trimmedChip) ===")
-                appendLine(chipReadOutput.trim().ifEmpty { "(无输出)" })
+                appendLine(chipReadOutput.trim().ifEmpty { message("probe.empty.output") })
             }
         }.trim()
 
@@ -338,8 +343,8 @@ object ProbeRsHardwareOps {
                 selectedProbeLabel = selectedLabel,
                 detectedDetails = details.distinct(),
                 chipMemoryInfo = memInfo,
-                summaryTitle = "MCU 连接正常 ($trimmedChip 已握手就绪)",
-                diagnosticAdvice = "调试探针与目标芯片 $trimmedChip 通信正常，可直接执行烧录、运行或断点调试。",
+                summaryTitle = message("probe.ready", trimmedChip),
+                diagnosticAdvice = message("probe.ready.details", trimmedChip),
                 rawOutput = combinedRaw
             )
             busDetected && trimmedChip.isNotEmpty() -> ProbeTargetSniffResult(
@@ -349,8 +354,8 @@ object ProbeRsHardwareOps {
                 selectedProbeLabel = selectedLabel,
                 detectedDetails = details.distinct(),
                 chipMemoryInfo = memInfo,
-                summaryTitle = "已嗅探到物理 MCU，但按 '$trimmedChip' 附加受限",
-                diagnosticAdvice = "SWD/JTAG 总线已识别到目标设备，但以 '$trimmedChip' 读取内存未成功。请核对芯片具体型号是否正确、芯片是否开启了读保护 (RDP)（可尝试全片擦除解锁），或勾选「Connect under Reset」。",
+                summaryTitle = message("probe.partial", trimmedChip),
+                diagnosticAdvice = message("probe.partial.details", trimmedChip),
                 rawOutput = combinedRaw
             )
             busDetected -> ProbeTargetSniffResult(
@@ -360,8 +365,8 @@ object ProbeRsHardwareOps {
                 selectedProbeLabel = selectedLabel,
                 detectedDetails = details.distinct(),
                 chipMemoryInfo = null,
-                summaryTitle = "已嗅探到目标 MCU 总线响应",
-                diagnosticAdvice = "SWD/JTAG 物理连接正常！请在「目标芯片 (Chip)」中选择对应的具体芯片型号即可开始烧录与调试。",
+                summaryTitle = message("probe.bus.ready"),
+                diagnosticAdvice = message("probe.bus.advice"),
                 rawOutput = combinedRaw
             )
             else -> ProbeTargetSniffResult(
@@ -371,13 +376,13 @@ object ProbeRsHardwareOps {
                 selectedProbeLabel = selectedLabel,
                 detectedDetails = details.distinct(),
                 chipMemoryInfo = memInfo,
-                summaryTitle = "探针在线，但未嗅探到目标 MCU",
-                diagnosticAdvice = "调试探针 ($selectedLabel) 工作正常，但 ${protocol.displayName} 总线上未收到 MCU 响应。\n" +
-                    "排查建议：\n" +
-                    "1. 检查目标板独立供电 (3.3V/VCC) 与共地 (GND)；\n" +
-                    "2. 检查 SWDIO / SWCLK 线序是否接反或接触不良；\n" +
-                    "3. 若固件进入了休眠/关闭了调试口，请连接 NRST 并勾选「Connect under Reset」；\n" +
-                    "4. 尝试将速率从 ${speedKhz} kHz 降低至 500 ~ 1000 kHz。",
+                summaryTitle = message("probe.no.target"),
+                diagnosticAdvice = message("probe.no.target.details", selectedLabel, protocol.displayName) +
+                    message("probe.diagnostics") +
+                    message("probe.check.power") +
+                    message("probe.check.wiring") +
+                    message("probe.check.reset") +
+                    message("probe.check.speed", speedKhz),
                 rawOutput = combinedRaw
             )
         }
@@ -471,7 +476,7 @@ object ProbeRsHardwareOps {
         memoryInfo: ChipTargetMemoryInfo? = null
     ): EraseExecutionPlan {
         val trimmedChip = chip.trim()
-        require(trimmedChip.isNotEmpty()) { "芯片型号不能为空" }
+        require(trimmedChip.isNotEmpty()) { message("chip.required") }
 
         val commonFlags = buildList {
             add("--chip")
@@ -496,27 +501,27 @@ object ProbeRsHardwareOps {
 
         if (kind == StandaloneEraseKind.FULL_CHIP) {
             return EraseExecutionPlan(
-                title = "Erase All: $trimmedChip",
+                title = message("erase.title.all", trimmedChip),
                 commandArgs = listOf("erase") + commonFlags,
                 tempPayloadFile = null,
-                description = "全片擦除 $trimmedChip 的所有非易失性存储器 (NVM)"
+                description = message("erase.full.details", trimmedChip)
             )
         }
 
         val ranges = if (kind == StandaloneEraseKind.CUSTOM_RANGE) {
-            val start = requireNotNull(customStartAddress) { "请填写起始地址" }
-            val size = requireNotNull(customSizeBytes) { "请填写擦除长度" }
-            require(start >= 0 && size in 1..(Long.MAX_VALUE - start)) { "指定的起始地址或长度无效" }
+            val start = requireNotNull(customStartAddress) { message("range.start.required") }
+            val size = requireNotNull(customSizeBytes) { message("range.length.required") }
+            require(start >= 0 && size in 1..(Long.MAX_VALUE - start)) { message("range.invalid") }
             listOf(ChipMemoryRegion("NVM", start, start + size, size, formatByteSize(size)))
         } else {
             val info = memoryInfo ?: ChipTargetMemoryInfo(trimmedChip, emptyList(), listOfNotNull(primaryFlashRegion), emptyList())
             info.flashHalf(second = kind == StandaloneEraseKind.SECOND_HALF).also {
-                require(it.isNotEmpty()) { "无法获取 $trimmedChip 的主 Flash 半区，请选择指定地址区间。" }
+                require(it.isNotEmpty()) { message("erase.no.extent", trimmedChip) }
             }
         }
         val rangeSize = ranges.sumOf { it.sizeBytes }
         require(rangeSize in 1L..(64L * 1024L * 1024L)) {
-            "单次区间擦除长度需在 1 B ~ 64 MiB 之间（当前: $rangeSize B）"
+            message("erase.size.limit", rangeSize)
         }
 
         val contiguous = ranges.size == 1
@@ -548,10 +553,10 @@ object ProbeRsHardwareOps {
             add(payloadFile.absolutePath)
         }
         return EraseExecutionPlan(
-            title = "Erase Range: $trimmedChip [$rangeText]",
+            title = message("erase.title.range", trimmedChip, rangeText),
             commandArgs = args,
             tempPayloadFile = payloadFile,
-            description = "区间擦除 $trimmedChip: $rangeText（保留未指定地址）"
+            description = message("erase.range.details", trimmedChip, rangeText)
         )
     }
 
@@ -560,7 +565,7 @@ object ProbeRsHardwareOps {
         file.bufferedWriter(Charsets.US_ASCII).use { out ->
             var upper = -1L
             for (range in ranges) {
-                require(range.endAddress <= 0x1_0000_0000L) { "Intel HEX 地址超出 32 位范围" }
+                require(range.endAddress <= 0x1_0000_0000L) { message("ihex.overflow") }
                 var address = range.startAddress
                 while (address < range.endAddress) {
                     val high = address ushr 16
@@ -594,8 +599,8 @@ object ProbeRsHardwareOps {
         speedKhz: Int = 4000,
         connectUnderReset: Boolean = false
     ): List<String> {
-        require(chip.isNotBlank()) { "芯片型号不能为空" }
-        require(sizeBytes in 1L..(64L * 1024L * 1024L)) { "回读长度需在 1 B ~ 64 MiB 之间" }
+        require(chip.isNotBlank()) { message("chip.required") }
+        require(sizeBytes in 1L..(64L * 1024L * 1024L)) { message("readback.size.limit") }
         return buildList {
             add("read")
             add("--chip")

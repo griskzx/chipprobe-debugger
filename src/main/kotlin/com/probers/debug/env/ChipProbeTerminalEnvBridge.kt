@@ -1,5 +1,6 @@
 package com.probers.debug.env
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
@@ -100,23 +101,23 @@ internal class ChipProbeTerminalSessions(private val project: Project) : Disposa
     private fun showGuideNotification(guide: File, message: String) {
         NotificationGroupManager.getInstance().getNotificationGroup("probe-rs.notifications")
             .createNotification(
-                "ChipProbe 终端环境",
+                message("terminal.title"),
                 message,
                 NotificationType.INFORMATION
             )
-            .addAction(NotificationAction.createSimpleExpiring("新建终端标签页") {
+            .addAction(NotificationAction.createSimpleExpiring(message("terminal.new")) {
                 if (!project.isDisposed) {
                     val manager = TerminalToolWindowManager.getInstance(project)
                     manager.createNewSession(manager.terminalRunner)
                 }
             })
-            .addAction(NotificationAction.createSimpleExpiring("查看终端环境说明") {
+            .addAction(NotificationAction.createSimpleExpiring(message("terminal.view.guide")) {
                 if (!project.isDisposed) {
                     val file = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(guide)
                     if (file != null) OpenFileDescriptor(project, file).navigate(true)
                 }
             })
-            .addAction(NotificationAction.createSimpleExpiring("配置环境变量") {
+            .addAction(NotificationAction.createSimpleExpiring(message("terminal.configure")) {
                 if (!project.isDisposed) {
                     ChipProbeSettingsConfigurable.openSettingsDialog(project)
                 }
@@ -126,7 +127,7 @@ internal class ChipProbeTerminalSessions(private val project: Project) : Disposa
 }
 
 internal fun terminalGuideMessage(previousKeys: Collection<String>, currentKeys: Collection<String>): String? = when {
-    currentKeys.isNotEmpty() -> "已为新终端同步 ${currentKeys.size} 项环境变量。已打开的终端可新建标签页以使用当前配置。"
-    previousKeys.isNotEmpty() -> "已移除 ChipProbe 对 ${previousKeys.size} 项终端环境变量的设置。新标签页将使用更新后的环境。"
+    currentKeys.isNotEmpty() -> message("terminal.synced", currentKeys.size)
+    previousKeys.isNotEmpty() -> message("terminal.removed", previousKeys.size)
     else -> null
 }

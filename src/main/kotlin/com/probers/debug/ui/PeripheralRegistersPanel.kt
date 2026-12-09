@@ -1,5 +1,6 @@
 package com.probers.debug.ui
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -62,10 +63,12 @@ class PeripheralRegistersPanel(
     private val targetChip: String = ""
 ) : JPanel(BorderLayout()) {
 
-    enum class DisplayRadix(val label: String) {
-        HEX("Hex"),
-        DEC("Decimal"),
-        BIN("Binary")
+    enum class DisplayRadix(private val key: String) {
+        HEX("periph.hex"),
+        DEC("periph.dec"),
+        BIN("periph.bin");
+
+        val label: String get() = message(key)
     }
 
     private var currentRadix: DisplayRadix = DisplayRadix.HEX
@@ -81,19 +84,19 @@ class PeripheralRegistersPanel(
     private var currentSvdDevice: SvdDevice? = null
     private val cachedRegisterValues = ConcurrentHashMap<Long, Long>()
     private val changedRegisterAddresses = ConcurrentHashMap.newKeySet<Long>()
-    private val rootNode = DefaultMutableTreeNode("SVD Peripherals")
+    private val rootNode = DefaultMutableTreeNode(message("periph.root"))
     private val treeModel = DefaultTreeModel(rootNode)
     private val svdTree = SimpleTree(treeModel)
 
     private val filterField = SearchTextField(false).apply {
-        textEditor.emptyText.text = "筛选外设或寄存器 (如 GPIOB, ODR, SCB)..."
+        textEditor.emptyText.text = message("periph.filter")
     }
     private val statusLine = PeripheralStatusLine()
     private val statusLabel = statusLine.lastOperation
     private val writeValueField = JBTextField(14).apply {
-        emptyText.text = "0x... / 0b... / 十进制"
+        emptyText.text = message("periph.write.hint")
     }
-    private val selectedTargetLabel = JBLabel("选中寄存器或位域以在线写入")
+    private val selectedTargetLabel = JBLabel(message("periph.write.select"))
 
     init {
         border = JBUI.Borders.empty()
@@ -102,7 +105,7 @@ class PeripheralRegistersPanel(
         val corePanel = JPanel(BorderLayout()).apply {
             val header = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
                 border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
-                add(JBLabel("CPU Core Registers"))
+                add(JBLabel(message("periph.cpu")))
             }
             add(header, BorderLayout.NORTH)
             add(JBScrollPane(coreTable).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
@@ -111,18 +114,18 @@ class PeripheralRegistersPanel(
         // Right pane: CLion-style Peripherals SimpleToolWindowPanel
         val svdToolPanel = SimpleToolWindowPanel(false, true)
         val toolbarActions = DefaultActionGroup().apply {
-            add(object : DumbAwareAction("Load .svd File...", "加载芯片厂商 CMSIS-SVD 外设描述文件", AllIcons.Actions.MenuOpen) {
+            add(object : DumbAwareAction(message("periph.svd.load"), message("periph.svd.load.hint"), AllIcons.Actions.MenuOpen) {
                 override fun actionPerformed(e: AnActionEvent) = chooseAndLoadSvdFile()
             })
-            add(object : DumbAwareAction("Refresh Selected Peripheral", "从硬件重新读取当前选中的外设或寄存器", AllIcons.Actions.Refresh) {
+            add(object : DumbAwareAction(message("periph.refresh"), message("periph.refresh.hint"), AllIcons.Actions.Refresh) {
                 override fun actionPerformed(e: AnActionEvent) = readSelectedTreeItem(includeSideEffectRegisters = true)
             })
-            add(object : DumbAwareAction("Load STM32F4 / Cortex-M Preset", "加载内置 Cortex-M4 与 STM32F4 GPIO/RCC 预设", ProbeIcons.Mcu) {
+            add(object : DumbAwareAction(message("periph.preset"), message("periph.preset.hint"), ProbeIcons.Mcu) {
                 override fun actionPerformed(e: AnActionEvent) = loadBuiltInPreset()
             })
             addSeparator()
             for (radix in DisplayRadix.entries) {
-                add(object : ToggleAction("Display as ${radix.label}", "切换寄存器数值显示进制 (${radix.label})", null) {
+                add(object : ToggleAction(message("periph.radix.action", radix.label), message("periph.radix.hint", radix.label), null) {
                     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
                     override fun isSelected(e: AnActionEvent): Boolean = currentRadix == radix
                     override fun setSelected(e: AnActionEvent, state: Boolean) {
@@ -155,12 +158,12 @@ class PeripheralRegistersPanel(
                 val path = svdTree.getPathForLocation(x, y)
                 if (path != null) svdTree.selectionPath = path
                 val popupGroup = DefaultActionGroup().apply {
-                    add(object : DumbAwareAction("Refresh Value from Hardware", null, AllIcons.Actions.Refresh) {
+                    add(object : DumbAwareAction(message("periph.value.refresh"), null, AllIcons.Actions.Refresh) {
                         override fun actionPerformed(e: AnActionEvent) = readSelectedTreeItem(includeSideEffectRegisters = true)
                     })
                     addSeparator()
                     for (radix in DisplayRadix.entries) {
-                        add(object : ToggleAction("Number Format: ${radix.label}") {
+                        add(object : ToggleAction(message("periph.radix.menu", radix.label)) {
                             override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
                             override fun isSelected(e: AnActionEvent): Boolean = currentRadix == radix
                             override fun setSelected(e: AnActionEvent, state: Boolean) {
@@ -172,7 +175,7 @@ class PeripheralRegistersPanel(
                         })
                     }
                     addSeparator()
-                    add(object : DumbAwareAction("Load .svd File...", null, AllIcons.Actions.MenuOpen) {
+                    add(object : DumbAwareAction(message("periph.svd.load"), null, AllIcons.Actions.MenuOpen) {
                         override fun actionPerformed(e: AnActionEvent) = chooseAndLoadSvdFile()
                     })
                 }
@@ -220,11 +223,11 @@ class PeripheralRegistersPanel(
                             }
                             append(" = ${formatByRadix(cached, obj.register.sizeBits)}", valAttr)
                         } else if (!obj.register.access.isReadable) {
-                            append(" = <write-only>", SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
+                            append(message("periph.wo"), SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
                         } else if (obj.register.hasReadSideEffects) {
-                            append(" = <read side-effect, click Refresh>", SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
+                            append(message("periph.read.side"), SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
                         } else {
-                            append(" = <click to read>", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                            append(message("periph.read.click"), SimpleTextAttributes.GRAYED_ATTRIBUTES)
                         }
                         if (obj.register.description.isNotBlank()) {
                             append("  ${obj.register.description}", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
@@ -305,7 +308,7 @@ class PeripheralRegistersPanel(
                 border = JBUI.Borders.empty()
                 add(selectedTargetLabel)
                 add(writeValueField)
-                add(JButton("Write").apply {
+                add(JButton(message("periph.write")).apply {
                     addActionListener { writeSelectedRegisterOrField() }
                 })
             }
@@ -333,7 +336,7 @@ class PeripheralRegistersPanel(
         } else {
             val coreOnly = SvdParser.parse(BuiltInSvdPresets.CORTEX_M_CORE_ONLY_SVD)
             currentSvdDevice = coreOnly
-            statusLabel.text = "Cortex-M Core SVD (${coreOnly.peripherals.size} peripherals)"
+            statusLabel.text = message("periph.core.count", coreOnly.peripherals.size)
             rebuildSvdTree()
         }
     }
@@ -355,8 +358,8 @@ class PeripheralRegistersPanel(
 
     private fun chooseAndLoadSvdFile() {
         val descriptor = FileChooserDescriptorFactory.createSingleFileDescriptor("svd")
-            .withTitle("Load CMSIS-SVD File")
-            .withDescription("选择芯片对应的 .svd 外设寄存器描述文件")
+            .withTitle(message("periph.svd.title"))
+            .withDescription(message("periph.svd.description"))
         val chosen = FileChooser.chooseFile(descriptor, project, null) ?: return
         loadSvdFromFile(chosen.path)
     }
@@ -412,7 +415,7 @@ class PeripheralRegistersPanel(
     private fun loadSvdFromFile(path: String) {
         val f = File(path)
         if (!f.isFile) {
-            Messages.showWarningDialog(project, "未找到 SVD 文件: $path", "加载 SVD 失败")
+            Messages.showWarningDialog(project, message("periph.svd.missing", path), message("periph.svd.failed"))
             return
         }
         Thread({
@@ -420,12 +423,12 @@ class PeripheralRegistersPanel(
                 val device = SvdParser.parse(f)
                 ApplicationManager.getApplication().invokeLater {
                     currentSvdDevice = device
-                    statusLabel.text = "${device.name} (${device.peripherals.size} peripherals)"
+                    statusLabel.text = message("periph.svd.count", device.name, device.peripherals.size)
                     rebuildSvdTree()
                 }
             } catch (t: Throwable) {
                 ApplicationManager.getApplication().invokeLater {
-                    Messages.showErrorDialog(project, "解析 SVD 失败: ${t.message}", "SVD 错误")
+                    Messages.showErrorDialog(project, message("periph.svd.parse", t.message), message("periph.svd.error"))
                 }
             }
         }, "probe-rs-svd-loader").apply { isDaemon = true; start() }
@@ -434,7 +437,7 @@ class PeripheralRegistersPanel(
     private fun loadBuiltInPreset() {
         val device = SvdParser.parse(BuiltInSvdPresets.STM32F4_CORTEX_M4_SVD)
         currentSvdDevice = device
-        statusLabel.text = "STM32F4 / Cortex-M4 Preset (${device.peripherals.size} peripherals)"
+        statusLabel.text = message("periph.preset.count", device.peripherals.size)
         rebuildSvdTree()
     }
 
@@ -487,7 +490,7 @@ class PeripheralRegistersPanel(
 
     private fun readSingleRegister(peripheral: SvdPeripheral, register: SvdRegister, allowSideEffects: Boolean) {
         if (!register.access.isReadable) {
-            statusLabel.text = "${peripheral.name}.${register.name} is write-only"
+            statusLabel.text = message("periph.wo.register", peripheral.name, register.name)
             return
         }
         if (register.hasReadSideEffects && !allowSideEffects) {
@@ -499,7 +502,7 @@ class PeripheralRegistersPanel(
         dapClient.readMemory(addrHex, expectedBytes).whenComplete { res, err ->
             ApplicationManager.getApplication().invokeLater {
                 if (err != null || res == null || res.data.size < expectedBytes) {
-                    statusLabel.text = "Read failed: ${err?.cause?.message ?: err?.message ?: "incomplete"}"
+                    statusLabel.text = message("periph.read.failed", err?.cause?.message ?: err?.message ?: message("periph.read.incomplete"))
                     return@invokeLater
                 }
                 val value = decodeLittleEndian(res.data)
@@ -518,14 +521,14 @@ class PeripheralRegistersPanel(
     private fun writeSelectedRegisterOrField() {
         val node = svdTree.lastSelectedPathComponent as? DefaultMutableTreeNode ?: return
         val parsedInput = parseNumericLiteral(writeValueField.text) ?: run {
-            Messages.showWarningDialog(project, "请输入合法的十六进制 (0x...)、二进制 (0b...) 或十进制数值", "格式错误")
+            Messages.showWarningDialog(project, message("periph.number.invalid"), message("periph.format.error"))
             return
         }
 
         when (val uo = node.userObject) {
             is PeripheralRegEntry -> {
                 if (!uo.register.access.isWritable) {
-                    Messages.showWarningDialog(project, "寄存器 ${uo.register.name} 为只读 (Read-Only)，不可写入。", "只读保护")
+                    Messages.showWarningDialog(project, message("periph.ro.register", uo.register.name), message("periph.ro"))
                     return
                 }
                 val addr = uo.peripheral.absoluteAddress(uo.register)
@@ -533,22 +536,22 @@ class PeripheralRegistersPanel(
             }
             is PeripheralFieldEntry -> {
                 if (!uo.register.access.isWritable || uo.field.access?.isWritable == false) {
-                    Messages.showWarningDialog(project, "该位域或所属寄存器为只读，不可写入。", "只读保护")
+                    Messages.showWarningDialog(project, message("periph.ro.field"), message("periph.ro"))
                     return
                 }
                 if (!uo.register.access.isReadable) {
                     Messages.showWarningDialog(
                         project,
-                        "${uo.register.name} 为只写寄存器，无法执行安全的读-改-写位域更新，请选中整个寄存器节点直接写入完整字。",
-                        "只写寄存器保护"
+                        message("periph.wo.field", uo.register.name),
+                        message("periph.wo.title")
                     )
                     return
                 }
                 if (uo.register.hasReadSideEffects) {
                     val ok = Messages.showYesNoDialog(
                         project,
-                        "${uo.register.name} 带有读取副作用 (${uo.register.readAction})，位域读-改-写可能会改变硬件标志位，是否继续？",
-                        "读取副作用确认",
+                        message("periph.side.confirm", uo.register.name, uo.register.readAction),
+                        message("periph.side.title"),
                         Messages.getWarningIcon()
                     )
                     if (ok != Messages.YES) return
@@ -558,7 +561,7 @@ class PeripheralRegistersPanel(
                 dapClient.readMemory(formatHexAddress(addr, padDigits = 1), expectedBytes).whenComplete { res, err ->
                     ApplicationManager.getApplication().invokeLater {
                         if (err != null || res == null || res.data.size < expectedBytes) {
-                            statusLabel.text = "RMW read failed: ${err?.cause?.message ?: err?.message}"
+                            statusLabel.text = message("periph.rmw.failed", err?.cause?.message ?: err?.message)
                             return@invokeLater
                         }
                         val current = decodeLittleEndian(res.data)
@@ -567,7 +570,7 @@ class PeripheralRegistersPanel(
                     }
                 }
             }
-            else -> Messages.showInfoMessage(project, "请先选中一个寄存器或位域节点", "提示")
+            else -> Messages.showInfoMessage(project, message("periph.select"), message("periph.select.title"))
         }
     }
 
@@ -576,11 +579,11 @@ class PeripheralRegistersPanel(
         dapClient.writeMemory(formatHexAddress(addr, padDigits = 1), bytes).whenComplete { _, err ->
             ApplicationManager.getApplication().invokeLater {
                 if (err != null) {
-                    statusLabel.text = "Write failed: ${err.cause?.message ?: err.message}"
+                    statusLabel.text = message("periph.write.failed", err.cause?.message ?: err.message)
                 } else {
                     cachedRegisterValues[addr] = newValue
                     changedRegisterAddresses.add(addr)
-                    statusLabel.text = "Wrote ${peripheral.name}.${register.name} = ${formatHexAddress(newValue)}"
+                    statusLabel.text = message("periph.write.result", formatHexAddress(newValue), peripheral.name, register.name)
                     svdTree.repaint()
                 }
             }
@@ -588,7 +591,7 @@ class PeripheralRegistersPanel(
     }
 
     private inner class CoreRegisterTableModel : AbstractTableModel() {
-        private val cols = arrayOf("Register", "Value", "Change")
+        private val cols = arrayOf(message("periph.register"), message("periph.value"), message("periph.change"))
         private var rows: List<DapVariable> = emptyList()
 
         fun setRegisters(list: List<DapVariable>) {
@@ -607,7 +610,7 @@ class PeripheralRegistersPanel(
             return when (columnIndex) {
                 0 -> r.name
                 1 -> r.value
-                2 -> if (r.name in changedCoreNames) "changed" else ""
+                2 -> if (r.name in changedCoreNames) message("periph.changed") else ""
                 else -> ""
             }
         }
@@ -623,7 +626,7 @@ class PeripheralRegistersPanel(
                         changedCoreNames.add(reg.name)
                         fireTableRowsUpdated(rowIndex, rowIndex)
                     } else {
-                        statusLabel.text = "Set register failed: ${err?.cause?.message ?: err?.message}"
+                        statusLabel.text = message("periph.set.failed", err?.cause?.message ?: err?.message)
                     }
                 }
             }
@@ -665,8 +668,8 @@ class PeripheralRegistersPanel(
 }
 
 internal class PeripheralStatusLine : JPanel(BorderLayout()) {
-    val target = JBLabel("Target connecting").apply { font = font.deriveFont(Font.BOLD) }
-    val lastOperation = JBLabel("Ready").apply { horizontalAlignment = SwingConstants.TRAILING }
+    val target = JBLabel(message("periph.connecting")).apply { font = font.deriveFont(Font.BOLD) }
+    val lastOperation = JBLabel(message("periph.ready")).apply { horizontalAlignment = SwingConstants.TRAILING }
 
     init {
         add(target, BorderLayout.WEST)
@@ -674,7 +677,7 @@ internal class PeripheralStatusLine : JPanel(BorderLayout()) {
     }
 
     fun setRunning(running: Boolean) {
-        target.text = if (running) "Target running" else "Target halted"
+        target.text = if (running) message("periph.running") else message("periph.halted")
         target.foreground = if (running) JBColor(0x166534, 0x81CB8B) else JBColor(0x895A00, 0xF1C76A)
     }
 }
@@ -684,7 +687,7 @@ internal class CoreRegisterRenderer : DefaultTableCellRenderer() {
         table: JTable, value: Any?, isSelected: Boolean, hasFocus: Boolean, row: Int, column: Int
     ): Component {
         super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
-        val changed = table.model.getValueAt(table.convertRowIndexToModel(row), 2) == "changed"
+        val changed = table.model.getValueAt(table.convertRowIndexToModel(row), 2)?.toString()?.isNotEmpty() == true
         foreground = when {
             isSelected -> table.selectionForeground
             changed -> JBColor(0xAF2635, 0xFF838C)

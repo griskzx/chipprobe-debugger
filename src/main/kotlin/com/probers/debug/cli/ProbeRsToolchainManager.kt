@@ -1,5 +1,6 @@
 package com.probers.debug.cli
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.google.gson.JsonParser
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.PathManager
@@ -235,10 +236,10 @@ object ProbeRsToolchainManager {
         val managedRoot = runCatching { managedToolchainsRootDir().canonicalPath }.getOrNull()
         val canonicalResolved = if (exists) runCatching { file.canonicalPath }.getOrDefault(file.absolutePath) else resolved
         val source = when {
-            !exists -> "未安装"
-            managedRoot != null && canonicalResolved.startsWith(managedRoot) -> "IDE 受管工具链"
-            explicitValue.isNotBlank() && explicitValue != "probe-rs" && explicitValue != MANAGED_SENTINEL -> "自定义独立路径"
-            else -> "系统环境自动检测"
+            !exists -> message("tool.missing")
+            managedRoot != null && canonicalResolved.startsWith(managedRoot) -> message("tool.managed")
+            explicitValue.isNotBlank() && explicitValue != "probe-rs" && explicitValue != MANAGED_SENTINEL -> message("tool.custom")
+            else -> message("tool.system")
         }
         val version = if (exists) queryVersion(resolved, customEnv, passParentEnvs) else null
         return InstalledToolchainStatus(
@@ -251,10 +252,10 @@ object ProbeRsToolchainManager {
 
     fun fetchLatestReleaseInfo(
         spec: PlatformArchiveSpec = detectHostPlatformSpec()
-            ?: throw IllegalStateException("当前操作系统或 CPU 架构暂不支持自动下载预编译 probe-rs，请手动安装后选择自定义路径。"),
+            ?: throw IllegalStateException(message("tool.unsupported")),
         indicator: ProgressIndicator? = null
     ): ReleaseAssetInfo {
-        indicator?.text = "正在查询 probe-rs 最新官方发行版..."
+        indicator?.text = message("tool.query")
         val apiUrl = "https://api.github.com/repos/probe-rs/probe-rs/releases/latest"
         val apiParsed = runCatching {
             val jsonText = HttpRequests.request(apiUrl)
@@ -312,7 +313,7 @@ object ProbeRsToolchainManager {
         installRootDir: File = managedToolchainsRootDir()
     ): InstalledToolchainStatus {
         val spec = detectHostPlatformSpec()
-            ?: throw IllegalStateException("当前平台 (${System.getProperty("os.name")} / ${System.getProperty("os.arch")}) 暂无官方预编译包，请使用 cargo install probe-rs-tools 安装。")
+            ?: throw IllegalStateException(message("tool.no.archive", System.getProperty("os.name"), System.getProperty("os.arch")))
 
         val release = fetchLatestReleaseInfo(spec, indicator)
         installRootDir.mkdirs()
@@ -320,7 +321,7 @@ object ProbeRsToolchainManager {
         val tempDir = File(installRootDir, ".download-${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val archiveFile = File(tempDir, release.archiveFileName)
-            indicator?.text = "正在下载 ${release.archiveFileName} (${release.versionTag})..."
+            indicator?.text = message("tool.download", release.archiveFileName, release.versionTag)
             HttpRequests.request(release.archiveUrl)
                 .productNameAsUserAgent()
                 .connectTimeout(15_000)
@@ -328,11 +329,11 @@ object ProbeRsToolchainManager {
                 .saveToFile(archiveFile, indicator)
 
             if (!archiveFile.isFile || archiveFile.length() < 1024L) {
-                throw IllegalStateException("下载的归档文件无效或为空: ${archiveFile.name}")
+                throw IllegalStateException(message("tool.archive.invalid", archiveFile.name))
             }
 
             if (!release.sha256Url.isNullOrBlank()) {
-                indicator?.text = "正在校验 SHA-256 签名..."
+                indicator?.text = message("tool.hash.check")
                 val expectedSha = runCatching {
                     HttpRequests.request(release.sha256Url)
                         .productNameAsUserAgent()
@@ -347,12 +348,12 @@ object ProbeRsToolchainManager {
                 if (!expectedSha.isNullOrBlank() && expectedSha.matches(Regex("[0-9a-f]{64}"))) {
                     val actualSha = computeSha256Hex(archiveFile)
                     if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                        throw SecurityException("SHA-256 校验失败: 期望 $expectedSha，实际 $actualSha")
+                        throw SecurityException(message("tool.hash.invalid", expectedSha, actualSha))
                     }
                 }
             }
 
-            indicator?.text = "正在解压 probe-rs 工具链..."
+            indicator?.text = message("tool.extract")
             val extractDir = File(tempDir, "extracted").apply { mkdirs() }
             if (release.isZip) {
                 extractZipArchive(archiveFile, extractDir)
@@ -362,7 +363,7 @@ object ProbeRsToolchainManager {
 
             val extractedBin = extractDir.walkTopDown()
                 .firstOrNull { it.isFile && it.name.equals(release.binaryName, ignoreCase = release.isZip) }
-                ?: throw IllegalStateException("在归档包中未找到 ${release.binaryName}")
+                ?: throw IllegalStateException(message("tool.missing.binary", release.binaryName))
 
             if (!release.isZip) {
                 extractedBin.setExecutable(true, false)
@@ -388,11 +389,11 @@ object ProbeRsToolchainManager {
 
             val finalBinary = File(targetDir, release.binaryName)
             if (!finalBinary.isFile) {
-                throw IllegalStateException("安装失败: 未生成 ${finalBinary.absolutePath}")
+                throw IllegalStateException(message("tool.install.failed", finalBinary.absolutePath))
             }
 
             val finalVersion = queryVersion(finalBinary.absolutePath)
-                ?: throw IllegalStateException("下载的 probe-rs 无法在当前系统正常启动 (--version 校验失败)")
+                ?: throw IllegalStateException(message("tool.version.failed"))
 
             ProbeRsToolchainSettings.getInstanceOrNull()?.apply {
                 managedExecutablePath = finalBinary.absolutePath
@@ -404,7 +405,7 @@ object ProbeRsToolchainManager {
                 resolvedPath = finalBinary.absolutePath,
                 exists = true,
                 versionText = finalVersion,
-                sourceLabel = "IDE 受管工具链"
+                sourceLabel = message("tool.managed")
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }
@@ -432,7 +433,7 @@ object ProbeRsToolchainManager {
                 val outFile = File(destDir, entry.name)
                 val canonicalOut = outFile.canonicalPath
                 if (!canonicalOut.startsWith(canonicalDest)) {
-                    throw SecurityException("拒绝解压越界路径: ${entry.name}")
+                    throw SecurityException(message("tool.unsafe.path", entry.name))
                 }
                 if (entry.isDirectory) {
                     outFile.mkdirs()
@@ -455,10 +456,10 @@ object ProbeRsToolchainManager {
         val finished = proc.waitFor(60, TimeUnit.SECONDS)
         if (!finished) {
             proc.destroyForcibly()
-            throw IllegalStateException("解压 ${tarFile.name} 超时")
+            throw IllegalStateException(message("tool.extract.timeout", tarFile.name))
         }
         if (proc.exitValue() != 0) {
-            throw IllegalStateException("调用 tar 解压失败 (exit=${proc.exitValue()}): ${output.trim()}")
+            throw IllegalStateException(message("tool.extract.failed", proc.exitValue(), output.trim()))
         }
     }
 }

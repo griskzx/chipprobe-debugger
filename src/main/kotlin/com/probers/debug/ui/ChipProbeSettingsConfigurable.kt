@@ -1,6 +1,7 @@
 package com.probers.debug.ui
 
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
@@ -11,6 +12,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.JBColor
 import com.intellij.ui.TitledSeparator
@@ -27,63 +29,78 @@ import com.intellij.util.ui.UIUtil
 import com.probers.debug.cli.ProbeRsToolchainManager
 import com.probers.debug.cli.ProbeRsToolchainSettings
 import com.probers.debug.env.ChipProbeProjectEnvService
+import com.probers.debug.i18n.ChipProbeBundle
+import com.probers.debug.i18n.ChipProbeBundle.message
+import com.probers.debug.i18n.ChipProbeLanguage
+import com.probers.debug.i18n.ChipProbeLanguageSettings
 import com.probers.debug.model.ProbeRsToolchainMode
 import java.awt.BorderLayout
 import java.awt.FlowLayout
 import java.io.File
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.DefaultListCellRenderer
+import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.table.DefaultTableModel
 
 class ChipProbeSettingsConfigurable(private val project: Project) : SearchableConfigurable {
 
+    private val languageSettings get() = ApplicationManager.getApplication().getService(ChipProbeLanguageSettings::class.java)
+    private val languageCombo = ComboBox(ChipProbeLanguage.entries.toTypedArray()).apply {
+        renderer = object : DefaultListCellRenderer() {
+            override fun getListCellRendererComponent(list: JList<*>?, value: Any?, index: Int, selected: Boolean, focused: Boolean) =
+                super.getListCellRendererComponent(list, when (value) {
+                    ChipProbeLanguage.FOLLOW_IDE -> message("settings.language.follow")
+                    ChipProbeLanguage.SIMPLIFIED_CHINESE -> message("settings.language.zh")
+                    ChipProbeLanguage.ENGLISH -> message("settings.language.en")
+                    else -> ""
+                }, index, selected, focused)
+        }
+    }
+    private var panel: JPanel? = null
+    private var lifetime: Disposable? = null
+    private var statusRevision = 0L
+    private val textBindings = mutableListOf<() -> Unit>()
+
+    private val envDescriptor = FileChooserDescriptorFactory.singleFile()
+    private val executableDescriptor = FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor()
     private val dotEnvFileField = TextFieldWithBrowseButton().apply {
-        addBrowseFolderListener(
-            project,
-            FileChooserDescriptorFactory.singleFile()
-                .withTitle("选择工程 .env 环境变量文件")
-        )
-        (textField as? JBTextField)?.emptyText?.text = "留空则自动读取工程 / Cargo 工作区下的 .env 文件；也可指定额外 .env 文件"
+        addBrowseFolderListener(project, envDescriptor)
     }
 
-    private val envTableModel = object : DefaultTableModel(arrayOf("变量名 (Key)", "变量值 (Value)"), 0) {
+    private val envTableModel = object : DefaultTableModel(arrayOf(message("settings.env.key"), message("settings.env.value")), 0) {
         override fun isCellEditable(row: Int, column: Int): Boolean = true
     }
     private val envTable = JBTable(envTableModel).apply {
-        emptyText.text = "点击 + 添加环境变量（与 .env 共存，同名冲突时覆盖 .env）"
+        emptyText.text = message("settings.env.empty")
         rowHeight = JBUI.scale(24)
         putClientProperty("terminateEditOnFocusLost", java.lang.Boolean.TRUE)
     }
 
     private val terminalGuideCheck = JBCheckBox(
-        "启动终端时提示并提供环境说明快捷入口",
+        message("settings.env.notice"),
         true
     )
 
     // Toolchain controls
     private val toolchainModeCombo = ComboBox(ProbeRsToolchainMode.entries.toTypedArray())
     private val customProbePathField = TextFieldWithBrowseButton().apply {
-        addBrowseFolderListener(
-            project,
-            FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor()
-                .withTitle("选择自定义独立安装的 probe-rs 可执行文件")
-        )
-        (textField as? JBTextField)?.emptyText?.text = "例如 /home/user/.cargo/bin/probe-rs"
+        addBrowseFolderListener(project, executableDescriptor)
     }
-    private val toolchainStatusLabel = JBLabel("正在检测当前 probe-rs 工具链状态...")
+    private val toolchainStatusLabel = JBLabel(message("settings.tools.detecting"))
     private val effectivePathField = JBTextField(20).apply {
         isEditable = false
-        accessibleContext.accessibleName = "生效的 probe-rs 路径"
+        accessibleContext.accessibleName = message("settings.exe.accessible")
     }
-    private val downloadManagedButton = JButton("下载 / 更新...", AllIcons.Actions.Download)
-    private val refreshToolchainButton = JButton("刷新状态", AllIcons.Actions.Refresh)
+    private val downloadManagedButton = JButton(message("settings.tools.download"), AllIcons.Actions.Download)
+    private val refreshToolchainButton = JButton(message("settings.tools.refresh"), AllIcons.Actions.Refresh)
 
     override fun getId(): String = ID
 
     override fun getDisplayName(): String = "ChipProbe Debugger"
 
-    override fun createComponent(): JComponent {
+    init {
         toolchainModeCombo.addActionListener {
             updateToolchainComponentStates()
             refreshToolchainStatusAsync()
@@ -95,7 +112,16 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
                 refreshToolchainStatusAsync()
             }
         }
+    }
 
+    override fun createComponent(): JComponent {
+        panel?.let { return it }
+        fun label(key: String) = JBLabel().apply {
+            textBindings.add { text = message(key) }
+        }
+        fun section(key: String) = TitledSeparator().apply {
+            textBindings.add { text = message(key) }
+        }
         val tablePanel = ToolbarDecorator.createDecorator(envTable)
             .setAddAction {
                 stopTableEditing()
@@ -118,14 +144,14 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
                 preferredSize = JBUI.size(260, 150)
             }
 
-        val openGuideLink = ActionLink("打开终端环境说明文件 (terminal-env-guide.md)") {
+        val openGuideLink = ActionLink(message("settings.env.guide")) {
             val svc = project.getService(ChipProbeProjectEnvService::class.java)
             svc.refresh { guideFile ->
                 val vf = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(guideFile)
                 if (vf != null) {
                     OpenFileDescriptor(project, vf).navigate(true)
                 } else {
-                    Messages.showInfoMessage(project, "说明文件路径: ${guideFile.absolutePath}", "终端环境说明")
+                    Messages.showInfoMessage(project, message("settings.env.file", guideFile.absolutePath), message("settings.env.guide.title"))
                 }
             }
         }
@@ -136,7 +162,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
         }
 
         val helpLabel = JBTextArea(
-            "工程 .env 与手动变量将同步至终端、Cargo、Rust Check/Fmt 和 ChipProbe。同名时手动变量优先。"
+            message("settings.env.help")
         ).apply {
             isEditable = false
             isFocusable = false
@@ -149,31 +175,72 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
         }
 
         val form = FormBuilder.createFormBuilder()
-            .addComponent(TitledSeparator("IDE 与终端环境变量"))
+            .addLabeledComponent(label("settings.language"), languageCombo)
+            .addVerticalGap(8)
+            .addComponent(section("settings.env.title"))
             .addComponent(helpLabel)
             .addVerticalGap(4)
-            .addLabeledComponent(".env 文件 (可选):", dotEnvFileField)
+            .addLabeledComponent(label("settings.env.path"), dotEnvFileField)
             .addComponent(tablePanel)
             .addComponent(terminalGuideCheck)
             .addComponent(openGuideLink)
             .addVerticalGap(10)
-            .addComponent(TitledSeparator("probe-rs 工具链"))
-            .addLabeledComponent("工具链方案:", toolchainModeCombo)
-            .addLabeledComponent("自定义可执行文件:", customProbePathField)
-            .addLabeledComponent("当前生效状态:", toolchainStatusLabel)
+            .addComponent(section("settings.tools.title"))
+            .addLabeledComponent(label("settings.tools.mode"), toolchainModeCombo)
+            .addLabeledComponent(label("settings.exe.custom"), customProbePathField)
+            .addLabeledComponent(label("settings.tools.status"), toolchainStatusLabel)
             // FormBuilder leaves a text field with a column count at its preferred width.
             // The panel fills the row while the field's preferred width stays independent of the path.
-            .addLabeledComponent(JBLabel("生效路径:").apply { labelFor = effectivePathField }, JPanel(BorderLayout()).apply {
+            .addLabeledComponent(label("settings.exe.path").apply { labelFor = effectivePathField }, JPanel(BorderLayout()).apply {
                 add(effectivePathField, BorderLayout.CENTER)
             })
             .addComponent(toolchainActions)
             .panel
 
         form.border = JBUI.Borders.empty(8)
+        textBindings.add {
+            envDescriptor.withTitle(message("settings.env.choose"))
+            executableDescriptor.withTitle(message("settings.exe.choose"))
+            (dotEnvFileField.textField as? JBTextField)?.emptyText?.text = message("settings.env.hint")
+            (customProbePathField.textField as? JBTextField)?.emptyText?.text = message("settings.exe.hint")
+            envTable.columnModel.getColumn(0).headerValue = message("settings.env.key")
+            envTable.columnModel.getColumn(1).headerValue = message("settings.env.value")
+            envTable.tableHeader.repaint()
+            envTable.emptyText.text = message("settings.env.empty")
+            effectivePathField.accessibleContext.accessibleName = message("settings.exe.accessible")
+            terminalGuideCheck.text = message("settings.env.notice")
+            downloadManagedButton.text = message("settings.tools.download")
+            refreshToolchainButton.text = message("settings.tools.refresh")
+            openGuideLink.text = message("settings.env.guide")
+            helpLabel.text = message("settings.env.help")
+            languageCombo.selectedItem = languageSettings.language
+            languageCombo.repaint()
+            val metrics = toolchainModeCombo.getFontMetrics(toolchainModeCombo.font)
+            toolchainModeCombo.prototypeDisplayValue = null
+            toolchainModeCombo.prototypeDisplayValue = ProbeRsToolchainMode.entries.maxBy { metrics.stringWidth(it.displayName) }
+            toolchainModeCombo.repaint()
+        }
+        textBindings.forEach { it() }
+        lifetime = Disposer.newDisposable().also { owner ->
+            ChipProbeBundle.subscribe(owner) {
+                textBindings.forEach { it() }
+                refreshToolchainStatusAsync()
+                form.revalidate()
+                form.repaint()
+            }
+        }
         reset()
         return JPanel(BorderLayout()).apply {
             add(form, BorderLayout.NORTH)
-        }
+        }.also { panel = it }
+    }
+
+    override fun disposeUIResources() {
+        statusRevision++
+        lifetime?.let(Disposer::dispose)
+        lifetime = null
+        textBindings.clear()
+        panel = null
     }
 
     private fun stopTableEditing() {
@@ -200,23 +267,25 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
     }
 
     private fun refreshToolchainStatusAsync() {
+        val request = ++statusRevision
         val tcMode = toolchainModeCombo.selectedItem as? ProbeRsToolchainMode ?: ProbeRsToolchainMode.AUTO_OR_MANAGED
         val probeToken = when (tcMode) {
             ProbeRsToolchainMode.CUSTOM_PATH -> customProbePathField.text.trim().ifEmpty { "probe-rs" }
             ProbeRsToolchainMode.IDE_MANAGED -> ProbeRsToolchainManager.MANAGED_SENTINEL
             ProbeRsToolchainMode.AUTO_OR_MANAGED -> "probe-rs"
         }
-        toolchainStatusLabel.text = "正在检测 probe-rs 状态..."
+        toolchainStatusLabel.text = message("settings.tools.check")
         toolchainStatusLabel.icon = null
         effectivePathField.text = ""
         effectivePathField.toolTipText = null
         toolchainStatusLabel.foreground = UIUtil.getLabelForeground()
         val baseDir = project.basePath?.let(::File)
-        Thread({
+        ApplicationManager.getApplication().executeOnPooledThread {
             val status = ProbeRsToolchainManager.inspectStatus(probeToken, baseDir = baseDir)
             ApplicationManager.getApplication().invokeLater({
+                if (request != statusRevision || project.isDisposed) return@invokeLater
                 if (status.exists) {
-                    val ver = status.versionText ?: "可执行文件就绪"
+                    val ver = status.versionText ?: message("settings.exe.ready")
                     toolchainStatusLabel.icon = AllIcons.General.InspectionsOK
                     toolchainStatusLabel.foreground = JBColor(0x1E7E34, 0x57A64A)
                     toolchainStatusLabel.text = "$ver (${status.sourceLabel})"
@@ -226,13 +295,14 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
                 } else {
                     toolchainStatusLabel.icon = AllIcons.General.Warning
                     toolchainStatusLabel.foreground = JBColor(0xB36B00, 0xE0A82E)
-                    toolchainStatusLabel.text = "未找到 probe-rs"
+                    toolchainStatusLabel.text = message("settings.exe.missing")
                 }
             }, ModalityState.any())
-        }, "chipprobe-settings-toolchain-check").apply { isDaemon = true; start() }
+        }
     }
 
     override fun isModified(): Boolean {
+        if (languageCombo.selectedItem != languageSettings.language) return true
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
         if (dotEnvFileField.text.trim() != envSvc.dotEnvFilePath) return true
         if (terminalGuideCheck.isSelected != envSvc.showTerminalGuideNotice) return true
@@ -254,20 +324,23 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
     override fun apply() {
         stopTableEditing()
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
-        envSvc.updateConfiguration(
-            dotEnvFilePath = dotEnvFileField.text.trim(),
-            manualEnvs = collectTableEnvs(),
-            showTerminalGuideNotice = terminalGuideCheck.isSelected
-        )
+        val path = dotEnvFileField.text.trim()
+        val variables = collectTableEnvs()
+        if (path != envSvc.dotEnvFilePath || variables != envSvc.manualEnvs ||
+            terminalGuideCheck.isSelected != envSvc.showTerminalGuideNotice) {
+            envSvc.updateConfiguration(path, variables, terminalGuideCheck.isSelected)
+        }
 
         ProbeRsToolchainSettings.getInstanceOrNull()?.apply {
             toolchainMode = toolchainModeCombo.selectedItem as? ProbeRsToolchainMode ?: ProbeRsToolchainMode.AUTO_OR_MANAGED
             customExecutablePath = customProbePathField.text.trim()
         }
-        refreshToolchainStatusAsync()
+        val language = languageCombo.selectedItem as ChipProbeLanguage
+        if (language == languageSettings.language) refreshToolchainStatusAsync() else languageSettings.select(language)
     }
 
     override fun reset() {
+        languageCombo.selectedItem = languageSettings.language
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
         dotEnvFileField.text = envSvc.dotEnvFilePath
         terminalGuideCheck.isSelected = envSvc.showTerminalGuideNotice

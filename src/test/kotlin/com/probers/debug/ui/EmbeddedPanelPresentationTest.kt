@@ -1,5 +1,6 @@
 package com.probers.debug.ui
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -26,9 +27,9 @@ class EmbeddedPanelPresentationTest {
         val bar = PeripheralStatusLine()
         bar.setRunning(false)
         bar.lastOperation.text = "GPIOB.ODR = 0x00000081"
-        assertEquals("Target halted", bar.target.text)
+        assertEquals(message("periph.halted"), bar.target.text)
         bar.setRunning(true)
-        assertEquals("Target running", bar.target.text)
+        assertEquals(message("periph.running"), bar.target.text)
         assertEquals("GPIOB.ODR = 0x00000081", bar.lastOperation.text)
     }
 

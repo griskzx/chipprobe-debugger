@@ -1,5 +1,6 @@
 package com.probers.debug.env
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
@@ -332,27 +333,27 @@ internal fun writeTerminalGuide(projectRoot: File, env: Map<String, String>): Fi
         }
     }
     val guide = buildString {
-        appendLine("# ChipProbe 终端与 IDE 环境变量说明")
+        appendLine(message("guide.title"))
         appendLine()
-        appendLine("插件手动输入 > 工程 .env 文件 > 系统/IDE 原有环境（无损追加）")
+        appendLine(message("guide.precedence"))
         appendLine()
-        appendLine("变量会追加到 IDE 终端、Cargo、Rust Check/Fmt 和 ChipProbe。官方 Cargo 运行配置显式填写的变量优先。")
-        appendLine("在终端中输入 `env` 或 `echo \$变量名`（例如 `echo \$BUS_TAP_HOST`）即可查看已注入的变量；注意 `echo \$PATH` 仅显示可执行程序搜索路径。")
+        appendLine(message("guide.targets"))
+        appendLine(message("guide.inspect"))
         appendLine()
-        appendLine("若终端标签页在修改前已打开，请点击终端工具栏 **+** 新建标签页，或在当前 POSIX 终端的工程根目录执行以下命令立即加载新增或更新的变量。")
+        appendLine(message("guide.reload"))
         appendLine()
         appendLine("```sh")
         appendLine(". ./.idea/chipprobe/chipprobe-env.sh")
         appendLine("```")
         appendLine()
-        appendLine("移除变量后，请新建标签页以使用恢复后的环境。")
+        appendLine(message("guide.after.remove"))
         appendLine()
-        appendLine("## 当前同步的变量名")
+        appendLine(message("guide.names"))
         appendLine()
-        if (env.isEmpty()) appendLine("可在工程根目录创建 `.env` 或在 ChipProbe 设置中手动添加环境变量。")
+        if (env.isEmpty()) appendLine(message("guide.create"))
         else {
             for (key in entries.keys) append("- `").append(key).appendLine("`")
-            if (entries.size < env.size) appendLine("部分变量名不符合 POSIX Shell 标识符规范，仅对 IDE 进程生效。")
+            if (entries.size < env.size) appendLine(message("guide.identifiers"))
         }
     }
     writePrivateFile(directory.resolve("chipprobe-env.sh"), script)

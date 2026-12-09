@@ -1,13 +1,17 @@
 package com.probers.debug.ui
 
+import com.probers.debug.i18n.ChipProbeBundle.message
+
 object BuiltInSvdPresets {
+    private fun description(key: String) = message(key).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
     /**
      * Architecture-generic ARM Cortex-M System Control Space (SCB, SysTick, DWT) valid across Cortex-M3/M4/M7/M33.
      */
-    val CORTEX_M_CORE_ONLY_SVD: String = """
+    val CORTEX_M_CORE_ONLY_SVD: String get() = """
         <device schemaVersion="1.1">
           <name>ARM_CortexM_Core_Preset</name>
-          <description>ARM Cortex-M System Control Block, SysTick &amp; DWT</description>
+          <description>${description("preset.core")}</description>
           <width>32</width>
           <size>32</size>
           <access>read-write</access>
@@ -15,7 +19,7 @@ object BuiltInSvdPresets {
             <peripheral>
               <name>SCB</name>
               <groupName>Cortex-M</groupName>
-              <description>System Control Block</description>
+              <description>${description("preset.scb")}</description>
               <baseAddress>0xE000ED00</baseAddress>
               <registers>
                 <register><name>CPUID</name><addressOffset>0x00</addressOffset><access>read-only</access></register>
@@ -31,7 +35,7 @@ object BuiltInSvdPresets {
             <peripheral>
               <name>SYST</name>
               <groupName>Cortex-M</groupName>
-              <description>SysTick Timer</description>
+              <description>${description("preset.syst")}</description>
               <baseAddress>0xE000E010</baseAddress>
               <registers>
                 <register><name>CSR</name><addressOffset>0x00</addressOffset></register>
@@ -42,7 +46,7 @@ object BuiltInSvdPresets {
             <peripheral>
               <name>DWT</name>
               <groupName>Cortex-M</groupName>
-              <description>Data Watchpoint and Trace Unit</description>
+              <description>${description("preset.dwt")}</description>
               <baseAddress>0xE0001000</baseAddress>
               <registers>
                 <register><name>CTRL</name><addressOffset>0x00</addressOffset></register>
@@ -57,10 +61,10 @@ object BuiltInSvdPresets {
      * Built-in CMSIS-SVD preset covering ARM Cortex-M4 System Control Block (SCB),
      * SysTick, DWT cycle counter, and STM32F4 RCC + GPIOA/GPIOB/GPIOC (including NUCLEO-F439ZI LEDs PB0/PB7/PB14 & Button PC13).
      */
-    val STM32F4_CORTEX_M4_SVD: String = """
+    val STM32F4_CORTEX_M4_SVD: String get() = """
         <device schemaVersion="1.1" xmlns:xs="http://www.w3.org/2001/XMLSchema-instance">
           <name>STM32F4xx_CortexM4_Preset</name>
-          <description>Built-in Cortex-M4 Core &amp; STM32F4 GPIO/RCC Quick Preset</description>
+          <description>${description("preset.stm32")}</description>
           <width>32</width>
           <size>32</size>
           <access>read-write</access>
@@ -68,12 +72,12 @@ object BuiltInSvdPresets {
             <peripheral>
               <name>SCB</name>
               <groupName>Cortex-M4</groupName>
-              <description>System Control Block</description>
+              <description>${description("preset.scb")}</description>
               <baseAddress>0xE000ED00</baseAddress>
               <registers>
                 <register>
                   <name>CPUID</name>
-                  <description>CPUID Base Register</description>
+                  <description>${description("preset.cpuid")}</description>
                   <addressOffset>0x00</addressOffset>
                   <access>read-only</access>
                   <fields>
@@ -84,7 +88,7 @@ object BuiltInSvdPresets {
                 </register>
                 <register>
                   <name>ICSR</name>
-                  <description>Interrupt Control and State Register</description>
+                  <description>${description("preset.icsr")}</description>
                   <addressOffset>0x04</addressOffset>
                   <fields>
                     <field><name>VECTACTIVE</name><bitOffset>0</bitOffset><bitWidth>9</bitWidth></field>
@@ -96,12 +100,12 @@ object BuiltInSvdPresets {
                 </register>
                 <register>
                   <name>VTOR</name>
-                  <description>Vector Table Offset Register</description>
+                  <description>${description("preset.vtor")}</description>
                   <addressOffset>0x08</addressOffset>
                 </register>
                 <register>
                   <name>CCR</name>
-                  <description>Configuration and Control Register</description>
+                  <description>${description("preset.ccr")}</description>
                   <addressOffset>0x14</addressOffset>
                   <fields>
                     <field><name>UNALIGN_TRP</name><bitOffset>3</bitOffset><bitWidth>1</bitWidth></field>
@@ -111,22 +115,22 @@ object BuiltInSvdPresets {
                 </register>
                 <register>
                   <name>CFSR</name>
-                  <description>Configurable Fault Status Register</description>
+                  <description>${description("preset.cfsr")}</description>
                   <addressOffset>0x28</addressOffset>
                 </register>
                 <register>
                   <name>HFSR</name>
-                  <description>HardFault Status Register</description>
+                  <description>${description("preset.hfsr")}</description>
                   <addressOffset>0x2C</addressOffset>
                 </register>
                 <register>
                   <name>MMFAR</name>
-                  <description>MemManage Fault Address Register</description>
+                  <description>${description("preset.mmfar")}</description>
                   <addressOffset>0x34</addressOffset>
                 </register>
                 <register>
                   <name>BFAR</name>
-                  <description>BusFault Address Register</description>
+                  <description>${description("preset.bfar")}</description>
                   <addressOffset>0x38</addressOffset>
                 </register>
               </registers>
@@ -134,12 +138,12 @@ object BuiltInSvdPresets {
             <peripheral>
               <name>SYST</name>
               <groupName>Cortex-M4</groupName>
-              <description>SysTick Timer</description>
+              <description>${description("preset.syst")}</description>
               <baseAddress>0xE000E010</baseAddress>
               <registers>
                 <register>
                   <name>CSR</name>
-                  <description>SysTick Control and Status Register</description>
+                  <description>${description("preset.csr")}</description>
                   <addressOffset>0x00</addressOffset>
                   <fields>
                     <field><name>ENABLE</name><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>
@@ -148,37 +152,37 @@ object BuiltInSvdPresets {
                     <field><name>COUNTFLAG</name><bitOffset>16</bitOffset><bitWidth>1</bitWidth></field>
                   </fields>
                 </register>
-                <register><name>RVR</name><description>Reload Value Register</description><addressOffset>0x04</addressOffset></register>
-                <register><name>CVR</name><description>Current Value Register</description><addressOffset>0x08</addressOffset></register>
+                <register><name>RVR</name><description>${description("preset.rvr")}</description><addressOffset>0x04</addressOffset></register>
+                <register><name>CVR</name><description>${description("preset.cvr")}</description><addressOffset>0x08</addressOffset></register>
               </registers>
             </peripheral>
             <peripheral>
               <name>DWT</name>
               <groupName>Cortex-M4</groupName>
-              <description>Data Watchpoint and Trace Unit</description>
+              <description>${description("preset.dwt")}</description>
               <baseAddress>0xE0001000</baseAddress>
               <registers>
                 <register>
                   <name>CTRL</name>
-                  <description>Control Register</description>
+                  <description>${description("preset.ctrl")}</description>
                   <addressOffset>0x00</addressOffset>
                   <fields>
                     <field><name>CYCCNTENA</name><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>
                     <field><name>NUMCOMP</name><bitOffset>28</bitOffset><bitWidth>4</bitWidth></field>
                   </fields>
                 </register>
-                <register><name>CYCCNT</name><description>Cycle Count Register</description><addressOffset>0x04</addressOffset></register>
+                <register><name>CYCCNT</name><description>${description("preset.cycle")}</description><addressOffset>0x04</addressOffset></register>
               </registers>
             </peripheral>
             <peripheral>
               <name>RCC</name>
               <groupName>STM32F4</groupName>
-              <description>Reset and Clock Control</description>
+              <description>${description("preset.rcc")}</description>
               <baseAddress>0x40023800</baseAddress>
               <registers>
                 <register>
                   <name>CR</name>
-                  <description>Clock Control Register</description>
+                  <description>${description("preset.clock")}</description>
                   <addressOffset>0x00</addressOffset>
                   <fields>
                     <field><name>HSION</name><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>
@@ -191,7 +195,7 @@ object BuiltInSvdPresets {
                 </register>
                 <register>
                   <name>AHB1ENR</name>
-                  <description>AHB1 Peripheral Clock Enable Register</description>
+                  <description>${description("preset.ahb")}</description>
                   <addressOffset>0x30</addressOffset>
                   <fields>
                     <field><name>GPIOAEN</name><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>
@@ -207,12 +211,12 @@ object BuiltInSvdPresets {
             <peripheral>
               <name>GPIOB</name>
               <groupName>GPIO</groupName>
-              <description>General-purpose I/Os Port B (NUCLEO LD1=PB0, LD2=PB7, LD3=PB14)</description>
+              <description>${description("preset.gpiob")}</description>
               <baseAddress>0x40020400</baseAddress>
               <registers>
                 <register>
                   <name>MODER</name>
-                  <description>GPIO port mode register (00=In, 01=Out, 10=AF, 11=Analog)</description>
+                  <description>${description("preset.moder")}</description>
                   <addressOffset>0x00</addressOffset>
                   <fields>
                     <field><name>MODER0</name><bitOffset>0</bitOffset><bitWidth>2</bitWidth></field>
@@ -222,7 +226,7 @@ object BuiltInSvdPresets {
                 </register>
                 <register>
                   <name>IDR</name>
-                  <description>GPIO port input data register</description>
+                  <description>${description("preset.idr")}</description>
                   <addressOffset>0x10</addressOffset>
                   <access>read-only</access>
                   <fields>
@@ -233,34 +237,34 @@ object BuiltInSvdPresets {
                 </register>
                 <register>
                   <name>ODR</name>
-                  <description>GPIO port output data register (PB0=Green, PB7=Blue, PB14=Red)</description>
+                  <description>${description("preset.odr")}</description>
                   <addressOffset>0x14</addressOffset>
                   <fields>
                     <field>
                       <name>ODR0_LD1_GREEN</name>
-                      <description>Nucleo Green User LED (LD1)</description>
+                      <description>${description("preset.green")}</description>
                       <bitOffset>0</bitOffset><bitWidth>1</bitWidth>
                       <enumeratedValues>
-                        <enumeratedValue><name>LOW_OFF</name><value>0</value><description>LED Off</description></enumeratedValue>
-                        <enumeratedValue><name>HIGH_ON</name><value>1</value><description>LED On</description></enumeratedValue>
+                        <enumeratedValue><name>LOW_OFF</name><value>0</value><description>${description("preset.off")}</description></enumeratedValue>
+                        <enumeratedValue><name>HIGH_ON</name><value>1</value><description>${description("preset.on")}</description></enumeratedValue>
                       </enumeratedValues>
                     </field>
                     <field>
                       <name>ODR7_LD2_BLUE</name>
-                      <description>Nucleo Blue User LED (LD2)</description>
+                      <description>${description("preset.blue")}</description>
                       <bitOffset>7</bitOffset><bitWidth>1</bitWidth>
                       <enumeratedValues>
-                        <enumeratedValue><name>LOW_OFF</name><value>0</value><description>LED Off</description></enumeratedValue>
-                        <enumeratedValue><name>HIGH_ON</name><value>1</value><description>LED On</description></enumeratedValue>
+                        <enumeratedValue><name>LOW_OFF</name><value>0</value><description>${description("preset.off")}</description></enumeratedValue>
+                        <enumeratedValue><name>HIGH_ON</name><value>1</value><description>${description("preset.on")}</description></enumeratedValue>
                       </enumeratedValues>
                     </field>
                     <field>
                       <name>ODR14_LD3_RED</name>
-                      <description>Nucleo Red User LED (LD3)</description>
+                      <description>${description("preset.red")}</description>
                       <bitOffset>14</bitOffset><bitWidth>1</bitWidth>
                       <enumeratedValues>
-                        <enumeratedValue><name>LOW_OFF</name><value>0</value><description>LED Off</description></enumeratedValue>
-                        <enumeratedValue><name>HIGH_ON</name><value>1</value><description>LED On</description></enumeratedValue>
+                        <enumeratedValue><name>LOW_OFF</name><value>0</value><description>${description("preset.off")}</description></enumeratedValue>
+                        <enumeratedValue><name>HIGH_ON</name><value>1</value><description>${description("preset.on")}</description></enumeratedValue>
                       </enumeratedValues>
                     </field>
                   </fields>
@@ -269,12 +273,12 @@ object BuiltInSvdPresets {
             </peripheral>
             <peripheral derivedFrom="GPIOB">
               <name>GPIOA</name>
-              <description>General-purpose I/Os Port A</description>
+              <description>${description("preset.gpioa")}</description>
               <baseAddress>0x40020000</baseAddress>
             </peripheral>
             <peripheral derivedFrom="GPIOB">
               <name>GPIOC</name>
-              <description>General-purpose I/Os Port C (PC13=User Button B1)</description>
+              <description>${description("preset.gpioc")}</description>
               <baseAddress>0x40020800</baseAddress>
             </peripheral>
           </peripherals>

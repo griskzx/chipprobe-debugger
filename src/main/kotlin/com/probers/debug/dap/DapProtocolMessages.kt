@@ -160,7 +160,7 @@ interface ProbeRsDapListener {
 class DapRequestException(
     val command: String,
     override val message: String
-) : RuntimeException("DAP '$command' failed: $message")
+) : RuntimeException(com.probers.debug.i18n.ChipProbeBundle.message("dap.request.failed", command, message))
 
 internal data class RawDapResponse(
     val seq: Int,

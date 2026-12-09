@@ -1,5 +1,6 @@
 package com.probers.debug.svd
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.model.SvdAccess
 import com.probers.debug.model.SvdDevice
 import com.probers.debug.model.SvdEnumeratedValue
@@ -33,7 +34,7 @@ object SvdParser {
         }
         val device = factory.newDocumentBuilder().apply { setErrorHandler(DefaultHandler()) }
             .parse(source).documentElement
-        require(device.localName == "device") { "Expected CMSIS-SVD device root" }
+        require(device.localName == "device") { message("svd.root") }
         val nodes = device.child("peripherals")?.children("peripheral").orEmpty().toList()
         val byName = nodes.associateBy { it.required("name") }
         val defaults = RegisterProperties().withOverrides(device)
@@ -49,11 +50,11 @@ object SvdParser {
         val visited = mutableSetOf<Element>()
         var current = node
         while (true) {
-            require(visited.add(current)) { "Cyclic peripheral inheritance at ${current.required("name")}" }
+            require(visited.add(current)) { message("svd.cycle", current.required("name")) }
             hierarchy.add(current)
             val parent = current.getAttribute("derivedFrom")
             if (parent.isBlank()) break
-            current = requireNotNull(byName[parent]) { "Unknown base peripheral '$parent'" }
+            current = requireNotNull(byName[parent]) { message("svd.unknown.base", parent) }
         }
         val lineage = hierarchy.asReversed()
         val properties = lineage.fold(defaults) { inherited, element -> inherited.withOverrides(element) }
@@ -67,7 +68,7 @@ object SvdParser {
             groupName = hierarchy.firstNotNullOfOrNull { it.value("groupName") },
             derivedFrom = node.getAttribute("derivedFrom").ifBlank { null },
             baseAddress = requireNotNull(hierarchy.firstNotNullOfOrNull { it.number("baseAddress") }) {
-                "Missing baseAddress for ${node.required("name")}"
+                message("svd.base.missing", node.required("name"))
             },
             registers = registers.values.toList()
         )
@@ -89,7 +90,7 @@ object SvdParser {
     private class ExpansionBudget {
         private var remaining = 1_000_000
         fun consume(count: Int) {
-            require(count in 1..remaining) { "Invalid or excessive SVD array expansion ($count)" }
+            require(count in 1..remaining) { message("svd.array", count) }
             remaining -= count
         }
     }
@@ -151,22 +152,22 @@ object SvdParser {
             range.groupValues[1].isNotEmpty() -> {
                 val start = range.groupValues[1].toLong()
                 val end = range.groupValues[2].toLong()
-                require(end - start == count - 1L) { "dimIndex '$value' disagrees with dim $count" }
+                require(end - start == count - 1L) { message("svd.dim", value, count) }
                 List(count) { (start + it).toString() }
             }
             else -> (range.groupValues[3].single()..range.groupValues[4].single()).map { it.toString() }
         }
-        require(labels.size == count) { "dimIndex '$value' disagrees with dim $count" }
+        require(labels.size == count) { message("svd.dim", value, count) }
         return labels
     }
 
     private fun parseField(node: Element): SvdField {
         val range = node.value("bitRange")?.removeSurrounding("[", "]")?.split(':')
         val low = node.number("bitOffset") ?: node.number("lsb") ?: range?.last()?.let(::parseNumber)
-        val offset = Math.toIntExact(requireNotNull(low) { "Missing bit offset for ${node.required("name")}" })
+        val offset = Math.toIntExact(requireNotNull(low) { message("svd.offset", node.required("name")) })
         val high = node.number("msb") ?: range?.first()?.let(::parseNumber)
         val width = node.number("bitWidth") ?: high?.let { it - offset + 1 } ?: 1L
-        require(offset in 0..63 && width in 1L..(64L - offset)) { "Invalid field range at ${node.required("name")}" }
+        require(offset in 0..63 && width in 1L..(64L - offset)) { message("svd.field", node.required("name")) }
         val values = node.children("enumeratedValues").flatMap { it.children("enumeratedValue") }.mapNotNull { entry ->
             val raw = entry.value("value") ?: return@mapNotNull null // isDefault entries have no fixed value.
             if (raw.startsWith('#') && raw.contains('x', ignoreCase = true)) return@mapNotNull null
@@ -189,7 +190,7 @@ object SvdParser {
         "set" -> SvdReadAction.SET
         "modify" -> SvdReadAction.MODIFY
         "modifyExternal" -> SvdReadAction.MODIFY_EXTERNAL
-        else -> throw IllegalArgumentException("Unknown SVD readAction '$value'")
+        else -> throw IllegalArgumentException(message("svd.read.action", value))
     }
 
     private fun Element.access() = when (val mode = value("access")) {
@@ -199,7 +200,7 @@ object SvdParser {
         "read-write" -> SvdAccess.READ_WRITE
         "writeOnce" -> SvdAccess.WRITE_ONCE
         "read-writeOnce" -> SvdAccess.READ_WRITE_ONCE
-        else -> throw IllegalArgumentException("Unknown SVD access '$mode'")
+        else -> throw IllegalArgumentException(message("svd.access", mode))
     }
 
     private fun parseNumber(value: String): Long {
@@ -214,7 +215,7 @@ object SvdParser {
 
     private fun Element.number(tag: String): Long? = value(tag)?.let(::parseNumber)
     private fun Element.requiredNumber(tag: String): Long = parseNumber(required(tag))
-    private fun Element.required(tag: String): String = requireNotNull(value(tag)) { "Missing <$tag> in <$localName>" }
+    private fun Element.required(tag: String): String = requireNotNull(value(tag)) { message("svd.tag", tag, localName) }
     private fun Element.value(tag: String): String? = child(tag)?.textContent?.trim()
     private fun Element.child(tag: String): Element? = children(tag).firstOrNull()
     private fun Element.children(tag: String? = null): Sequence<Element> =

@@ -1,5 +1,6 @@
 package com.probers.debug.xdebug
 
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.execution.process.AnsiEscapeDecoder
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.process.ProcessOutputTypes
@@ -77,8 +78,8 @@ class ProbeRsDebugProcess(
         },
         onFailure = { tid, error ->
             if (!stoppedFlag.get()) {
-                printConsole("步出失败: ${error.cause?.message ?: error.message}\n", ProcessOutputTypes.STDERR)
-                onStopped(DapStoppedEvent("pause", description = "步出请求失败", threadId = tid))
+                printConsole(message("debug.stepout.failed", error.cause?.message ?: error.message), ProcessOutputTypes.STDERR)
+                onStopped(DapStoppedEvent("pause", description = message("debug.stepout.request"), threadId = tid))
             }
         })
     @Volatile
@@ -120,20 +121,20 @@ class ProbeRsDebugProcess(
 
     fun startDapSession() {
         printConsole(
-            "⚡ 启动嵌入式调试会话 [芯片: ${settings.chip} | 接口: ${settings.wireProtocol.displayName} @ ${settings.speedKhz} kHz | 固件: ${settings.programBinary}]\n",
+            message("debug.session", settings.chip, settings.wireProtocol.displayName, settings.speedKhz, settings.programBinary),
             ProcessOutputTypes.SYSTEM
         )
         dapClient.initialize()
             .thenCompose { caps ->
                 printConsole(
-                    "✓ DAP 握手成功 (内存读写=${caps.supportsReadMemoryRequest}, 反汇编=${caps.supportsDisassembleRequest}, 在线改值=${caps.supportsSetVariable})\n",
+                    message("debug.capabilities", caps.supportsReadMemoryRequest, caps.supportsDisassembleRequest, caps.supportsSetVariable),
                     ProcessOutputTypes.SYSTEM
                 )
                 dapClient.launchOrAttach(settings)
             }
             .exceptionally { err ->
-                val causeMsg = err.cause?.message ?: err.message ?: "启动失败"
-                printConsole("✖ probe-rs 会话启动失败: $causeMsg\n", ProcessOutputTypes.STDERR)
+                val causeMsg = err.cause?.message ?: err.message ?: message("debug.start.failed")
+                printConsole(message("debug.launch.error", causeMsg), ProcessOutputTypes.STDERR)
                 stopSession()
                 null
             }
@@ -152,21 +153,21 @@ class ProbeRsDebugProcess(
     ) {
         topToolbar.addSeparator()
         topToolbar.add(object : DumbAwareAction(
-            "Reset MCU",
-            "硬件复位目标单片机并重新同步调试状态",
+            message("debug.reset"),
+            message("debug.reset.tip"),
             ProbeIcons.HardwareReset
         ) {
             override fun actionPerformed(e: AnActionEvent) {
                 physicalStepOut.cancel()
                 dapClient.restart().exceptionally { err ->
-                    printConsole("MCU 复位请求失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+                    printConsole(message("debug.reset.error", err.cause?.message ?: err.message), ProcessOutputTypes.STDERR)
                     null
                 }
             }
         })
         topToolbar.add(object : DumbAwareAction(
-            "Step Instruction",
-            "执行单条 ARM / RISC-V 汇编指令 (Instruction-Level Step)",
+            message("debug.instruction"),
+            message("debug.instruction.tip"),
             AllIcons.Actions.TraceInto
         ) {
             override fun actionPerformed(e: AnActionEvent) {
@@ -190,7 +191,7 @@ class ProbeRsDebugProcess(
             val regContent = ui.createContent(
                 "probe-rs.registers",
                 peripheralRegistersPanel,
-                "Peripherals",
+                message("debug.peripherals"),
                 ProbeIcons.RegisterBitfield,
                 null
             ).apply { isCloseable = false }
@@ -199,7 +200,7 @@ class ProbeRsDebugProcess(
             val memContent = ui.createContent(
                 "probe-rs.memory-diag",
                 memoryAndDiagPanel,
-                "Memory & Faults",
+                message("debug.diagnostics"),
                 ProbeIcons.MemoryMatrix,
                 null
             ).apply { isCloseable = false }
@@ -210,7 +211,7 @@ class ProbeRsDebugProcess(
     override fun startPausing() {
         physicalStepOut.cancel()
         dapClient.pause(activeThreadId.get()).exceptionally { err ->
-            printConsole("暂停失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+            printConsole(message("debug.pause.error", err.cause?.message ?: err.message), ProcessOutputTypes.STDERR)
             null
         }
     }
@@ -218,7 +219,7 @@ class ProbeRsDebugProcess(
     override fun resume(context: XSuspendContext?) {
         physicalStepOut.cancel()
         dapClient.continueExecution(activeThreadId.get()).exceptionally { err ->
-            printConsole("继续运行失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+            printConsole(message("debug.continue.error", err.cause?.message ?: err.message), ProcessOutputTypes.STDERR)
             null
         }
     }
@@ -257,7 +258,7 @@ class ProbeRsDebugProcess(
             } else {
                 temporaryRunToCursorLocation = null
                 syncFileBreakpoints(canonicalPath)
-                printConsole("⚠ 无法运行到光标处 (${canonicalPath}:$oneBasedLine)：目标行未能安装有效硬件断点。\n", ProcessOutputTypes.STDERR)
+                printConsole(message("debug.cursor.failed", canonicalPath, oneBasedLine), ProcessOutputTypes.STDERR)
             }
         }
     }
@@ -297,7 +298,7 @@ class ProbeRsDebugProcess(
         java.util.concurrent.CompletableFuture.allOf(*syncFutures.toTypedArray())
             .whenComplete { _, _ ->
                 dapClient.configurationDone().exceptionally { err ->
-                    printConsole("configurationDone 失败: ${err.cause?.message ?: err.message}\n", ProcessOutputTypes.STDERR)
+                    printConsole(message("debug.config.failed", err.cause?.message ?: err.message), ProcessOutputTypes.STDERR)
                     null
                 }
             }
@@ -330,9 +331,9 @@ class ProbeRsDebugProcess(
             val actualTop = trace.stackFrames.firstOrNull()
             if (physicalStepOut.stopped(event, trace.stackFrames)) return@whenCompleteAsync
             val desc = event.description ?: event.text ?: event.reason
-            printConsole("⏸ 目标核心已暂停 [$desc]\n", ProcessOutputTypes.SYSTEM)
+            printConsole(message("debug.halted", desc), ProcessOutputTypes.SYSTEM)
             if (actualTop != null && RustStackPolicy.atExecutorWait(actualTop)) {
-                val message = "当前异步任务已在 .await 让出执行权，核心处于执行器轮询/WFE 等待态\n"
+                val message = message("debug.await")
                 session.consoleView?.print(message, ConsoleViewContentType.SYSTEM_OUTPUT)
                     ?: printConsole(message, ProcessOutputTypes.SYSTEM)
             }
@@ -383,13 +384,13 @@ class ProbeRsDebugProcess(
     }
 
     override fun onTerminated() {
-        printConsole("⏹ probe-rs 调试会话已结束。\n", ProcessOutputTypes.SYSTEM)
+        printConsole(message("debug.ended"), ProcessOutputTypes.SYSTEM)
         stopSession()
     }
 
     override fun onExited(exitCode: Int) {
         reportedExitCode = exitCode
-        printConsole("⏹ 固件已退出 (exitCode=$exitCode)\n", ProcessOutputTypes.SYSTEM)
+        printConsole(message("debug.exited", exitCode), ProcessOutputTypes.SYSTEM)
         stopSession()
     }
 
@@ -404,7 +405,7 @@ class ProbeRsDebugProcess(
             output.contains("reset not supported by WinUSB", ignoreCase = true)
         ) {
             printConsole(
-                "💡 提示: 无法打开调试探针（若使用 ST-Link V2-1 遇到 WinUSB 管道挂起，请重新插拔一次开发板 USB 数据线即可恢复）。\n",
+                message("debug.probe.disconnected"),
                 ProcessOutputTypes.SYSTEM
             )
         }
@@ -437,7 +438,7 @@ class ProbeRsDebugProcess(
 
     override fun onTransportClosed(error: Throwable?) {
         if (error != null && !stoppedFlag.get()) {
-            printConsole("⚠ DAP 连接断开: ${error.message}\n", ProcessOutputTypes.STDERR)
+            printConsole(message("debug.dap.lost", error.message), ProcessOutputTypes.STDERR)
         }
         stopSession()
     }
@@ -488,7 +489,7 @@ class ProbeRsDebugProcess(
                 }
                 ApplicationManager.getApplication().invokeLater {
                     if (err != null || pair == null) {
-                        val reason = err?.cause?.message ?: err?.message ?: "硬件断点设置失败"
+                        val reason = err?.cause?.message ?: err?.message ?: message("debug.break.failed")
                         bpList.forEach { session.setBreakpointInvalid(it, reason) }
                         return@invokeLater
                     }
@@ -502,14 +503,14 @@ class ProbeRsDebugProcess(
                             val snappedTo = snappedLines[i]
                             if (snappedTo != null && snappedTo != xbp.line + 1) {
                                 printConsole(
-                                    "ℹ 源码第 ${xbp.line + 1} 行已被编译器折叠为常量/无独立指令，硬件断点已自动吸附至第 $snappedTo 行\n",
+                                    message("debug.break.moved", xbp.line + 1, snappedTo),
                                     ProcessOutputTypes.SYSTEM
                                 )
                             }
                         } else {
-                            val msg = res?.message ?: "无法在此行设置硬件断点（可能被内联/优化，或超出芯片 FPB 硬件断点上限，当前启用: $totalActiveHwBps）"
+                            val msg = res?.message ?: message("debug.break.unavailable", totalActiveHwBps)
                             session.setBreakpointInvalid(xbp, msg)
-                            printConsole("⚠ 断点未生效 (${canonicalPath}:${xbp.line + 1}): $msg\n", ProcessOutputTypes.STDERR)
+                            printConsole(message("debug.break.inactive", canonicalPath, xbp.line + 1, msg), ProcessOutputTypes.STDERR)
                         }
                     }
                 }
@@ -579,8 +580,8 @@ class ProbeRsDebugProcess(
         val list = functionBreakpoints.toList()
         if (!dapClient.capabilities.supportsFunctionBreakpoints) {
             ApplicationManager.getApplication().invokeLater {
-                val msg = "当前版本 probe-rs dap-server 未声明 supportsFunctionBreakpoints"
-                list.forEach { it.properties?.runtimeStatusNote = "未启用" }
+                val msg = message("debug.no.functions")
+                list.forEach { it.properties?.runtimeStatusNote = message("debug.disabled") }
                 if (list.isNotEmpty()) printConsole("⚠ $msg\n", ProcessOutputTypes.STDERR)
             }
             return java.util.concurrent.CompletableFuture.completedFuture(emptyList())
@@ -595,9 +596,9 @@ class ProbeRsDebugProcess(
                     val bp = list[i]
                     val res = results?.getOrNull(i)
                     bp.properties?.runtimeStatusNote = if (err == null && res?.verified == true) {
-                        "已验证"
+                        message("debug.verified")
                     } else {
-                        err?.cause?.message ?: res?.message ?: "未生效"
+                        err?.cause?.message ?: res?.message ?: message("debug.unverified")
                     }
                 }
             }
@@ -608,8 +609,8 @@ class ProbeRsDebugProcess(
         val list = watchpoints.toList()
         if (!dapClient.capabilities.supportsDataBreakpoints) {
             ApplicationManager.getApplication().invokeLater {
-                val msg = "当前版本 probe-rs dap-server 未声明 supportsDataBreakpoints"
-                list.forEach { it.properties?.runtimeStatusNote = "未启用" }
+                val msg = message("debug.no.watch")
+                list.forEach { it.properties?.runtimeStatusNote = message("debug.disabled") }
                 if (list.isNotEmpty()) printConsole("⚠ $msg\n", ProcessOutputTypes.STDERR)
             }
             return java.util.concurrent.CompletableFuture.completedFuture(emptyList())
@@ -628,9 +629,9 @@ class ProbeRsDebugProcess(
                     val bp = list[i]
                     val res = results?.getOrNull(i)
                     bp.properties?.runtimeStatusNote = if (err == null && res?.verified == true) {
-                        "已验证"
+                        message("debug.verified")
                     } else {
-                        err?.cause?.message ?: res?.message ?: "未生效"
+                        err?.cause?.message ?: res?.message ?: message("debug.unverified")
                     }
                 }
             }
