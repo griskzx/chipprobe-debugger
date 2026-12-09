@@ -1,4 +1,5 @@
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask.FailureLevel
 import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
@@ -21,22 +22,19 @@ java {
     targetCompatibility = JavaVersion.VERSION_21
 }
 
+val localIde = listOfNotNull(
+    providers.environmentVariable("LOCAL_IDE_PATH").orNull?.let(::File),
+    providers.gradleProperty("localIdePath").orNull?.let(::File),
+    System.getProperty("user.home")?.let { File(it, ".local/share/JetBrains/Toolbox/apps/rustrover") }
+).firstOrNull { it.isDirectory }
+
 dependencies {
     testImplementation(libs.junit)
 
     intellijPlatform {
-        val ideCandidates = listOfNotNull(
-            providers.environmentVariable("LOCAL_IDE_PATH").orNull?.let(::File),
-            providers.gradleProperty("localIdePath").orNull?.let(::File),
-            System.getProperty("user.home")?.let { File(it, ".local/share/JetBrains/Toolbox/apps/rustrover") }
-        )
-        val localIde = ideCandidates.firstOrNull { it.exists() }
-        if (localIde != null) {
-            local(localIde)
-        } else {
-            rustRover("2026.3.1")
-        }
+        localIde?.let { local(it) } ?: rustRover("2026.3.1")
 
+        pluginVerifier()
         testFramework(TestFrameworkType.Platform)
         bundledPlugin("org.jetbrains.plugins.terminal")
         bundledPlugin("com.jetbrains.rust")
@@ -63,6 +61,26 @@ intellijPlatform {
         ideaVersion {
             sinceBuild = "263"
             untilBuild = provider { null }
+        }
+    }
+
+    pluginVerification {
+        failureLevel = listOf(
+            FailureLevel.COMPATIBILITY_PROBLEMS,
+            FailureLevel.OVERRIDE_ONLY_API_USAGES,
+            FailureLevel.INTERNAL_API_USAGES,
+            FailureLevel.EXPERIMENTAL_API_USAGES,
+            FailureLevel.SCHEDULED_FOR_REMOVAL_API_USAGES,
+            FailureLevel.DEPRECATED_API_USAGES
+        )
+        providers.gradleProperty("pluginVerifierCli").orNull?.let { cliPath.set(file(it)) }
+        ides {
+            val paths = providers.gradleProperty("verificationIdePaths").orNull
+            if (paths != null) {
+                paths.split(File.pathSeparatorChar).forEach { local(file(it)) }
+            } else {
+                localIde?.let { local(it) } ?: current()
+            }
         }
     }
 
