@@ -2,6 +2,22 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.3.1] - 2026-12-11
+
+### Added
+
+- **Project Default Probe & Multi-Probe Picker:** Selecting a project default probe syncs across all ChipProbe run configurations following the default. When multiple debug probes are connected and no probe is specified, ChipProbe opens a probe picker dialog instead of stalling on interactive CLI input. The closed probe selector now displays the probe name alongside its grayed ID.
+- **Pre-Launch ELF Compatibility Check:** Validates the ELF architecture, load addresses, and memory ranges against the selected chip before flashing or starting DAP, preventing cross-architecture flash verification failures and hung sessions.
+- **Attach Logs (No Flash) & No-Flash Debug Mode:** Added a dedicated **Attach Logs (No Flash)** action (`probe-rs attach`) to the ChipProbe sidebar toolbar and context menu to view live RTT/defmt logs without rebuilding, erasing, flashing, or resetting the MCU. Disabling **Reflash firmware before Run/Debug** skips automatic rebuilds when the ELF exists, displays a `[No Flash]` badge, and safely routes no-flash Debug sessions through DAP `attach`.
+- **Configurable Rust Source Stepping Filter:** Added a default-on **Skip Rust stdlib and unmapped frames while stepping** setting under **Settings | Tools | ChipProbe Debugger**.
+
+### Fixed
+
+- **DAP Timeout & Clean Session Recovery:** Added request timeout handling and clean session teardown so failed launches or disconnected probes no longer leave the Debug toolbar frozen with disabled buttons.
+- **Cross-File Stepping & Automatic Editor Focus:** Pre-resolves workspace, Cargo member, and local `rust-src` paths before reporting stops, coalesces duplicate `probe-rs 0.32` `step` + `breakpoint` stops at the same PC, reliably opens and focuses target source files on Step Into and Step Out, and prints clear halt summaries (function, relative file:line, PC, and stop reason) in the Debug console.
+- **Console Severity Colors & Terminal Sanitization:** Stops `probe-rs` non-error `stderr` output (`WARN`, `Finished`, flashing progress) from turning red across Build, Run, Attach, Flash, Reset, Info, and Debug consoles while keeping real errors highlighted in red. Strips OSC, non-SGR CSI cursor/erase sequences, carriage-return progress artifacts, and raw ANSI codes from Cargo warning node details, preserving UTF-8 and Chinese text cleanly.
+- **Build Command Clarity & Probe Row Layout:** Renamed the Cargo field label to **Build command** with a tooltip and specific guidance when `run` / `cargo run` is entered, kept `--package` flag consistency, and compacted the probe action buttons so narrow Run Configuration dialogs never clip them.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

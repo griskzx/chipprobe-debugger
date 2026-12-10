@@ -68,7 +68,7 @@ To build the plugin, set `JAVA_HOME` to the JetBrains Runtime bundled with RustR
 bash ./gradlew clean test buildPlugin -x buildSearchableOptions --console=plain
 ```
 
-The installable archive is `build/distributions/chipprobe-debugger-0.3.0.zip`. On Windows, use the PowerShell commands below.
+The installable archive is `build/distributions/chipprobe-debugger-0.3.1.zip`. On Windows, use the PowerShell commands below.
 
 ```powershell
 # Build the installable plugin archive

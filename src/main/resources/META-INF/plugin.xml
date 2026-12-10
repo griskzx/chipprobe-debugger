@@ -17,6 +17,15 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.3.1</h3>
+        <ul>
+            <li><b>Multi-probe sync &amp; pre-launch protection:</b> Share a project default probe across presets, prompt with a probe picker when multiple probes are connected, render the probe name and grayed ID in the closed selector, check ELF-to-chip architecture and memory compatibility before flashing, and recover cleanly from DAP timeouts.</li>
+            <li><b>Attach Logs (No Flash) &amp; no-flash modes:</b> View live RTT/defmt logs directly from the sidebar without rebuilding, flashing, or resetting the target. Clearing <b>Reflash firmware before Run/Debug</b> skips redundant builds when the ELF exists, shows a <code>[No Flash]</code> badge, and routes no-flash Debug safely through DAP <code>attach</code>.</li>
+            <li><b>Reliable stepping &amp; editor auto-focus:</b> Automatically open and focus cross-file Rust sources during Step Over, Step Into, and Step Out, skip Rust stdlib/unmapped internal frames by default (configurable in Settings), coalesce duplicate <code>probe-rs</code> stop events, and log clear halt locations.</li>
+            <li><b>Clean console colors &amp; encoding:</b> Preserve yellow <code>WARN</code>, green <code>Finished</code>, and normal foreground text instead of painting non-error <code>stderr</code> red; strip non-SGR ANSI/CSI/OSC control sequences and raw escape codes from Cargo warning details while preserving UTF-8 output.</li>
+            <li><b>Build command &amp; layout polish:</b> Clarified the <b>Build command</b> label with friendly guidance if <code>cargo run</code> is pasted, and compacted the probe selector actions for narrow dialogs.</li>
+        </ul>
+
         <h3>0.3.0</h3>
         <ul>
             <li>The ChipProbe sidebar keeps saved run configurations in sync with the main toolbar. Duplicate a configuration to run the same firmware with different features. Refreshing probes preserves your edits.</li>
