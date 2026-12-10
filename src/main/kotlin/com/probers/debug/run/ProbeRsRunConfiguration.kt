@@ -14,7 +14,7 @@ import com.intellij.execution.configurations.RunConfiguration
 import com.intellij.execution.configurations.RunProfileState
 import com.intellij.execution.configurations.RuntimeConfigurationError
 import com.intellij.execution.configurations.TargetAwareRunProfile
-import com.intellij.execution.process.KillableColoredProcessHandler
+import com.probers.debug.console.ProbeRsColoredProcessHandler
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.process.ProcessTerminatedListener
 import com.intellij.execution.runners.ExecutionEnvironment
@@ -546,7 +546,7 @@ class ProbeRsRunConfiguration(
                 if (workDir != null) {
                     cmd.withWorkDirectory(workDir)
                 }
-                val handler = KillableColoredProcessHandler(cmd)
+                val handler = ProbeRsColoredProcessHandler(cmd)
                 handler.setShouldKillProcessSoftly(true)
                 ProcessTerminatedListener.attach(handler)
                 return handler

@@ -8,7 +8,7 @@ import com.intellij.execution.configurations.CommandLineState
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.configurations.RunProfile
 import com.intellij.execution.executors.DefaultRunExecutor
-import com.intellij.execution.process.KillableColoredProcessHandler
+import com.probers.debug.console.ProbeRsColoredProcessHandler
 import com.intellij.execution.process.ProcessEvent
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.process.ProcessListener
@@ -36,7 +36,7 @@ internal class ProbeRsCommandRun(private val title: String) : RunProfile {
             override fun startProcess(): ProcessHandler {
                 try {
                     if (environment.project.isDisposed) throw ExecutionException(message("command.disposed"))
-                    val handler = KillableColoredProcessHandler(invocation.command)
+                    val handler = ProbeRsColoredProcessHandler(invocation.command)
                     invocation.cleanup?.let { cleanup ->
                         handler.addProcessListener(object : ProcessListener {
                             override fun processTerminated(event: ProcessEvent) = Disposer.dispose(cleanup)

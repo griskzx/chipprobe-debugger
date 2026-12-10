@@ -1,11 +1,10 @@
 package com.probers.debug.project
 
+import com.probers.debug.console.TerminalTextFilter
 import com.probers.debug.model.DefmtLogLevel
 import com.probers.debug.model.ParsedLogLine
 
 object DefmtLogParser {
-    // CSI (including SGR colors) and OSC (including terminal hyperlinks).
-    private val ansi = Regex("""(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]|(?:\x1B\]|\x9D)[^\x07\x1B\x9C]*(?:\x07|\x1B\\|\x9C)""")
     private const val time = """\d+(?::\d{2}){0,2}(?:\.\d+)?"""
     private const val level = "TRACE|DEBUG|INFO|WARN|ERROR"
     private val header = Regex(
@@ -14,7 +13,7 @@ object DefmtLogParser {
     )
     private val source = Regex("""^(?:(\S+)\s+@\s+)?(.+):(\d+)$""")
 
-    fun stripAnsi(text: String): String = ansi.replace(text, "")
+    fun stripAnsi(text: String): String = TerminalTextFilter.plainText(text)
 
     fun parseLine(rawLine: String): ParsedLogLine {
         val text = stripAnsi(rawLine).trimEnd('\r', '\n')

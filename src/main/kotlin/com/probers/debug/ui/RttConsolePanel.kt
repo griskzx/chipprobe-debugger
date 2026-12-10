@@ -25,6 +25,7 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBUI
+import com.probers.debug.console.TerminalTextFilter
 import com.probers.debug.dap.ProbeRsDapClient
 import com.probers.debug.model.DefmtLogLevel
 import com.probers.debug.model.ParsedLogLine
@@ -98,6 +99,7 @@ private class SingleRttChannelView(
     private val allEntries = ArrayList<ParsedLogLine>(1024)
     private val filteredModel = DefaultListModel<ParsedLogLine>()
     private val logList = JBList(filteredModel)
+    private val terminalFilter = TerminalTextFilter()
     private var trailingPartialLine: String = ""
     private var lastNonLocationLevel: DefmtLogLevel = DefmtLogLevel.INFO
     private var autoScroll: Boolean = true
@@ -224,13 +226,14 @@ private class SingleRttChannelView(
 
     fun appendChunk(chunk: String) {
         if (chunk.isEmpty()) return
-        val combined = trailingPartialLine + chunk
+        val combined = trailingPartialLine + terminalFilter.accept(chunk)
         val parts = combined.split('\n')
         trailingPartialLine = parts.last()
         val completeLines = parts.dropLast(1)
         if (completeLines.isEmpty()) return
 
-        for (rawLine in completeLines) {
+        for (line in completeLines) {
+            val rawLine = line.trimEnd('\r').substringAfterLast('\r')
             var parsed = DefmtLogParser.parseLine(rawLine)
             if (parsed.level != DefmtLogLevel.UNKNOWN) {
                 lastNonLocationLevel = parsed.level

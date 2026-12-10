@@ -1,5 +1,6 @@
 package com.probers.debug.run
 
+import com.probers.debug.console.TerminalTextFilter
 import com.intellij.build.events.MessageEvent
 import com.intellij.execution.process.ProcessOutputType
 import com.intellij.execution.process.ProcessOutputTypes
@@ -222,11 +223,11 @@ class ProbeRsRunAndBuildTest {
         for (terminator in listOf("\u001b\\", "\u0007")) {
             val raw = "\u001b[1;32mFinished\u001b[0m $start$terminator'release' profile$end$terminator [optimized]\n"
             for (split in 0..raw.length) {
-                val stripper = OscStripper()
-                assertEquals(expected, stripper.strip(raw.take(split)) + stripper.strip(raw.drop(split)))
+                val stripper = TerminalTextFilter(keepSgr = true)
+                assertEquals(expected, stripper.accept(raw.take(split)) + stripper.accept(raw.drop(split)))
             }
-            val bytewise = OscStripper()
-            assertEquals(expected, raw.map { bytewise.strip(it.toString()) }.joinToString(""))
+            val bytewise = TerminalTextFilter(keepSgr = true)
+            assertEquals(expected, raw.map { bytewise.accept(it.toString()) }.joinToString(""))
         }
     }
 

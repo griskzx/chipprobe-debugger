@@ -5,7 +5,6 @@ import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.reflashesOnStart
 import com.intellij.execution.ui.ConsoleView
 import com.intellij.execution.ui.ExecutionConsole
-import com.intellij.execution.process.AnsiEscapeDecoder
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.process.ProcessOutputTypes
 import com.intellij.execution.ui.ConsoleViewContentType
@@ -38,6 +37,8 @@ import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.project.Project
 import com.probers.debug.dap.DapBreakpointResult
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.console.ConsoleStreamDecoder
+import com.probers.debug.console.TerminalTextFilter
 import com.probers.debug.project.CargoEmbeddedDetector
 import com.probers.debug.run.CargoBuildSelection
 import com.intellij.util.execution.ParametersListUtil
@@ -72,6 +73,13 @@ class ProbeRsDebugProcess(
 ) : XDebugProcess(session), ProbeRsDapListener {
 
     private val processHandler = ProbeRsSyntheticProcessHandler { stopSession() }
+    private val outputLock = Any()
+    private var console: ConsoleView? = null
+    private val pendingOutput = ArrayDeque<Pair<String, Key<*>>>()
+    private var pendingOutputSize = 0
+    private val stdout = ConsoleStreamDecoder(classify = true)
+    private val stderr = ConsoleStreamDecoder(classify = true)
+    private val adapterStderr = ConsoleStreamDecoder(classify = true)
     private val initialized = AtomicBoolean(false)
     private val stoppedFlag = AtomicBoolean(false)
     private val activeThreadId = AtomicInteger(0)
@@ -165,8 +173,16 @@ class ProbeRsDebugProcess(
             else -> "tier2.banner.debug"
         }
         // Split Debugger can create the Console after session initialization has started.
-        return super.createConsole().also {
-            (it as? ConsoleView)?.print(message(banner) + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
+        return super.createConsole().also { executionConsole ->
+            if (executionConsole is ConsoleView) synchronized(outputLock) {
+                executionConsole.print(message(banner) + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
+                console = executionConsole
+                for ((text, key) in pendingOutput) {
+                    executionConsole.print(text, ConsoleViewContentType.getConsoleViewType(key))
+                }
+                pendingOutput.clear()
+                pendingOutputSize = 0
+            }
         }
     }
 
@@ -345,6 +361,9 @@ class ProbeRsDebugProcess(
                 try {
                     dapClient.close()
                 } finally {
+                    stdout.finish(::printDecoded)
+                    stderr.finish(::printDecoded)
+                    adapterStderr.finish(::printDecoded)
                     processHandler.notifyTerminatedCleanly(reportedExitCode)
                 }
             }, "probe-rs-dap-stop").apply { isDaemon = true; start() }
@@ -489,12 +508,12 @@ class ProbeRsDebugProcess(
     }
 
     override fun onOutput(category: String, output: String) {
-        val key = if (category.equals("stderr", ignoreCase = true)) {
-            ProcessOutputTypes.STDERR
-        } else {
-            ProcessOutputTypes.STDOUT
+        val decoder = when (category.lowercase(java.util.Locale.ROOT)) {
+            "adapter-stderr" -> adapterStderr
+            "stderr" -> stderr
+            else -> stdout
         }
-        printConsole(output, key)
+        decoder.emit(output, ::printDecoded)
         if (output.contains("Failed to open the debug probe", ignoreCase = true) ||
             output.contains("reset not supported by WinUSB", ignoreCase = true)
         ) {
@@ -538,7 +557,20 @@ class ProbeRsDebugProcess(
     }
 
     private fun printConsole(text: String, outputType: Key<*>) {
-        processHandler.emitColoredText(text, outputType)
+        printDecoded(TerminalTextFilter.plainText(text), outputType)
+    }
+
+    private fun printDecoded(text: String, type: Key<*>) {
+        synchronized(outputLock) {
+            val view = console
+            if (view != null) {
+                view.print(text, ConsoleViewContentType.getConsoleViewType(type))
+            } else {
+                pendingOutput.addLast(text to type)
+                pendingOutputSize += text.length
+                while (pendingOutputSize > 65_536) pendingOutputSize -= pendingOutput.removeFirst().first.length
+            }
+        }
     }
 
     // --- Breakpoint Synchronization ---
@@ -788,14 +820,6 @@ class ProbeRsDebugProcess(
 private class ProbeRsSyntheticProcessHandler(
     private val onDestroyRequested: () -> Unit
 ) : ProcessHandler() {
-    private val ansiDecoder = AnsiEscapeDecoder()
-
-    fun emitColoredText(text: String, outputType: Key<*>) {
-        ansiDecoder.escapeText(text, outputType) { chunk, attributes ->
-            super.notifyTextAvailable(chunk, attributes)
-        }
-    }
-
     override fun destroyProcessImpl() {
         onDestroyRequested()
     }

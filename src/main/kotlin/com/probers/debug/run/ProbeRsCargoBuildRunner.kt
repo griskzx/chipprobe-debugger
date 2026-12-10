@@ -5,6 +5,7 @@ import com.google.gson.JsonParser
 import com.intellij.build.BuildViewManager
 import com.intellij.build.DefaultBuildDescriptor
 import com.intellij.build.FilePosition
+import com.intellij.build.events.BuildEvent
 import com.intellij.build.events.FinishBuildEvent
 import com.intellij.build.events.MessageEvent
 import com.intellij.build.events.OutputBuildEvent
@@ -29,6 +30,8 @@ import com.intellij.openapi.util.Key
 import com.intellij.util.execution.ParametersListUtil
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.cli.ProbeRsHardwareOps
+import com.probers.debug.console.ConsoleStreamDecoder
+import com.probers.debug.console.TerminalTextFilter
 import com.probers.debug.model.ChipMemoryRegion
 import com.probers.debug.project.CargoEmbeddedDetector
 import com.probers.debug.project.ElfSizeAnalyzer
@@ -38,54 +41,17 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** One instance per process stream so an unfinished escape never consumes another stream's text. */
+/** Adapter from the shared terminal decoder's process keys to Build View output types. */
 internal class CargoOutputDecoder(
-    private val decodeAnsi: (String, Key<*>, AnsiEscapeDecoder.ColoredTextAcceptor) -> Unit = AnsiEscapeDecoder()::escapeText
+    decodeAnsi: (String, Key<*>, AnsiEscapeDecoder.ColoredTextAcceptor) -> Unit = AnsiEscapeDecoder()::escapeText
 ) {
-    private val osc = OscStripper()
+    private val decoder = ConsoleStreamDecoder(classify = true, decodeAnsi = decodeAnsi)
 
-    @Synchronized
-    fun emit(text: String, output: (String, ProcessOutputType) -> Unit) {
-        val cleanText = osc.strip(text)
-        if (cleanText.isEmpty()) return
-        // Cargo writes normal progress to stderr. SGR reset should restore the console foreground.
-        decodeAnsi(cleanText, ProcessOutputTypes.STDOUT) { chunk, attributes ->
-            output(chunk, attributes as? ProcessOutputType ?: ProcessOutputType.STDOUT)
-        }
-    }
-}
+    fun emit(text: String, output: (String, ProcessOutputType) -> Unit) =
+        decoder.emit(text) { chunk, type -> output(chunk, type as? ProcessOutputType ?: ProcessOutputType.STDOUT) }
 
-internal class OscStripper {
-    private enum class State { TEXT, ESCAPE, OSC, OSC_ESCAPE }
-    private var state = State.TEXT
-
-    fun strip(chunk: String): String = buildString(chunk.length) {
-        for (ch in chunk) {
-            when (state) {
-                State.TEXT -> when (ch) {
-                    '\u001b' -> state = State.ESCAPE
-                    '\u009d' -> state = State.OSC
-                    else -> append(ch)
-                }
-                State.ESCAPE -> {
-                    if (ch == ']') {
-                        state = State.OSC
-                    } else {
-                        append('\u001b')
-                        if (ch != '\u001b') {
-                            append(ch)
-                            state = State.TEXT
-                        }
-                    }
-                }
-                State.OSC, State.OSC_ESCAPE -> state = when {
-                    ch == '\u0007' || ch == '\u009c' || (state == State.OSC_ESCAPE && ch == '\\') -> State.TEXT
-                    ch == '\u001b' -> State.OSC_ESCAPE
-                    else -> State.OSC
-                }
-            }
-        }
-    }
+    fun finish(output: (String, ProcessOutputType) -> Unit) =
+        decoder.finish { chunk, type -> output(chunk, type as? ProcessOutputType ?: ProcessOutputType.STDOUT) }
 }
 
 /**
@@ -228,6 +194,29 @@ object ProbeRsCargoBuildRunner {
         val artifactManifestPath: String? = null,
         val testArtifact: Boolean = false
     )
+
+    internal fun plainDiagnostic(message: String): String =
+        TerminalTextFilter.plainText(message).replace("\r\n", "\n").replace('\r', '\n')
+
+    internal fun compilerDiagnosticEvents(buildId: Any, headline: String, kind: MessageEvent.Kind,
+                                         details: String, position: FilePosition): List<BuildEvent> {
+        val plain = plainDiagnostic(details)
+        val warning = kind == MessageEvent.Kind.WARNING
+        val node = MessageEvent.builder(plainDiagnostic(headline), kind)
+            .withParentId(buildId)
+            .withGroup(message("cmd.build.compiler"))
+            // The legacy Build View renders every diagnostic description as error output,
+            // including warnings. Give the warning node its plain payload as normal output.
+            .withDescription(if (warning) "" else plain)
+            .withFilePosition(position)
+            .build()
+        if (!warning) return listOf(node)
+        val body = OutputBuildEvent.builder(plain)
+            .withParentId(node.id)
+            .withOutputType(ProcessOutputType.STDOUT)
+            .build()
+        return listOf(node, body)
+    }
 
     internal fun parseCargoJsonLine(line: String): ParsedCargoJsonEvent? {
         val trimmed = line.trim()
@@ -482,15 +471,8 @@ object ProbeRsCargoBuildRunner {
                     val lineIdx = parsed.spanLineZeroBased
                     val colIdx = parsed.spanColZeroBased
                     val pos = FilePosition(resolvedFile.toPath(), lineIdx, colIdx, lineIdx, colIdx)
-                    buildViewManager.onEvent(
-                        buildId,
-                        MessageEvent.builder(headline, kind)
-                            .withParentId(buildId)
-                            .withGroup(message("cmd.build.compiler"))
-                            .withDescription(parsed.renderedMessage ?: headline)
-                            .withFilePosition(pos)
-                            .build()
-                    )
+                    compilerDiagnosticEvents(buildId, headline, kind, parsed.renderedMessage ?: headline, pos)
+                        .forEach { buildViewManager.onEvent(buildId, it) }
                 }
             }
 
@@ -532,6 +514,9 @@ object ProbeRsCargoBuildRunner {
                     stdoutLineBuf.clear()
                 }
             }
+
+            stdoutDecoder.finish(::emitOutput)
+            stderrDecoder.finish(::emitOutput)
 
             val exitCode = handler.exitCode ?: -1
             stopProcessBridge.markFinished(exitCode)

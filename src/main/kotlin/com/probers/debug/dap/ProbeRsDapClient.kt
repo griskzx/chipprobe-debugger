@@ -84,8 +84,14 @@ class ProbeRsDapClient private constructor(
             val client = ProbeRsDapClient(proc, proc.inputStream, proc.outputStream)
             Thread({
                 try {
-                    proc.errorStream.bufferedReader(StandardCharsets.UTF_8).forEachLine { line ->
-                        client.listeners.forEach { it.onOutput("stderr", "$line\n") }
+                    proc.errorStream.reader(StandardCharsets.UTF_8).use { reader ->
+                        val buffer = CharArray(4096)
+                        while (true) {
+                            val size = reader.read(buffer)
+                            if (size < 0) break
+                            val chunk = String(buffer, 0, size)
+                            client.listeners.forEach { it.onOutput("adapter-stderr", chunk) }
+                        }
                     }
                 } catch (_: Throwable) {
                 }
