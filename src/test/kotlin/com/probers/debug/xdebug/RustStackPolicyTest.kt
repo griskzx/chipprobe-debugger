@@ -31,13 +31,16 @@ class RustStackPolicyTest {
     }
 
     @Test
-    fun selectsWorkspaceOnlyForAStandardLibraryInlineTop() {
+    fun selectsTheFirstNavigableWorkspaceFrameForUnavailableTop() {
         val root = temporary.root
         val other = frame("driver", root.resolveSibling("application-dependency/driver.rs").path, "0xff")
-        val user = mean.copy(source = DapSource(path = File(root, "src/dsp.rs").path))
+        val userFile = temporary.newFolder("src").resolve("dsp.rs").apply { writeText("// source") }
+        val user = mean.copy(source = DapSource(path = userFile.path))
         assertEquals(2, RustStackPolicy.preferredFrame(listOf(library, other, user), root.path))
         assertEquals(0, RustStackPolicy.preferredFrame(listOf(library, other), root.path))
-        assertEquals(0, RustStackPolicy.preferredFrame(listOf(library.copy(name = "read"), user), root.path))
+        assertEquals(1, RustStackPolicy.preferredFrame(listOf(library.copy(name = "read"), user), root.path))
+        assertEquals(1, RustStackPolicy.preferredFrame(listOf(mean.copy(source = null), user), root.path))
+        assertEquals(0, RustStackPolicy.preferredFrame(listOf(user, library), root.path))
     }
 
     @Test

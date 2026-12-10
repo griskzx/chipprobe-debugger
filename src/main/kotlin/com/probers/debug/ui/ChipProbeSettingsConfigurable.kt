@@ -1,5 +1,7 @@
 package com.probers.debug.ui
 
+import com.probers.debug.xdebug.ChipProbeSteppingSettings
+
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
@@ -47,6 +49,7 @@ import javax.swing.table.DefaultTableModel
 class ChipProbeSettingsConfigurable(private val project: Project) : SearchableConfigurable {
 
     private val languageSettings get() = ApplicationManager.getApplication().getService(ChipProbeLanguageSettings::class.java)
+    private val skipLibraryFrames = javax.swing.JCheckBox(message("tier3.step.filter"))
     private val languageCombo = ComboBox(ChipProbeLanguage.entries.toTypedArray()).apply {
         renderer = object : DefaultListCellRenderer() {
             override fun getListCellRendererComponent(list: JList<*>?, value: Any?, index: Int, selected: Boolean, focused: Boolean) =
@@ -176,6 +179,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
 
         val form = FormBuilder.createFormBuilder()
             .addLabeledComponent(label("settings.language"), languageCombo)
+            .addComponent(skipLibraryFrames)
             .addVerticalGap(8)
             .addComponent(section("settings.env.title"))
             .addComponent(helpLabel)
@@ -209,6 +213,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
             envTable.emptyText.text = message("settings.env.empty")
             effectivePathField.accessibleContext.accessibleName = message("settings.exe.accessible")
             terminalGuideCheck.text = message("settings.env.notice")
+            skipLibraryFrames.text = message("tier3.step.filter")
             downloadManagedButton.text = message("settings.tools.download")
             refreshToolchainButton.text = message("settings.tools.refresh")
             openGuideLink.text = message("settings.env.guide")
@@ -302,6 +307,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
     }
 
     override fun isModified(): Boolean {
+        if (skipLibraryFrames.isSelected != ChipProbeSteppingSettings.get().skipLibraryFrames) return true
         if (languageCombo.selectedItem != languageSettings.language) return true
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
         if (dotEnvFileField.text.trim() != envSvc.dotEnvFilePath) return true
@@ -322,6 +328,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
     }
 
     override fun apply() {
+        ChipProbeSteppingSettings.get().skipLibraryFrames = skipLibraryFrames.isSelected
         stopTableEditing()
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
         val path = dotEnvFileField.text.trim()
@@ -340,6 +347,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
     }
 
     override fun reset() {
+        skipLibraryFrames.isSelected = ChipProbeSteppingSettings.get().skipLibraryFrames
         languageCombo.selectedItem = languageSettings.language
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
         dotEnvFileField.text = envSvc.dotEnvFilePath

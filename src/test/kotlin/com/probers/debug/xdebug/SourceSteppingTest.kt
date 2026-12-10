@@ -1,0 +1,98 @@
+package com.probers.debug.xdebug
+
+import com.probers.debug.dap.DapSource
+import com.probers.debug.dap.DapStackFrame
+import com.probers.debug.dap.DapStoppedEvent
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeoutException
+
+class SourceSteppingTest {
+    @get:Rule val temporary = TemporaryFolder()
+    private val stdlib = DapStackFrame(1, "wrapping_add #[inline]", DapSource(path = "/rustc/sha/library/core/src/num/uint_macros.rs"), 82)
+    private val step = DapStoppedEvent("step", threadId = 1)
+
+    @Test
+    fun boundedFilteringAndProtectedStops() {
+        val sent = mutableListOf<SourceStep>()
+        val controller = SourceStepping({ kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            { _, error -> throw AssertionError(error) })
+        controller.start(SourceStep.INTO, 1, true)
+        repeat(7) { assertTrue(controller.stopped(step, stdlib, false, false)) }
+        assertFalse(controller.stopped(step, stdlib, false, false))
+        assertEquals(listOf(SourceStep.INTO) + List(7) { SourceStep.OVER }, sent)
+
+        val protected = listOf(step.copy(reason = "breakpoint"), step.copy(hitBreakpointIds = listOf(3)),
+            step.copy(reason = "pause"), step.copy(reason = "exception"), step.copy(text = "HardFault"), step.copy(threadId = 2))
+        for (stop in protected) {
+            controller.start(SourceStep.OVER, 1, true)
+            assertFalse(controller.stopped(stop, stdlib, false, false))
+        }
+        controller.start(SourceStep.OVER, 1, true)
+        assertFalse(controller.stopped(step, stdlib, false, true))
+        controller.start(SourceStep.OVER, 1, false)
+        assertFalse(controller.stopped(step, stdlib, false, false))
+        controller.start(SourceStep.INSTRUCTION, 1, true)
+        assertFalse(controller.stopped(step, stdlib, false, false))
+        assertEquals(SourceStep.INSTRUCTION, sent.last())
+        controller.start(SourceStep.INTO, 1, true)
+        assertTrue(controller.stopped(step, stdlib.copy(name = "wrapper", source = null), false, false))
+        assertEquals(SourceStep.OUT, sent.last())
+    }
+
+    @Test
+    fun reportsTimeoutAndClearsThePendingStep() {
+        val future = CompletableFuture<Unit>()
+        val errors = mutableListOf<Throwable>()
+        val controller = SourceStepping({ _, _ -> future }, { _, error -> errors.add(error) })
+        controller.start(SourceStep.INTO, 1, true)
+        future.completeExceptionally(TimeoutException("test"))
+        assertEquals("test", errors.single().message)
+        assertFalse(controller.stopped(step, stdlib, false, false))
+    }
+
+    @Test
+    fun coalescesPairedAdapterEventsWithoutHidingUserBreakpointsOrSameLineAdvances() {
+        val sent = mutableListOf<SourceStep>()
+        val controller = SourceStepping({ kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            { _, error -> throw AssertionError(error) })
+        val origin = DapStackFrame(1, "board_cycle", DapSource(path = "src/main.rs"), 52)
+        val reported = step.copy(description = "Halted after a step @0x0800050C.")
+        val paired = reported.copy(reason = "breakpoint")
+        controller.start(SourceStep.OVER, 1, true, origin)
+        assertFalse(controller.duplicateStop(reported) { false })
+        assertTrue(controller.duplicateStop(paired) { false })
+        assertTrue(controller.stopped(step, origin.copy(id = 2), true, false))
+        assertFalse(controller.duplicateStop(reported) { false })
+        assertFalse(controller.duplicateStop(paired) { it == 0x0800050cL })
+        assertFalse(controller.duplicateStop(reported) { false })
+        assertFalse(controller.duplicateStop(paired.copy(hitBreakpointIds = listOf(7))) { false })
+        assertFalse(controller.stopped(step, origin.copy(line = 53), true, false))
+    }
+
+    @Test
+    fun mapsWorkspaceMemberPathsAndRustSourcesAndDescribesTheActualStop() {
+        val workspace = temporary.newFolder("workspace")
+        val member = workspace.resolve("crates/shared-core")
+        val userFile = member.resolve("src/lib.rs").apply { parentFile.mkdirs(); writeText("// user") }
+        val library = temporary.newFolder("toolchain", "lib", "rustlib", "src", "rust", "library")
+        val rustFile = library.resolve("core/src/ptr/mod.rs").apply { parentFile.mkdirs(); writeText("// stdlib") }
+        val resolver = RustSourceResolver(workspace.path, workspace.path, { listOf(member) }, { library })
+        val user = DapStackFrame(2, "LedState::advance", DapSource(path = "crates\\shared-core\\src\\lib.rs"), 27,
+            instructionPointerReference = "0x08001234")
+        val direct = requireNotNull(resolver.source(user))
+        assertEquals(userFile, direct.file)
+        assertEquals(userFile, resolver.source(user.copy(source = DapSource(path = "src/lib.rs")))?.file)
+        assertFalse(requireNotNull(resolver.source(stdlib.copy(source = DapSource(path = "/rustc/sha/library/core/src/ptr/mod.rs")))).user)
+        assertEquals(rustFile, resolver.source(stdlib.copy(source = DapSource(path = "/rustc/sha/library/core/src/ptr/mod.rs")))?.file)
+        assertNull(resolver.source(stdlib))
+        val summary = stopSummary(step, listOf(stdlib.copy(instructionPointerReference = "0x0800C0DE"), user),
+            listOf(null, direct), resolver)
+        assertTrue(summary.contains("wrapping_add"))
+        assertTrue(summary.contains("0x0800C0DE [step]"))
+        assertTrue(summary.contains("LedState::advance (crates/shared-core/src/lib.rs:27)"))
+    }
+}

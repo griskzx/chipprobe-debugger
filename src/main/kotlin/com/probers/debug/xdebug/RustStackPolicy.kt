@@ -17,11 +17,6 @@ internal object RustStackPolicy {
 
     fun isInline(frame: DapStackFrame) = frame.name.endsWith(" #[inline]")
 
-    fun sourceFile(raw: String, root: String): File {
-        val path = File(raw.replace('\\', '/'))
-        return if (path.isAbsolute || root.isBlank()) path else File(root, path.path)
-    }
-
     /** Inspect the file as plain text, without asking VFS/PSI to parse a Rust macro. */
     fun blocksSource(file: File): Boolean {
         val path = file.invariantSeparatorsPath
@@ -33,14 +28,15 @@ internal object RustStackPolicy {
     }
 
     fun preferredFrame(frames: List<DapStackFrame>, root: String): Int {
+        val resolver = RustSourceResolver(root)
+        return preferredFrame(frames, frames.map(resolver::source))
+    }
+
+    fun preferredFrame(frames: List<DapStackFrame>, resolved: List<RustSourceResolver.Source?>): Int {
         val top = frames.firstOrNull() ?: return 0
-        if (!isInline(top) || !isToolchain(top.source?.path) || root.isBlank()) return 0
-        val workspace = File(root).absoluteFile.normalize().toPath()
-        return frames.indexOfFirst { frame ->
-            val path = frame.source?.path
-            path != null && frame.line > 0 && !isToolchain(path) &&
-                sourceFile(path, root).absoluteFile.normalize().toPath().startsWith(workspace)
-        }.coerceAtLeast(0)
+        val source = resolved.firstOrNull()
+        if (source?.user == true || (source != null && !(isInline(top) && isToolchain(top.source?.path)))) return 0
+        return resolved.indexOfFirst { it?.user == true }.coerceAtLeast(0)
     }
 
     fun atExecutorWait(frame: DapStackFrame): Boolean {

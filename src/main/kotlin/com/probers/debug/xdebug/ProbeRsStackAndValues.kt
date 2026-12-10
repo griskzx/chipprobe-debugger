@@ -3,10 +3,8 @@ package com.probers.debug.xdebug
 import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.ColoredTextContainer
 import com.intellij.ui.SimpleTextAttributes
-import com.intellij.xdebugger.XDebuggerUtil
 import com.intellij.xdebugger.XExpression
 import com.intellij.xdebugger.XSourcePosition
 import com.intellij.xdebugger.evaluation.XDebuggerEvaluator
@@ -32,7 +30,7 @@ class ProbeRsSuspendContext(
     threads: List<DapThread>,
     activeThreadId: Int,
     internal val preloadedTopTrace: DapStackTraceResult? = null,
-    workspace: String = ""
+    resolver: RustSourceResolver = RustSourceResolver("")
 ) : XSuspendContext() {
 
     private val stacks: Array<ProbeRsExecutionStack>
@@ -42,7 +40,7 @@ class ProbeRsSuspendContext(
         val effectiveThreads = threads.ifEmpty { listOf(DapThread(activeThreadId, message("debug.core", activeThreadId))) }
         stacks = effectiveThreads.map { thread ->
             val preloaded = if (thread.id == activeThreadId) preloadedTopTrace else null
-            ProbeRsExecutionStack(dapClient, thread, preloaded, workspace)
+            ProbeRsExecutionStack(dapClient, thread, preloaded, resolver)
         }.toTypedArray()
         activeStack = stacks.firstOrNull { it.threadId == activeThreadId } ?: stacks.firstOrNull()
     }
@@ -55,21 +53,23 @@ class ProbeRsExecutionStack(
     private val dapClient: ProbeRsDapClient,
     private val thread: DapThread,
     private val initialTrace: DapStackTraceResult? = null,
-    private val workspace: String = ""
+    private val resolver: RustSourceResolver = RustSourceResolver("")
 ) : XExecutionStack("MCU ${thread.name}", AllIcons.Debugger.ThreadSuspended) {
 
     val threadId: Int get() = thread.id
     private val pageSize = 64
-    // XExecutionStack callers may request index 1 after consuming getTopFrame(). Keep both
-    // entry points on the same ordering and reuse the actual selected XStackFrame instance.
+    // Preserve adapter order in the stack listing, even when the navigation frame differs.
+    private var navigationFrame: ProbeRsStackFrame? = null
     private val firstPage = initialTrace?.stackFrames?.let { frames ->
-        val preferred = RustStackPolicy.preferredFrame(frames, workspace)
-        val mapped = frames.map { ProbeRsStackFrame(dapClient, thread.id, it, workspace) }.toMutableList()
-        if (preferred > 0) mapped.add(0, mapped.removeAt(preferred))
+        val sources = frames.map(resolver::source)
+        val positions = frames.mapIndexed { i, frame -> sources[i]?.let { resolver.position(frame, it) } }
+        val preferred = RustStackPolicy.preferredFrame(frames, sources.mapIndexed { i, source -> source.takeIf { positions[i] != null } })
+        val mapped = frames.mapIndexed { i, frame -> ProbeRsStackFrame(dapClient, thread.id, frame, positions[i]) }
+        navigationFrame = mapped.getOrNull(preferred)
         mapped
     }
 
-    override fun getTopFrame(): XStackFrame? = firstPage?.firstOrNull()
+    override fun getTopFrame(): XStackFrame? = navigationFrame
 
     override fun computeStackFrames(firstFrameIndex: Int, container: XStackFrameContainer) {
         if (firstPage != null && (firstFrameIndex == 0 || firstFrameIndex < firstPage.size)) {
@@ -88,7 +88,10 @@ class ProbeRsExecutionStack(
                     container.errorOccurred(err?.message ?: message("stack.read.failed"))
                 } else {
                     val isLast = isLastPage(firstFrameIndex, res.stackFrames.size, res.totalFrames, pageSize)
-                    val mapped = res.stackFrames.map { ProbeRsStackFrame(dapClient, thread.id, it, workspace) }
+                    val mapped = res.stackFrames.map { frame ->
+                        val position = resolver.source(frame)?.let { resolver.position(frame, it) }
+                        ProbeRsStackFrame(dapClient, thread.id, frame, position)
+                    }
                     container.addStackFrames(mapped, isLast)
                 }
             }
@@ -108,20 +111,8 @@ class ProbeRsStackFrame(
     private val dapClient: ProbeRsDapClient,
     val threadId: Int,
     val dapFrame: DapStackFrame,
-    workspace: String = ""
+    private val resolvedPosition: XSourcePosition? = null
 ) : XStackFrame() {
-
-    private val sourceFile = dapFrame.source?.path?.takeIf { it.isNotBlank() }
-        ?.let { RustStackPolicy.sourceFile(it, workspace) }
-        ?.takeUnless(RustStackPolicy::blocksSource)
-    private val resolvedPosition: XSourcePosition? by lazy {
-        val file = sourceFile ?: return@lazy null
-        val vFile = LocalFileSystem.getInstance().findFileByIoFile(file)
-            ?: LocalFileSystem.getInstance().refreshAndFindFileByIoFile(file)
-            ?: return@lazy null
-        val zeroBasedLine = (dapFrame.line - 1).coerceAtLeast(0)
-        XDebuggerUtil.getInstance().createPosition(vFile, zeroBasedLine)
-    }
 
     private val evaluator by lazy { ProbeRsDebuggerEvaluator(dapClient, dapFrame.id) }
 
@@ -132,7 +123,7 @@ class ProbeRsStackFrame(
     override fun getEqualityObject(): Any = "${threadId}:${dapFrame.id}:${dapFrame.name}"
 
     override fun customizePresentation(component: ColoredTextContainer) {
-        val fnAttrs = if (sourceFile != null) {
+        val fnAttrs = if (resolvedPosition != null) {
             SimpleTextAttributes.REGULAR_ATTRIBUTES
         } else {
             SimpleTextAttributes.GRAYED_ATTRIBUTES
