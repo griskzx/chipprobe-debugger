@@ -4,10 +4,10 @@ import com.probers.debug.i18n.ChipProbeBundle.message
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.probers.debug.cli.ProbeRsCliService
-import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeRsLaunchSettings
 import com.probers.debug.model.RttDataFormat
+import com.probers.debug.model.reflashesOnStart
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -44,6 +44,10 @@ class ProbeRsDapClient private constructor(
     )
 
     companion object {
+        // probe-rs 0.32 restarts the core for every DAP launch, even with flashing disabled.
+        internal fun launchCommand(settings: ProbeRsLaunchSettings): String =
+            if (settings.reflashesOnStart) "launch" else "attach"
+
         fun spawnProcess(
             settings: ProbeRsLaunchSettings,
             extraEnv: Map<String, String> = emptyMap()
@@ -169,7 +173,7 @@ class ProbeRsDapClient private constructor(
     }
 
     fun launchOrAttach(settings: ProbeRsLaunchSettings): CompletableFuture<JsonObject> {
-        val command = if (settings.mode == DebugSessionMode.ATTACH) "attach" else "launch"
+        val command = launchCommand(settings)
         val payload = buildLaunchPayload(settings)
         return transport.sendRequest(command, payload)
     }
@@ -187,13 +191,13 @@ class ProbeRsDapClient private constructor(
             if (settings.speedKhz > 0) {
                 addProperty("speed", settings.speedKhz)
             }
-            addProperty("connectUnderReset", settings.connectUnderReset)
-            if (settings.allowEraseAll) {
+            addProperty("connectUnderReset", settings.reflashesOnStart && settings.connectUnderReset)
+            if (settings.reflashesOnStart && settings.allowEraseAll) {
                 addProperty("allowEraseAll", true)
             }
             addProperty("consoleLogLevel", settings.consoleLogLevel)
 
-            if (settings.mode == DebugSessionMode.LAUNCH) {
+            if (settings.reflashesOnStart) {
                 add("flashingConfig", JsonObject().apply {
                     addProperty("flashingEnabled", settings.flashingEnabled)
                     addProperty("haltAfterReset", settings.haltAfterReset)
@@ -215,7 +219,7 @@ class ProbeRsDapClient private constructor(
             val coreObj = JsonObject().apply {
                 addProperty("coreIndex", settings.coreIndex)
                 addProperty("catchHardfault", settings.catchHardfault)
-                addProperty("catchReset", settings.catchReset)
+                addProperty("catchReset", settings.reflashesOnStart && settings.catchReset)
                 if (settings.programBinary.isNotBlank()) {
                     addProperty("programBinary", normalizeSourcePathForDap(settings.programBinary))
                 }

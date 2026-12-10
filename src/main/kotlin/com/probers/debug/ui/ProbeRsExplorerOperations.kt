@@ -3,6 +3,7 @@ package com.probers.debug.ui
 import com.probers.debug.i18n.ChipProbeBundle.message
 import com.intellij.execution.ExecutionManager
 import com.intellij.execution.ProgramRunnerUtil
+import com.intellij.execution.RunManager
 import com.intellij.execution.RunnerAndConfigurationSettings
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.executors.DefaultDebugExecutor
@@ -31,7 +32,7 @@ import com.probers.debug.run.ProbeLaunchGuard
 import java.io.File
 import java.nio.charset.StandardCharsets
 
-internal enum class ProbeRsExplorerAction { RUN, DEBUG, ATTACH, BUILD, FLASH, SIZE, RESET, FLASH_MANAGER, SNIFF, INFO }
+internal enum class ProbeRsExplorerAction { RUN, DEBUG, ATTACH, ATTACH_LOGS, BUILD, FLASH, SIZE, RESET, FLASH_MANAGER, SNIFF, INFO }
 
 internal class ProbeRsExplorerOperations(private val project: Project) {
     private val app get() = ApplicationManager.getApplication()
@@ -39,13 +40,20 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
     fun perform(action: ProbeRsExplorerAction, settings: RunnerAndConfigurationSettings?, probeOverride: String?) {
         val config = settings?.configuration as? ProbeRsRunConfiguration
         when (action) {
-            ProbeRsExplorerAction.RUN, ProbeRsExplorerAction.DEBUG, ProbeRsExplorerAction.ATTACH -> {
+            ProbeRsExplorerAction.RUN, ProbeRsExplorerAction.DEBUG, ProbeRsExplorerAction.ATTACH, ProbeRsExplorerAction.ATTACH_LOGS -> {
                 if (settings == null || config == null) return
-                val executor = if (action == ProbeRsExplorerAction.RUN) DefaultRunExecutor.getRunExecutorInstance()
+                val executor = if (action == ProbeRsExplorerAction.RUN || action == ProbeRsExplorerAction.ATTACH_LOGS)
+                    DefaultRunExecutor.getRunExecutorInstance()
                     else DefaultDebugExecutor.getDebugExecutorInstance()
-                val env = ExecutionEnvironmentBuilder.create(executor, settings)
+                val launchSettings = if (action == ProbeRsExplorerAction.ATTACH_LOGS) {
+                    val snapshot = config.clone() as ProbeRsRunConfiguration
+                    snapshot.beforeRunTasks = emptyList()
+                    RunManager.getInstance(project).createConfiguration(snapshot, settings.factory)
+                } else settings
+                val env = ExecutionEnvironmentBuilder.create(executor, launchSettings)
                     .target(ProbeRsBuildProfileExecutionTarget(config.effectiveCargoProfileName())).build()
-                if (action == ProbeRsExplorerAction.ATTACH) env.putUserData(ProbeRsProgramRunner.ATTACH_OVERRIDE, true)
+                if (action == ProbeRsExplorerAction.ATTACH || action == ProbeRsExplorerAction.ATTACH_LOGS)
+                    env.putUserData(ProbeRsProgramRunner.ATTACH_OVERRIDE, true)
                 ProgramRunnerUtil.executeConfiguration(env, true, true)
             }
             ProbeRsExplorerAction.BUILD, ProbeRsExplorerAction.FLASH, ProbeRsExplorerAction.SIZE -> {

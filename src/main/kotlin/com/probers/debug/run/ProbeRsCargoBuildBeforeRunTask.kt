@@ -57,8 +57,9 @@ class ProbeRsCargoBuildBeforeRunTaskProvider : BeforeRunTaskProvider<ProbeRsCarg
     ): Boolean {
         val probeConfig = configuration as? ProbeRsRunConfiguration ?: return true
         if (probeConfig.cargoCommand.isBlank() && probeConfig.programBinary.isNotBlank()) return true
-        // Never rebuild firmware when hot-attaching to an already-running MCU!
-        if (probeConfig.sessionMode == DebugSessionMode.ATTACH && env.getUserData(FIRMWARE_PREPARATION) != true) {
+        if (skipCargoForLaunch(probeConfig.sessionMode, probeConfig.flashingEnabled,
+                env.getUserData(ProbeRsProgramRunner.ATTACH_OVERRIDE) == true,
+                env.getUserData(FIRMWARE_PREPARATION) == true)) {
             return true
         }
         val result = ProbeRsCargoBuildRunner.runCargoBuild(env.project, probeConfig, env)
@@ -69,6 +70,11 @@ class ProbeRsCargoBuildBeforeRunTaskProvider : BeforeRunTaskProvider<ProbeRsCarg
     }
 
     companion object {
+        // Leave a missing ELF to the launcher, which can explain how to provision the symbols.
+        internal fun skipCargoForLaunch(mode: DebugSessionMode, flashingEnabled: Boolean,
+                                        attachOverride: Boolean, firmwarePreparation: Boolean): Boolean =
+            !firmwarePreparation && (attachOverride || mode == DebugSessionMode.ATTACH || !flashingEnabled)
+
         val FIRMWARE_PREPARATION = Key.create<Boolean>("ChipProbe.PrepareFirmware")
         private val BUILD_RESULT = Key.create<AtomicReference<String?>>("ChipProbe.CargoBuildResult")
 

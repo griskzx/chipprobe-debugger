@@ -188,6 +188,7 @@ class ProbeRsExplorerRunManagerTest : BasePlatformTestCase() {
         val actions = mapOf(
             "explorer.build" to ProbeRsExplorerAction.BUILD, "explorer.run" to ProbeRsExplorerAction.RUN,
             "explorer.debug" to ProbeRsExplorerAction.DEBUG, "explorer.attach" to ProbeRsExplorerAction.ATTACH,
+            "explorer.attach.logs" to ProbeRsExplorerAction.ATTACH_LOGS,
             "explorer.flash" to ProbeRsExplorerAction.FLASH, "explorer.size" to ProbeRsExplorerAction.SIZE,
             "explorer.reset" to ProbeRsExplorerAction.RESET, "explorer.erase" to ProbeRsExplorerAction.FLASH_MANAGER,
             "explorer.sniff" to ProbeRsExplorerAction.SNIFF, "explorer.probeInfo" to ProbeRsExplorerAction.INFO
@@ -198,6 +199,11 @@ class ProbeRsExplorerRunManagerTest : BasePlatformTestCase() {
             assertSame(ota, calls.last().second)
             assertNull(calls.last().third)
         }
+        config.sessionMode = DebugSessionMode.LAUNCH
+        config.flashingEnabled = false
+        assertTrue(label(row(ota)).contains("[${message("explorer.no.flash")}]"))
+        config.sessionMode = DebugSessionMode.ATTACH
+        config.flashingEnabled = true
 
         click("explorer.duplicate")
         flush()

@@ -1,6 +1,10 @@
 package com.probers.debug.xdebug
 
 import com.probers.debug.i18n.ChipProbeBundle.message
+import com.probers.debug.model.DebugSessionMode
+import com.probers.debug.model.reflashesOnStart
+import com.intellij.execution.ui.ConsoleView
+import com.intellij.execution.ui.ExecutionConsole
 import com.intellij.execution.process.AnsiEscapeDecoder
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.process.ProcessOutputTypes
@@ -118,6 +122,18 @@ class ProbeRsDebugProcess(
         session.setPauseActionSupported(true)
         // Invoked by IntelliJ AFTER all initial IDE breakpoints have been registered to breakpointHandlers!
         startDapSession()
+    }
+
+    override fun createConsole(): ExecutionConsole {
+        val banner = when {
+            settings.reflashesOnStart -> "tier2.banner.flash"
+            settings.mode == DebugSessionMode.ATTACH -> "tier2.banner.attach"
+            else -> "tier2.banner.debug"
+        }
+        // Split Debugger can create the Console after session initialization has started.
+        return super.createConsole().also {
+            (it as? ConsoleView)?.print(message(banner) + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
+        }
     }
 
     fun startDapSession() {

@@ -323,7 +323,9 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     }
 
     private val connectUnderResetCheck = JBCheckBox(message("cmd.reset.connect"), false)
-    private val flashCheck = JBCheckBox(message("cmd.flash.enable"), true)
+    private val flashCheck = JBCheckBox(message("cmd.flash.enable"), true).apply {
+        toolTipText = message("tier2.flash.tip")
+    }
     private val flashEraseModeCombo = ComboBox(FlashEraseMode.entries.toTypedArray())
     private val preverifyCheck = JBCheckBox(message("cmd.flash.preverify"), false)
     private val verifyCheck = JBCheckBox(message("cmd.flash.verify"), false)
@@ -451,12 +453,9 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             refreshProbeListAsync(userInitiated = false)
             loadChipCatalogAsync()
         }
-        flashCheck.addActionListener {
-            val en = flashCheck.isSelected
-            flashEraseModeCombo.isEnabled = en
-            preverifyCheck.isEnabled = en
-            verifyCheck.isEnabled = en
-        }
+        flashCheck.addActionListener { updateFlashControls() }
+        modeCombo.addActionListener { updateFlashControls() }
+        updateFlashControls()
 
         val probeToolchainRow = JPanel(BorderLayout(6, 0)).apply {
             add(probeToolchainSourceCombo, BorderLayout.WEST)
@@ -1012,9 +1011,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         verifyCheck.isSelected = s.verifyAfterFlashing
         catchHardfaultCheck.isSelected = s.catchHardfault
         catchResetCheck.isSelected = s.catchReset
-        flashEraseModeCombo.isEnabled = s.flashingEnabled
-        preverifyCheck.isEnabled = s.flashingEnabled
-        verifyCheck.isEnabled = s.flashingEnabled
+        updateFlashControls()
         rttEnableCheck.isSelected = s.rttEnabled
         rttFormatCombo.selectedItem = s.rttDataFormat
         rttTimestampCheck.isSelected = s.rttShowTimestamps
@@ -1022,6 +1019,18 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         refreshProbeListAsync(userInitiated = false)
         chipSearchButton.isEnabled = true
         loadChipCatalogAsync()
+    }
+
+    private fun updateFlashControls() {
+        val launch = modeCombo.selectedItem == DebugSessionMode.LAUNCH
+        val reflash = launch && flashCheck.isSelected
+        flashCheck.isEnabled = launch
+        flashEraseModeCombo.isEnabled = reflash
+        preverifyCheck.isEnabled = reflash
+        verifyCheck.isEnabled = reflash
+        openEraseDialogButton.isEnabled = launch
+        haltAfterResetCheck.isEnabled = reflash
+        connectUnderResetCheck.isEnabled = reflash
     }
 
     override fun applyEditorTo(s: ProbeRsRunConfiguration) {

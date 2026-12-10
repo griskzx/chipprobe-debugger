@@ -22,6 +22,7 @@ import com.intellij.openapi.options.SettingsEditor
 import com.intellij.openapi.project.Project
 import com.intellij.util.execution.ParametersListUtil
 import com.probers.debug.i18n.ChipProbeBundle.message
+import com.probers.debug.model.reflashesOnStart
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
@@ -564,11 +565,7 @@ class ProbeRsRunConfiguration(
          * instead routes safely to `probe-rs attach` so target Flash and running state are preserved.
          */
         fun buildRunExecutorCommandArgs(settings: ProbeRsLaunchSettings): List<String> {
-            val subcommand = if (settings.mode == DebugSessionMode.ATTACH || !settings.flashingEnabled) {
-                "attach"
-            } else {
-                "run"
-            }
+            val subcommand = if (settings.reflashesOnStart) "run" else "attach"
             return buildList {
                 add(settings.probeRsExecutable.ifBlank { "probe-rs" })
                 add(subcommand)
@@ -584,16 +581,16 @@ class ProbeRsRunConfiguration(
                     add("--speed")
                     add(settings.speedKhz.toString())
                 }
-                if (settings.connectUnderReset) {
+                if (settings.reflashesOnStart && settings.connectUnderReset) {
                     add("--connect-under-reset")
                 }
-                if (settings.allowEraseAll) {
+                if (settings.reflashesOnStart && settings.allowEraseAll) {
                     add("--allow-erase-all")
                 }
-                if (settings.catchHardfault) {
+                if (settings.reflashesOnStart && settings.catchHardfault) {
                     add("--catch-hardfault")
                 }
-                if (settings.catchReset) {
+                if (settings.reflashesOnStart && settings.catchReset) {
                     add("--catch-reset")
                 }
                 if (subcommand == "run") {

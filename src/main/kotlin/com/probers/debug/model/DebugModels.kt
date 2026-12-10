@@ -6,6 +6,9 @@ enum class DebugSessionMode {
     ATTACH
 }
 
+internal val ProbeRsLaunchSettings.reflashesOnStart: Boolean
+    get() = mode == DebugSessionMode.LAUNCH && flashingEnabled
+
 enum class FlashEraseMode(private val labelKey: String) {
     SECTOR_ERASE("flash.mode.sector"),
     RESTORE_UNWRITTEN("flash.mode.restore"),

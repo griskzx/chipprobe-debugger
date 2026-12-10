@@ -4,6 +4,7 @@ import com.google.gson.JsonParser
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.DefmtLogLevel
+import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeRsLaunchSettings
 import com.probers.debug.model.RttChannelConfig
 import com.probers.debug.model.RttDataFormat
@@ -307,9 +308,13 @@ class ProbeRsDapAndHardwareTest {
         assertFalse(attachArgs.contains("run"))
 
         val noFlashLaunchArgs = ProbeRsRunConfiguration.buildRunExecutorCommandArgs(
-            ProbeRsLaunchSettings(mode = DebugSessionMode.LAUNCH, flashingEnabled = false, chip = "STM32F439ZI", programBinary = "fw.elf")
+            ProbeRsLaunchSettings(mode = DebugSessionMode.LAUNCH, flashingEnabled = false, chip = "STM32F439ZI",
+                programBinary = "fw.elf", connectUnderReset = true, allowEraseAll = true, catchReset = true,
+                catchHardfault = true, verifyAfterFlashing = true, flashEraseMode = FlashEraseMode.FULL_CHIP_ERASE)
         )
         assertEquals("attach", noFlashLaunchArgs[1])
+        assertTrue(noFlashLaunchArgs.none { it in setOf("--connect-under-reset", "--allow-erase-all",
+            "--catch-reset", "--catch-hardfault", "--verify", "--chip-erase") })
 
         val normalRunArgs = ProbeRsRunConfiguration.buildRunExecutorCommandArgs(
             ProbeRsLaunchSettings(mode = DebugSessionMode.LAUNCH, flashingEnabled = true, verifyAfterFlashing = true, chip = "STM32F439ZI", programBinary = "fw.elf")
@@ -338,6 +343,15 @@ class ProbeRsDapAndHardwareTest {
                 ProbeRsLaunchSettings(mode = DebugSessionMode.ATTACH, chip = "STM32F439ZI")
             )
             assertFalse(attachJson.has("flashingConfig"))
+            val noFlash = ProbeRsLaunchSettings(chip = "STM32F439ZI", flashingEnabled = false,
+                connectUnderReset = true, allowEraseAll = true, catchReset = true)
+            assertEquals("attach", ProbeRsDapClient.launchCommand(noFlash))
+            assertEquals("launch", ProbeRsDapClient.launchCommand(noFlash.copy(flashingEnabled = true)))
+            val noFlashJson = client.buildLaunchPayload(noFlash)
+            assertFalse(noFlashJson.has("flashingConfig"))
+            assertFalse(noFlashJson.has("allowEraseAll"))
+            assertFalse(noFlashJson.get("connectUnderReset").asBoolean)
+            assertFalse(noFlashJson.getAsJsonArray("coreConfigs")[0].asJsonObject.get("catchReset").asBoolean)
 
             // 3. P1: RTT down-channel uses REPL evaluate `rtt write <ch> <msg>` without double newline
             val capturedEval = AtomicReference<String>()

@@ -403,6 +403,7 @@ internal class ProbeRsTargetExplorerPanel(
         add(operation("explorer.run", AllIcons.Actions.Execute, ProbeRsExplorerAction.RUN))
         add(operation("explorer.debug", AllIcons.Actions.StartDebugger, ProbeRsExplorerAction.DEBUG))
         add(operation("explorer.attach", AllIcons.Debugger.AttachToProcess, ProbeRsExplorerAction.ATTACH))
+        add(operation("explorer.attach.logs", ProbeIcons.RttTerminal, ProbeRsExplorerAction.ATTACH_LOGS))
         add(operation("explorer.flash", ProbeIcons.Flash, ProbeRsExplorerAction.FLASH))
         add(operation("explorer.size", ProbeIcons.MemoryMatrix, ProbeRsExplorerAction.SIZE))
     }
@@ -445,7 +446,11 @@ internal class ProbeRsTargetExplorerPanel(
         }
         return listOfNotNull(
             config.chip.takeIf(String::isNotBlank)?.let { "[$it]" },
-            if (config.sessionMode == DebugSessionMode.ATTACH) "[${message("explorer.attach")}]" else null,
+            when {
+                config.sessionMode == DebugSessionMode.ATTACH -> "[${message("explorer.attach")}]"
+                !config.flashingEnabled -> "[${message("explorer.no.flash")}]"
+                else -> null
+            },
             binary.takeIf(String::isNotBlank),
             config.cargoExtraArgs.trim().takeIf(String::isNotEmpty)?.let {
                 if (compact && it.length > 46) it.take(45) + "…" else it

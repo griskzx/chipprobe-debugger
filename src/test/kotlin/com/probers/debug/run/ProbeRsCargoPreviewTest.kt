@@ -17,15 +17,52 @@ import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.i18n.ChipProbeLanguage
 import com.probers.debug.i18n.ChipProbeLanguageSettings
 import com.probers.debug.model.ProbeChipTarget
+import com.probers.debug.model.DebugSessionMode
+import com.probers.debug.model.FlashEraseMode
+import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.model.WireProtocol
 import com.probers.debug.ui.ProbeRsEraseAndDumpDialog
 import org.jdom.Element
 import java.io.File
 import javax.swing.JLabel
+import javax.swing.JCheckBox
+import javax.swing.JComboBox
 import javax.swing.JTextField
 
 class ProbeRsCargoPreviewTest : BasePlatformTestCase() {
     private val factory get() = ProbeRsConfigurationFactory(ProbeRsConfigurationType())
+
+    fun testNoFlashSkipsAutomaticCargoButKeepsExplicitFirmwarePreparation() {
+        val skip = ProbeRsCargoBuildBeforeRunTaskProvider::skipCargoForLaunch
+        assertTrue(skip(DebugSessionMode.LAUNCH, true, true, false))
+        assertTrue(skip(DebugSessionMode.ATTACH, true, false, false))
+        assertTrue(skip(DebugSessionMode.LAUNCH, false, false, false))
+        assertFalse(skip(DebugSessionMode.LAUNCH, true, false, false))
+        assertFalse(skip(DebugSessionMode.ATTACH, false, true, true))
+    }
+
+    fun testAttachModeDisablesFlashAndRestoresSavedSelectionOnReturningToLaunch() {
+        val config = ProbeRsRunConfiguration(project, factory, "attach").apply {
+            sessionMode = DebugSessionMode.ATTACH
+            flashingEnabled = true
+        }
+        val editor = ProbeRsSettingsEditor(project)
+        Disposer.register(testRootDisposable, editor)
+        val tree = UIUtil.uiTraverser(editor.component)
+        editor.resetFrom(config)
+        val reflash = tree.filter(JCheckBox::class.java).toList().single { it.text == message("cmd.flash.enable") }
+        val combos = tree.filter(JComboBox::class.java).toList()
+        val mode = combos.single { it.getItemAt(0) is DebugSessionMode }
+        val erase = combos.single { it.getItemAt(0) is FlashEraseMode }
+        assertFalse(reflash.isEnabled)
+        assertFalse(erase.isEnabled)
+        mode.selectedItem = DebugSessionMode.LAUNCH
+        assertTrue(reflash.isEnabled)
+        assertTrue(reflash.isSelected)
+        assertTrue(erase.isEnabled)
+        reflash.doClick()
+        assertFalse(erase.isEnabled)
+    }
 
     fun testEnvironmentPlaceholderUsesPluginLanguageAfterEnvFileChooserInstallation() {
         val languages = ApplicationManager.getApplication().getService(ChipProbeLanguageSettings::class.java)

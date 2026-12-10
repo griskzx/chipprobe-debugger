@@ -11,6 +11,8 @@ import com.intellij.execution.runners.AsyncProgramRunner
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.execution.runners.RunContentBuilder
 import com.intellij.execution.ui.RunContentDescriptor
+import com.intellij.execution.ui.ConsoleView
+import com.intellij.execution.ui.ConsoleViewContentType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -24,6 +26,7 @@ import com.intellij.xdebugger.XDebugSession
 import com.intellij.xdebugger.XDebuggerManager
 import com.probers.debug.dap.ProbeRsDapClient
 import com.probers.debug.model.DebugSessionMode
+import com.probers.debug.model.reflashesOnStart
 import com.probers.debug.xdebug.ProbeRsDebugProcess
 import org.jetbrains.concurrency.AsyncPromise
 import org.jetbrains.concurrency.Promise
@@ -65,13 +68,17 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                     }
 
                     val builtExe = ProbeRsCargoBuildBeforeRunTaskProvider.builtExecutable(environment)
-                    val configured = config.toLaunchSettings(builtExe)
+                    val attachOverride = environment.getUserData(ATTACH_OVERRIDE) == true
+                    val useExistingElf = ProbeRsCargoBuildBeforeRunTaskProvider.skipCargoForLaunch(
+                        config.sessionMode, config.flashingEnabled, attachOverride, false)
+                    val configured = config.toLaunchSettings(builtExe.takeUnless { useExistingElf })
                     val chip = config.validatedChip(configured.envVars)
-                    val requested = if (environment.getUserData(ATTACH_OVERRIDE) == true)
+                    val requested = if (attachOverride)
                         configured.copy(chip = chip, mode = DebugSessionMode.ATTACH) else configured.copy(chip = chip)
                     val binaryFile = File(requested.programBinary)
                     if (!binaryFile.isFile) {
                         throw ExecutionException(
+                            if (useExistingElf) message("tier2.elf.missing", requested.programBinary) else
                             message("debug.elf.missing", requested.programBinary) +
                                 message("debug.elf.hint")
                         )
@@ -116,6 +123,9 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                         } finally {
                             environment.putUserData(GUARDED_SETTINGS, null)
                         }
+                        (execRes?.executionConsole as? ConsoleView)?.print(
+                            message(if (settings.reflashesOnStart) "tier2.banner.flash" else "tier2.banner.logs") + "\n",
+                            ConsoleViewContentType.SYSTEM_OUTPUT)
                         ApplicationManager.getApplication().invokeLater {
                             if (indicator.isCanceled || environment.project.isDisposed) {
                                 execRes?.processHandler?.destroyProcess()
