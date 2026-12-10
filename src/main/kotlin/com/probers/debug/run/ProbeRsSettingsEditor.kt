@@ -74,6 +74,27 @@ internal fun cargoBuildFields(command: ExpandableTextField, profile: JBLabel): J
         add(profile, BorderLayout.EAST)
     }
 
+internal fun probeSelectionRow(
+    probeCombo: JComponent,
+    manualButton: JComponent,
+    defaultButton: JComponent,
+    refreshButton: JComponent
+): JPanel {
+    val minHeight = probeCombo.minimumSize?.height ?: probeCombo.preferredSize?.height ?: JBUI.scale(28)
+    probeCombo.minimumSize = java.awt.Dimension(JBUI.scale(160), minHeight)
+    val actions = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
+        border = JBUI.Borders.empty()
+        add(manualButton)
+        add(defaultButton)
+        add(refreshButton)
+    }
+    return JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+        border = JBUI.Borders.empty()
+        add(probeCombo, BorderLayout.CENTER)
+        add(actions, BorderLayout.EAST)
+    }
+}
+
 private fun <T> ComboBox<T>.formatItems(format: (T) -> String) {
     renderer = object : ColoredListCellRenderer<T>() {
         override fun customizeCellRenderer(list: JList<out T>, value: T?, index: Int, selected: Boolean, hasFocus: Boolean) {
@@ -191,6 +212,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private var lastProbeError: String? = null
 
     private val probeCombo = ComboBox(probeComboModel).apply {
+        prototypeDisplayValue = "0483:374b:066DFF4857567851"
         renderer = object : ColoredListCellRenderer<String>() {
             override fun customizeCellRenderer(
                 list: JList<out String>,
@@ -247,12 +269,14 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     }
 
     private val manualProbeButton = JButton(message("tier1.probe.manual")).apply {
+        toolTipText = message("tier1.probe.manual.tip")
         addActionListener {
             Messages.showInputDialog(project, message("tier1.probe.manual.prompt"), message("tier1.probe.manual"),
                 null, probeSelection(), null)?.trim()?.let(::selectProbe)
         }
     }
     private val defaultProbeButton = JButton(message("tier1.probe.set.default")).apply {
+        toolTipText = message("tier1.probe.set.default.tip")
         addActionListener {
             val choice = probeSelection()
             if (choice.isNotBlank()) {
@@ -289,6 +313,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         name = "chipprobe.cargo.command"
         columns = 20
         setMonospaced(true)
+        toolTipText = message("cargo.command.tip")
         emptyText.text = "build --package firmware --bin app --target thumbv7em-none-eabihf"
         accessibleContext.accessibleName = message("cargo.command.label")
     }
@@ -346,14 +371,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         projectProbe.subscribe(this) { probeCombo.repaint() }
         probeCombo.addActionListener { defaultProbeButton.isEnabled = probeSelection().isNotBlank() }
         defaultProbeButton.isEnabled = probeSelection().isNotBlank()
-        val probeRow = JPanel(BorderLayout(6, 0)).apply {
-            add(probeCombo, BorderLayout.CENTER)
-            add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 4, 0)).apply {
-                add(manualProbeButton)
-                add(defaultProbeButton)
-                add(refreshProbeButton)
-            }, BorderLayout.EAST)
-        }
+        val probeRow = probeSelectionRow(probeCombo, manualProbeButton, defaultProbeButton, refreshProbeButton)
 
         autoFillLink = ActionLink(message("cmd.autofill")) {
             autoDetectFromWorkspace(autoFillLink)
@@ -387,8 +405,8 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
         val buildRow = cargoBuildFields(commandField, activeProfileBadge)
         commandValidator.withValidator {
-            runCatching { FirmwareCargoCommand.arguments(commandField.text) }.exceptionOrNull()?.let {
-                ValidationInfo(message("cargo.command.invalid"), commandField)
+            runCatching { FirmwareCargoCommand.arguments(commandField.text) }.exceptionOrNull()?.let { err ->
+                ValidationInfo(err.message?.takeIf(String::isNotBlank) ?: message("cargo.command.invalid"), commandField)
             }
         }.installOn(commandField)
         chipValidator.withValidator {
@@ -1085,7 +1103,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         try {
             s.cargoCommand = commandField.text
         } catch (e: IllegalArgumentException) {
-            throw ConfigurationException(message("cargo.command.invalid"))
+            throw ConfigurationException(e.message?.takeIf(String::isNotBlank) ?: message("cargo.command.invalid"))
         }
     }
 }

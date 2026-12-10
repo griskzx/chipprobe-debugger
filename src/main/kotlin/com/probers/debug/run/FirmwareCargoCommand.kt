@@ -9,7 +9,9 @@ internal object FirmwareCargoCommand {
         if (command.isBlank()) return emptyList()
         val words = ParametersListUtil.parse(command)
         val start = if (words.firstOrNull() == "cargo") 1 else 0
-        require(words.getOrNull(start) == "build") { message("cargo.command.invalid") }
+        val subcommand = words.getOrNull(start)
+        if (subcommand == "run") throw IllegalArgumentException(message("cargo.command.run.invalid"))
+        require(subcommand == "build") { message("cargo.command.invalid") }
         return words.drop(start + 1)
     }
 

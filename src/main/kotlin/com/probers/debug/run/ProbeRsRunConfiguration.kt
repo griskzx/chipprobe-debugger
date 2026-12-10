@@ -499,7 +499,7 @@ class ProbeRsRunConfiguration(
         try {
             FirmwareCargoCommand.arguments(cargoCommand)
         } catch (e: IllegalArgumentException) {
-            throw RuntimeConfigurationError(message("cargo.command.invalid"))
+            throw RuntimeConfigurationError(e.message?.takeIf(String::isNotBlank) ?: message("cargo.command.invalid"))
         }
         val canonical = validatedChip()
         if (canonical != chip) chip = canonical

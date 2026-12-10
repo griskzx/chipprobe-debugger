@@ -186,4 +186,35 @@ class ProbeRsCargoPreviewTest : BasePlatformTestCase() {
         config.getOptions().cargoCommand = "cargo clean"
         assertInstanceOf(runCatching { config.checkConfiguration() }.exceptionOrNull(), RuntimeConfigurationError::class.java)
     }
+
+    fun testCargoRunCommandProducesSpecificGuidanceAndDiscoveredUsesPackageFlag() {
+        assertEquals(
+            "build --package fw-app --bin fw-app --target thumbv7em-none-eabihf --features defmt-log",
+            FirmwareCargoCommand.discovered("fw-app", "fw-app", "thumbv7em-none-eabihf", listOf("defmt-log"))
+        )
+        for (bad in listOf("run --package fw-app --bin fw-app", "cargo run --package fw-app --bin fw-app")) {
+            val err = runCatching { FirmwareCargoCommand.arguments(bad) }.exceptionOrNull()
+            assertInstanceOf(err, IllegalArgumentException::class.java)
+            assertEquals(message("cargo.command.run.invalid"), err!!.message)
+        }
+        val config = ProbeRsRunConfiguration(project, factory, "run-prefix").apply {
+            chip = "STM32F439ZI"
+            probeRsExecutable = "nonexistent-probe-rs-for-unit-test"
+        }
+        config.getOptions().cargoCommand = "run --package fw-app --bin fw-app"
+        val checkErr = runCatching { config.checkConfiguration() }.exceptionOrNull()
+        assertInstanceOf(checkErr, RuntimeConfigurationError::class.java)
+        assertEquals(message("cargo.command.run.invalid"), checkErr!!.message)
+
+        val editor = ProbeRsSettingsEditor(project)
+        Disposer.register(testRootDisposable, editor)
+        val tree = UIUtil.uiTraverser(editor.component)
+        editor.resetFrom(config)
+        val field = tree.filter(ExpandableTextField::class.java).toList().single { it.name == "chipprobe.cargo.command" }
+        assertEquals(message("cargo.command.tip"), field.toolTipText)
+        assertTrue(tree.filter(JLabel::class.java).any { it.text == message("cargo.command.label") })
+        val applyErr = runCatching { editor.applyTo(config) }.exceptionOrNull()
+        assertInstanceOf(applyErr, ConfigurationException::class.java)
+        assertEquals(message("cargo.command.run.invalid"), applyErr!!.message)
+    }
 }
