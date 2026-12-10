@@ -49,7 +49,15 @@ class DapTransport(
         }
     }
 
-    fun sendRequest(command: String, arguments: Any? = null): CompletableFuture<JsonObject> {
+    fun sendRequest(command: String, arguments: Any? = null): CompletableFuture<JsonObject> =
+        sendRequest(command, arguments, when (command) {
+            "launch", "attach" -> 60_000
+            "restart" -> 30_000
+            "disconnect" -> 3_000
+            else -> 15_000
+        })
+
+    internal fun sendRequest(command: String, arguments: Any?, timeoutMillis: Long): CompletableFuture<JsonObject> {
         val future = CompletableFuture<RawDapResponse>()
         if (closed.get()) {
             future.completeExceptionally(IOException(message("dap.closed")))
@@ -58,6 +66,8 @@ class DapTransport(
 
         val seq = seqGenerator.getAndIncrement()
         pendingRequests[seq] = future
+        future.completeOnTimeout(null, timeoutMillis, TimeUnit.MILLISECONDS)
+        future.whenComplete { _, _ -> pendingRequests.remove(seq, future) }
 
         val envelope = JsonObject().apply {
             addProperty("seq", seq)
@@ -73,6 +83,7 @@ class DapTransport(
         val payloadJson = gson.toJson(envelope)
         try {
             writerExecutor.execute {
+                if (future.isDone) return@execute
                 try {
                     writeFrame(payloadJson)
                 } catch (t: Throwable) {
@@ -85,6 +96,8 @@ class DapTransport(
         }
 
         return future.thenApply { raw ->
+            if (raw == null) throw java.util.concurrent.TimeoutException(
+                message("tier1.dap.timeout", command, timeoutMillis / 1000.0))
             if (!raw.success) {
                 val detail = raw.message
                     ?: raw.body?.takeIf { it.isJsonObject }?.asJsonObject?.get("error")?.toString()
@@ -100,7 +113,7 @@ class DapTransport(
     }
 
     fun sendRequestBlocking(command: String, arguments: Any? = null, timeoutMs: Long = 15_000L): JsonObject =
-        sendRequest(command, arguments).get(timeoutMs, TimeUnit.MILLISECONDS)
+        sendRequest(command, arguments, timeoutMs).get(timeoutMs, TimeUnit.MILLISECONDS)
 
     private fun writeFrame(jsonPayload: String) {
         val payloadBytes = jsonPayload.toByteArray(StandardCharsets.UTF_8)

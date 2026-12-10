@@ -179,19 +179,18 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         ComboboxSpeedSearch.installSpeedSearch(this) { it }
     }
 
-    private val probeEditorField = JBTextField().apply {
-        emptyText.text = message("cmd.probe.scanning")
+    private val projectProbe = ChipProbeProjectProbeService.get(project)
+    private fun probeSelection() = probeCombo.selectedItem?.toString().orEmpty()
+
+    private fun selectProbe(selector: String) {
+        if (probeComboModel.getIndexOf(selector) < 0) probeComboModel.addElement(selector)
+        probeComboModel.selectedItem = selector
     }
     private val probeComboModel = DefaultComboBoxModel<String>(arrayOf(""))
     private var scannedProbes: List<ProbeInfo> = emptyList()
     private var lastProbeError: String? = null
-    private var updatingProbeModel = false
 
     private val probeCombo = ComboBox(probeComboModel).apply {
-        isEditable = true
-        editor = object : BasicComboBoxEditor() {
-            override fun createEditorComponent(): javax.swing.JTextField = probeEditorField
-        }
         renderer = object : ColoredListCellRenderer<String>() {
             override fun customizeCellRenderer(
                 list: JList<out String>,
@@ -202,6 +201,14 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             ) {
                 val selector = value.orEmpty()
                 if (selector.isEmpty()) {
+                    val default = projectProbe.selector
+                    if (default.isNotBlank()) {
+                        append(message("tier1.probe.follow") + "  ")
+                        val probe = scannedProbes.firstOrNull { it.probeSelector == default }
+                        if (probe != null) appendProbe(probe)
+                        else append("[$default]", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                        return
+                    }
                     when {
                         lastProbeError != null -> {
                             icon = AllIcons.General.Warning
@@ -229,8 +236,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                     val matched = scannedProbes.firstOrNull { it.probeSelector == selector }
                     icon = ProbeIcons.UsbProbe
                     if (matched != null) {
-                        append(matched.identifier, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
-                        append("  [${matched.probeSelector}]", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                        appendProbe(matched)
                     } else {
                         append(selector, SimpleTextAttributes.REGULAR_ATTRIBUTES)
                         append(message("cmd.probe.custom.suffix"), SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES)
@@ -238,11 +244,20 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                 }
             }
         }
+    }
+
+    private val manualProbeButton = JButton(message("tier1.probe.manual")).apply {
         addActionListener {
-            if (updatingProbeModel) return@addActionListener
-            val selected = selectedItem as? String
-            if (selected != null) {
-                probeEditorField.text = selected
+            Messages.showInputDialog(project, message("tier1.probe.manual.prompt"), message("tier1.probe.manual"),
+                null, probeSelection(), null)?.trim()?.let(::selectProbe)
+        }
+    }
+    private val defaultProbeButton = JButton(message("tier1.probe.set.default")).apply {
+        addActionListener {
+            val choice = probeSelection()
+            if (choice.isNotBlank()) {
+                projectProbe.select(choice)
+                selectProbe("")
             }
         }
     }
@@ -326,9 +341,16 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private val rttTimestampCheck = JBCheckBox(message("cmd.rtt.timestamp"), true)
 
     override fun createEditor(): JComponent {
+        projectProbe.subscribe(this) { probeCombo.repaint() }
+        probeCombo.addActionListener { defaultProbeButton.isEnabled = probeSelection().isNotBlank() }
+        defaultProbeButton.isEnabled = probeSelection().isNotBlank()
         val probeRow = JPanel(BorderLayout(6, 0)).apply {
             add(probeCombo, BorderLayout.CENTER)
-            add(refreshProbeButton, BorderLayout.EAST)
+            add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 4, 0)).apply {
+                add(manualProbeButton)
+                add(defaultProbeButton)
+                add(refreshProbeButton)
+            }, BorderLayout.EAST)
         }
 
         autoFillLink = ActionLink(message("cmd.autofill")) {
@@ -577,9 +599,19 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         }
     }
 
+    private fun selectEditorProbe(selector: String, exe: String, env: Map<String, String>,
+                                  passParent: Boolean, workDir: File?): String? = try {
+        ProbeLaunchGuard.select(project, com.probers.debug.model.ProbeRsLaunchSettings(
+            probeSelector = selector, probeRsExecutable = exe, envVars = env,
+            passParentEnvs = passParent, workingDirectory = workDir?.path.orEmpty()))?.probeSelector
+    } catch (error: com.intellij.execution.ExecutionException) {
+        Messages.showErrorDialog(project, error.message.orEmpty(), message("tier1.probe.select"))
+        null
+    }
+
     private fun triggerMcuSniffInEditor() {
         val chip = chipEditorField.text.trim()
-        val probe = extractProbeSelector(probeEditorField.text)
+        val probe = probeSelection()
         val protocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
         val speed = (speedSpinner.value as? Int) ?: 4000
         val underReset = connectUnderResetCheck.isSelected
@@ -603,10 +635,11 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
             globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, pkgDir).orEmpty()
         )
+        val selected = selectEditorProbe(probe, exeToken, env, passParent, workDir) ?: return
         ProbeRsHardwareDialogs.runMcuConnectionSnifferModal(
             project = project,
             chipName = chip,
-            probeSelector = probe,
+            probeSelector = selected,
             protocol = protocol,
             speedKhz = speed,
             connectUnderReset = underReset,
@@ -619,7 +652,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
     private fun openStandaloneEraseDialogFromEditor() {
         val chip = chipEditorField.text.trim()
-        val probe = extractProbeSelector(probeEditorField.text).takeIf { it.isNotBlank() }
+        val probe = probeSelection()
         val protocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
         val speed = (speedSpinner.value as? Int) ?: 4000
         val underReset = connectUnderResetCheck.isSelected
@@ -644,10 +677,11 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, pkgDir).orEmpty()
         )
         val resolvedExe = ProbeRsCliService.resolveExecutable(exeToken, env, passParent, workDir)
+        val selected = selectEditorProbe(probe, resolvedExe, env, passParent, workDir) ?: return
         val dialog = ProbeRsEraseAndDumpDialog(
             project = project,
             initialChip = chip,
-            probeSelector = probe,
+            probeSelector = selected,
             protocol = protocol,
             speedKhz = speed,
             initialConnectUnderReset = underReset,
@@ -921,25 +955,12 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                 scannedProbes = scanResult.probes
                 lastProbeError = scanResult.errorMessage
 
-                val current = extractProbeSelector(probeEditorField.text)
-                updatingProbeModel = true
-                try {
-                    probeComboModel.removeAllElements()
-                    probeComboModel.addElement("")
-                    for (p in scanResult.probes) {
-                        probeComboModel.addElement(p.probeSelector)
-                    }
-                    if (current.isNotEmpty() && scanResult.probes.none { it.probeSelector == current }) {
-                        probeComboModel.addElement(current)
-                    }
-                    probeComboModel.selectedItem = current
-                    updateProbeEmptyTextPlaceholder()
-                    probeEditorField.text = current
-                } finally {
-                    updatingProbeModel = false
-                }
+                val current = probeSelection()
+                probeComboModel.removeAllElements()
+                probeComboModel.addElement("")
+                scannedProbes.forEach { probeComboModel.addElement(it.probeSelector) }
+                selectProbe(current)
                 probeCombo.repaint()
-                probeEditorField.repaint()
 
                 if (userInitiated && probeCombo.isShowing) {
                     if (scanResult.errorMessage != null) {
@@ -954,29 +975,6 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                 }
             }
         }
-    }
-
-    private fun updateProbeEmptyTextPlaceholder() {
-        probeEditorField.emptyText.text = when {
-            lastProbeError != null -> message("cmd.probe.scan.unavailable")
-            scannedProbes.size == 1 -> {
-                val p = scannedProbes.first()
-                message("cmd.probe.auto.single", p.identifier, p.probeSelector)
-            }
-            scannedProbes.size > 1 -> message("cmd.probe.auto.multiple", scannedProbes.size)
-            else -> message("cmd.probe.auto.none")
-        }
-    }
-
-    private fun extractProbeSelector(raw: String?): String {
-        val text = raw?.trim().orEmpty()
-        if (text.isEmpty() || text.startsWith(message("cmd.probe.auto"))) return ""
-        val bracketStart = text.lastIndexOf('[')
-        val bracketEnd = text.lastIndexOf(']')
-        if (bracketStart >= 0 && bracketEnd > bracketStart + 1) {
-            return text.substring(bracketStart + 1, bracketEnd).trim()
-        }
-        return text
     }
 
     override fun resetEditorFrom(s: ProbeRsRunConfiguration) {
@@ -1000,16 +998,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         updateProbeToolchainRowState()
         resetCargoFieldsFrom(s)
         chipEditorField.text = s.chip
-        updatingProbeModel = true
-        try {
-            if (s.probeSelector.isNotEmpty() && probeComboModel.getIndexOf(s.probeSelector) < 0) {
-                probeComboModel.addElement(s.probeSelector)
-            }
-            probeComboModel.selectedItem = s.probeSelector
-            probeEditorField.text = s.probeSelector
-        } finally {
-            updatingProbeModel = false
-        }
+        selectProbe(s.probeSelector)
         protocolCombo.selectedItem = s.wireProtocol
         speedSpinner.value = s.speedKhz
         coreSpinner.value = s.coreIndex
@@ -1050,7 +1039,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                 throw ConfigurationException(message("chip.unsupported", s.chip))
             }
         }
-        s.probeSelector = extractProbeSelector(probeEditorField.text)
+        s.probeSelector = probeSelection()
         s.wireProtocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
         s.speedKhz = (speedSpinner.value as? Int) ?: 4000
         s.coreIndex = (coreSpinner.value as? Int) ?: 0

@@ -93,7 +93,8 @@ internal class ProbeRsTargetExplorerPanel(
     private var disposed = false
     private var importing = false
     private var scanGeneration = 0
-    private var pinnedProbe: String? = null
+    private val probeService = com.probers.debug.run.ChipProbeProjectProbeService.get(project)
+    private val pinnedProbe get() = probeService.selector
     private data class ActionState(val hasConfiguration: Boolean, val canImport: Boolean)
     @Volatile private var actionState = ActionState(false, false)
 
@@ -111,6 +112,7 @@ internal class ProbeRsTargetExplorerPanel(
             root.depthFirstEnumeration().asSequence().forEach(model::nodeChanged)
             toolbar.updateActionsAsync()
         }
+        probeService.subscribe(this) { tree.repaint() }
         subscription.subscribe(RunManagerListener.TOPIC, object : RunManagerListener {
             override fun runConfigurationSelected(settings: RunnerAndConfigurationSettings?) = scheduleSync()
             override fun runConfigurationAdded(settings: RunnerAndConfigurationSettings) = scheduleSync()
@@ -186,14 +188,19 @@ internal class ProbeRsTargetExplorerPanel(
     }
 
     internal fun replaceProbes(probes: List<ProbeInfo>) {
-        if (probes.none { it.probeSelector == pinnedProbe }) pinnedProbe = null
         val oldProbe = selection() as? ProbeInfo
         val group = groups.getValue(Group.PROBES)
         val rows = probes.map(::DefaultMutableTreeNode)
-        replaceChildren(group, rows)
-        if (oldProbe != null) {
-            tree.selectionPath = rows.firstOrNull { (it.userObject as ProbeInfo).probeSelector == oldProbe.probeSelector }
-                ?.let { TreePath(it.path) }
+        rebuilding = true
+        try {
+            replaceChildren(group, rows)
+            if (oldProbe != null) {
+                tree.selectionPath = rows.firstOrNull { (it.userObject as ProbeInfo).probeSelector == oldProbe.probeSelector }
+                    ?.let { TreePath(it.path) }
+            }
+        } finally {
+            rebuilding = false
+            actionState = readActionState()
         }
     }
 
@@ -277,6 +284,8 @@ internal class ProbeRsTargetExplorerPanel(
         tree.addTreeSelectionListener {
             if (rebuilding) return@addTreeSelectionListener
             actionState = readActionState()
+            val probe = selection() as? ProbeInfo
+            if (probe != null) probeService.select(probe.probeSelector)
             val settings = selection() as? RunnerAndConfigurationSettings ?: return@addTreeSelectionListener
             if (manager.hasSettings(settings) && manager.selectedConfiguration !== settings) {
                 manager.selectedConfiguration = settings
@@ -286,7 +295,6 @@ internal class ProbeRsTargetExplorerPanel(
             override fun mouseClicked(e: MouseEvent) {
                 if (e.clickCount != 2 || !SwingUtilities.isLeftMouseButton(e) || tree.getPathForLocation(e.x, e.y) == null) return
                 when (val item = selection()) {
-                    is ProbeInfo -> togglePin(item)
                     is RunnerAndConfigurationSettings -> dispatch(ProbeRsExplorerAction.DEBUG)
                 }
             }
@@ -302,7 +310,7 @@ internal class ProbeRsTargetExplorerPanel(
     private fun selection() = (tree.lastSelectedPathComponent as? DefaultMutableTreeNode)?.userObject
 
     private fun togglePin(probe: ProbeInfo) {
-        pinnedProbe = if (pinnedProbe == probe.probeSelector) null else probe.probeSelector
+        probeService.select(if (pinnedProbe == probe.probeSelector) "" else probe.probeSelector)
         tree.repaint()
     }
 
@@ -412,7 +420,7 @@ internal class ProbeRsTargetExplorerPanel(
     private fun dispatch(kind: ProbeRsExplorerAction) {
         when (val item = selection()) {
             is RunnerAndConfigurationSettings -> if (manager.hasSettings(item)) perform(kind, item, null)
-            else -> perform(kind, null, (item as? ProbeInfo)?.probeSelector ?: pinnedProbe)
+            else -> perform(kind, null, (item as? ProbeInfo)?.probeSelector)
         }
     }
 

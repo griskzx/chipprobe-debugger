@@ -84,6 +84,7 @@ class ProbeRsDebugProcess(
         })
     @Volatile
     private var reportedExitCode: Int = 0
+    private val startupConfigured = java.util.concurrent.CompletableFuture<Unit>()
 
     // Track active breakpoints across ALL XLineBreakpointTypes so RustRover native red dots work out-of-the-box
     private val lineBreakpointsByFile = ConcurrentHashMap<String, CopyOnWriteArraySet<XLineBreakpoint<*>>>()
@@ -120,6 +121,13 @@ class ProbeRsDebugProcess(
     }
 
     fun startDapSession() {
+        startupConfigured.orTimeout(85, java.util.concurrent.TimeUnit.SECONDS).whenComplete { _, error ->
+            if (error != null && !stoppedFlag.get()) {
+                printConsole(message("debug.config.failed", error.message ?: message("tier1.dap.timeout", "configurationDone", 85)),
+                    ProcessOutputTypes.STDERR)
+                stopSession()
+            }
+        }
         printConsole(
             message("debug.session", settings.chip, settings.wireProtocol.displayName, settings.speedKhz, settings.programBinary),
             ProcessOutputTypes.SYSTEM
@@ -161,6 +169,7 @@ class ProbeRsDebugProcess(
                 physicalStepOut.cancel()
                 dapClient.restart().exceptionally { err ->
                     printConsole(message("debug.reset.error", err.cause?.message ?: err.message), ProcessOutputTypes.STDERR)
+                    if ((err.cause ?: err) is java.util.concurrent.TimeoutException) stopSession()
                     null
                 }
             }
@@ -212,6 +221,7 @@ class ProbeRsDebugProcess(
         physicalStepOut.cancel()
         dapClient.pause(activeThreadId.get()).exceptionally { err ->
             printConsole(message("debug.pause.error", err.cause?.message ?: err.message), ProcessOutputTypes.STDERR)
+            if ((err.cause ?: err) is java.util.concurrent.TimeoutException) stopSession()
             null
         }
     }
@@ -269,14 +279,18 @@ class ProbeRsDebugProcess(
 
     private fun stopSession() {
         if (stoppedFlag.compareAndSet(false, true)) {
+            startupConfigured.cancel(false)
             physicalStepOut.cancel()
             lastStoppedTrace.set(null)
             targetRevision.incrementAndGet()
             dapClient.removeListener(this)
             memoryAndDiagPanel.dispose()
             Thread({
-                dapClient.close()
-                processHandler.notifyTerminatedCleanly(reportedExitCode)
+                try {
+                    dapClient.close()
+                } finally {
+                    processHandler.notifyTerminatedCleanly(reportedExitCode)
+                }
             }, "probe-rs-dap-stop").apply { isDaemon = true; start() }
         }
     }
@@ -284,7 +298,7 @@ class ProbeRsDebugProcess(
     // --- DAP Event Callbacks ---
 
     override fun onInitialized() {
-        initialized.set(true)
+        if (stoppedFlag.get() || !initialized.compareAndSet(false, true)) return
         val syncFutures = mutableListOf<java.util.concurrent.CompletableFuture<*>>()
         for (path in lineBreakpointsByFile.keys) {
             syncFutures.add(syncFileBreakpoints(path))
@@ -297,9 +311,10 @@ class ProbeRsDebugProcess(
         }
         java.util.concurrent.CompletableFuture.allOf(*syncFutures.toTypedArray())
             .whenComplete { _, _ ->
-                dapClient.configurationDone().exceptionally { err ->
-                    printConsole(message("debug.config.failed", err.cause?.message ?: err.message), ProcessOutputTypes.STDERR)
-                    null
+                if (stoppedFlag.get()) return@whenComplete
+                dapClient.configurationDone().whenComplete { _, err ->
+                    if (err == null) startupConfigured.complete(Unit)
+                    else startupConfigured.completeExceptionally(err.cause ?: err)
                 }
             }
     }

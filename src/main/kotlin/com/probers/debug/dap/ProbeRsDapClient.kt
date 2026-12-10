@@ -638,11 +638,15 @@ class ProbeRsDapClient private constructor(
             } catch (_: Throwable) {
             }
             try {
-                transport.closeWriter()
-                // probe-rs owns the ST-Link until its USB cleanup finishes, even after disconnect replies.
-                process?.onExit()?.join()
+                val eof = CompletableFuture.runAsync { transport.closeWriter() }
+                eof.get(3, TimeUnit.SECONDS)
+                process?.waitFor(5, TimeUnit.SECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                // The IDE session must finish even if a USB call outlives disconnect.
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             } finally {
-                transport.close()
+                CompletableFuture.runAsync { transport.close() }
             }
         }
     }

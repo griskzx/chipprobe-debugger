@@ -27,6 +27,7 @@ import com.probers.debug.run.ProbeRsCargoBuildRunner
 import com.probers.debug.run.ProbeRsCommandRun
 import com.probers.debug.run.ProbeRsProgramRunner
 import com.probers.debug.run.ProbeRsRunConfiguration
+import com.probers.debug.run.ProbeLaunchGuard
 import java.io.File
 import java.nio.charset.StandardCharsets
 
@@ -56,7 +57,8 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                     val configured = hardwareSettings(snapshot, probeOverride)
                     val board = withProbeExecutable(if (snapshot != null && snapshot.chip.isNotBlank())
                         configured.copy(chip = snapshot.validatedChip(configured.envVars)) else configured)
-                    onUi { hardwareAction(action, board) }
+                    val guarded = ProbeLaunchGuard.select(project, board) ?: return@background
+                    onUi { hardwareAction(action, guarded) }
                 }
             }
         }
@@ -118,8 +120,10 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
         when (action) {
             ProbeRsExplorerAction.FLASH -> {
                 require(firmware.chip.isNotBlank()) { message("explorer.chip.required") }
-                val args = flashDownloadArguments(firmware)
-                val board = withProbeExecutable(firmware)
+                ProbeLaunchGuard.validateFirmware(firmware)
+                val guarded = ProbeLaunchGuard.select(project, firmware) ?: return
+                val args = flashDownloadArguments(guarded)
+                val board = withProbeExecutable(guarded)
                 onUi { showCommand(message("explorer.flash.title", name, firmware.chip), board, args) }
             }
             ProbeRsExplorerAction.SIZE -> showFirmwareSize(name, elf, firmware)

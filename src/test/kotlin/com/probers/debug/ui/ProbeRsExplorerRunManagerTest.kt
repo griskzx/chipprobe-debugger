@@ -8,6 +8,7 @@ import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.i18n.ChipProbeLanguage
 import com.probers.debug.i18n.ChipProbeLanguageSettings
 import com.probers.debug.run.CargoImportTarget
+import com.probers.debug.run.ChipProbeProjectProbeService
 import com.probers.debug.run.FirmwareConfigurationImport
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -250,9 +251,18 @@ class ProbeRsExplorerRunManagerTest : BasePlatformTestCase() {
         panel.replaceProbes(listOf(probe))
         assertSame(existing, selected())
         select(group(0).firstChild as DefaultMutableTreeNode)
-        click("explorer.pin")
-        click("explorer.probeInfo")
-        assertEquals(Triple(ProbeRsExplorerAction.INFO, null, probe.probeSelector), calls.last())
+        val service = ChipProbeProjectProbeService.get(project)
+        try {
+            assertEquals(probe.probeSelector, service.selector)
+            click("explorer.unpin")
+            panel.replaceProbes(listOf(probe))
+            assertEquals("", service.selector)
+            click("explorer.pin")
+            click("explorer.probeInfo")
+            assertEquals(Triple(ProbeRsExplorerAction.INFO, null, probe.probeSelector), calls.last())
+        } finally {
+            service.select("")
+        }
         assertEquals(originalCommand, saved.cargoCommand)
         assertEquals("custom/ota.elf", saved.programBinary)
     }

@@ -522,9 +522,7 @@ class ProbeRsRunConfiguration(
         ProbeRsCargoBuildBeforeRunTaskProvider.prepareBuildResult(environment)
         return object : CommandLineState(environment) {
             override fun startProcess(): ProcessHandler {
-                val builtExe = ProbeRsCargoBuildBeforeRunTaskProvider.builtExecutable(environment)
-                val configured = toLaunchSettings(builtExe)
-                val settings = configured.copy(chip = validatedChip(configured.envVars))
+                val settings = checkNotNull(environment.getUserData(ProbeRsProgramRunner.GUARDED_SETTINGS))
                 val workDir = settings.workingDirectory.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isDirectory }
                 val resolvedProbeExe = ProbeRsCliService.resolveExecutable(
                     settings.probeRsExecutable.ifBlank { "probe-rs" },

@@ -34,6 +34,7 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
     companion object {
         // One invocation can attach without rewriting the user's persistent launch configuration.
         internal val ATTACH_OVERRIDE = Key.create<Boolean>("ChipProbe.AttachThisSession")
+        internal val GUARDED_SETTINGS = Key.create<com.probers.debug.model.ProbeRsLaunchSettings>("ChipProbe.GuardedSettings")
     }
 
     override fun getRunnerId(): String = "ProbeRsVisualDebuggerRunner"
@@ -66,14 +67,20 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                     val builtExe = ProbeRsCargoBuildBeforeRunTaskProvider.builtExecutable(environment)
                     val configured = config.toLaunchSettings(builtExe)
                     val chip = config.validatedChip(configured.envVars)
-                    val settings = if (environment.getUserData(ATTACH_OVERRIDE) == true)
+                    val requested = if (environment.getUserData(ATTACH_OVERRIDE) == true)
                         configured.copy(chip = chip, mode = DebugSessionMode.ATTACH) else configured.copy(chip = chip)
-                    val binaryFile = File(settings.programBinary)
+                    val binaryFile = File(requested.programBinary)
                     if (!binaryFile.isFile) {
                         throw ExecutionException(
-                            message("debug.elf.missing", settings.programBinary) +
+                            message("debug.elf.missing", requested.programBinary) +
                                 message("debug.elf.hint")
                         )
+                    }
+                    ProbeLaunchGuard.validateFirmware(requested)
+                    val settings = ProbeLaunchGuard.select(environment.project, requested)
+                    if (settings == null || indicator.isCanceled || environment.project.isDisposed) {
+                        promise.setResult(null)
+                        return
                     }
 
                     // Spawn OS processes on background thread (avoids IntelliJ EDT SlowOperations warnings!)
@@ -103,7 +110,12 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                             }
                         }
                     } else {
-                        val execRes = state.execute(environment.executor, this@ProbeRsProgramRunner)
+                        environment.putUserData(GUARDED_SETTINGS, settings)
+                        val execRes = try {
+                            state.execute(environment.executor, this@ProbeRsProgramRunner)
+                        } finally {
+                            environment.putUserData(GUARDED_SETTINGS, null)
+                        }
                         ApplicationManager.getApplication().invokeLater {
                             if (indicator.isCanceled || environment.project.isDisposed) {
                                 execRes?.processHandler?.destroyProcess()
