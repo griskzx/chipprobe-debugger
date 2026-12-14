@@ -81,6 +81,10 @@ The installable archive is `build/distributions/chipprobe-debugger-0.3.1.zip`. O
 .\gradlew.bat runIde
 ```
 
+## Acknowledgments
+
+This plugin is developed in collaboration with **Antigravity** and **Codex**.
+
 ## License
 
 Dual-licensed under either of:
