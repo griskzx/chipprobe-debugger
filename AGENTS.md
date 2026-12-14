@@ -6,7 +6,7 @@
 - Split unrelated changes into clean, atomic commits.
 - Append standard Git `Co-authored-by:` trailers at the end of every commit message according to the actual AI collaborators involved in that commit:
   - When Antigravity (Google Gemini) contributes:
-    `Co-authored-by: Antigravity <200291788+gemini-code-assist@users.noreply.github.com>`
+    `Co-authored-by: Antigravity <334007313+antigravity-for-github[bot]@users.noreply.github.com>`
   - When Codex (OpenAI) contributes:
     `Co-authored-by: Codex <codex@openai.com>`
   - When both collaborate on a commit, include both trailers.
