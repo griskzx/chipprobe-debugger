@@ -1,6 +1,5 @@
 package com.probers.debug.project
 
-import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.model.ChipMemoryRegion
 import java.io.File
 import java.io.IOException
@@ -108,15 +107,7 @@ data class ElfSizeSummary @JvmOverloads constructor(
             }
         }
 
-        val headerTitle = when {
-            linkerRegionUsage.isNotEmpty() ->
-                message("elf.table.title.linker", linkerSourceLabel ?: "memory.x")
-            linkedRam != null || linkedFlash != null ->
-                message("elf.table.title.elf")
-            else ->
-                message("elf.table.title.chip")
-        }
-
+        val colGap = "    "
         val header = TableRow("Region", "Origin", "Used", "Size", "Usage")
         val allRows = listOf(header) + rows
         val wRegion = allRows.maxOf { it.region.length }.coerceAtLeast(10)
@@ -127,17 +118,17 @@ data class ElfSizeSummary @JvmOverloads constructor(
 
         fun formatRow(r: TableRow): String = buildString {
             append(r.region.padEnd(wRegion))
-            append("  ")
+            append(colGap)
             append(r.origin.padStart(wOrigin))
-            append("  ")
+            append(colGap)
             append(r.used.padStart(wUsed))
-            append("  ")
+            append(colGap)
             append(r.size.padStart(wSize))
-            append("  ")
+            append(colGap)
             append(r.usage.padStart(wUsage))
         }
 
-        val sepWidth = wRegion + wOrigin + wUsed + wSize + wUsage + 8
+        val sepWidth = wRegion + wOrigin + wUsed + wSize + wUsage + colGap.length * 4
         val separator = "-".repeat(sepWidth)
 
         val totalChipRam = if (ramRegionUsage.isEmpty()) ramCapacityBytes else ramRegionUsage.keys.sumOf { it.sizeBytes }
@@ -151,17 +142,19 @@ data class ElfSizeSummary @JvmOverloads constructor(
         }
 
         return buildString {
-            appendLine(headerTitle)
             appendLine(formatRow(header))
             appendLine(separator)
             for (row in rows) {
+                appendLine()
                 appendLine(formatRow(row))
             }
+            appendLine()
             appendLine(separator)
-            append(message("elf.table.sections", textBytes, dataBytes, bssBytes))
+            appendLine()
+            append("Sections: text $textBytes B, data $dataBytes B, bss $bssBytes B")
             if (physicalParts.isNotEmpty()) {
-                append('\n')
-                append(message("elf.table.physical", physicalParts.joinToString(", ")))
+                append("\n\n")
+                append("Chip physical: ${physicalParts.joinToString(", ")}")
             }
         }
     }

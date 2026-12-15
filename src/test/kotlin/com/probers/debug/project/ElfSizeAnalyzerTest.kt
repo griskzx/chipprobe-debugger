@@ -1,8 +1,8 @@
 package com.probers.debug.project
 
-import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.model.ChipMemoryRegion
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -285,7 +285,8 @@ class ElfSizeAnalyzerTest {
         assertEquals(132L, summary.linkedRamBytes)
 
         val table = summary.formatSummary(flashCapacityBytes = 131072, ramCapacityBytes = 36864)
-        assertTrue(table.contains(message("elf.table.title.linker", "link/app/memory.x")))
+        assertTrue(table.startsWith("Region"))
+        assertFalse(table.contains("link/app/memory.x"))
         assertTrue(table.contains("0x08006800"))
         assertTrue(table.contains("1424 B"))
         assertTrue(table.contains("86016 B (84 KiB)"))
@@ -293,12 +294,14 @@ class ElfSizeAnalyzerTest {
         assertTrue(table.contains("132 B"))
         assertTrue(table.contains("36864 B (36 KiB)"))
         assertTrue(table.contains("0.4%"))
-        assertTrue(table.contains("131072 B (128 KiB)"))
+        assertTrue(table.contains("Sections: text 1400 B, data 24 B, bss 108 B"))
+        assertTrue(table.contains("Chip physical: Flash 131072 B (128 KiB), RAM 36864 B (36 KiB)"))
 
-        // Verify monospace table columns all share identical line length.
-        val tableLines = table.lines().drop(1).take(5) // header, sep, FLASH, RAM, sep
-        assertEquals(5, tableLines.size)
-        assertTrue(tableLines.map { it.length }.distinct().size == 1)
+        // Verify monospace table rows (header, separators, FLASH, RAM) share identical width with wider spacing.
+        val nonBlankTableLines = table.lines().takeWhile { !it.startsWith("Sections:") }.filter { it.isNotEmpty() }
+        assertEquals(5, nonBlankTableLines.size)
+        assertTrue(nonBlankTableLines.map { it.length }.distinct().size == 1)
+        assertTrue(nonBlankTableLines[0].contains("    "))
     }
 
     @Test
@@ -349,7 +352,8 @@ class ElfSizeAnalyzerTest {
         assertTrue(withCap.contains("40 B"))
         assertTrue(withCap.contains("80 B"))
         assertTrue(withCap.contains("50.0%"))
-        assertTrue(withCap.contains(message("elf.table.sections", 80, 8, 32)))
+        assertTrue(withCap.contains("Sections: text 80 B, data 8 B, bss 32 B"))
+        assertTrue(withCap.contains("Chip physical: Flash 160 B, RAM 80 B"))
 
         val withoutCap = summary.formatSummary(null, 0)
         assertTrue(withoutCap.contains("88 B"))

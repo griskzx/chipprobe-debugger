@@ -200,8 +200,8 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                     isEditable = false
                     font = Font(Font.MONOSPACED, Font.PLAIN, 13)
                     border = JBUI.Borders.empty(8, 10)
-                    rows = (usageTable.lines().size + 1).coerceIn(6, 18)
-                    columns = (usageTable.lines().maxOfOrNull { it.length } ?: 66).coerceIn(62, 96)
+                    rows = (usageTable.lines().size + 1).coerceIn(8, 22)
+                    columns = (usageTable.lines().maxOfOrNull { it.length } ?: 74).coerceIn(72, 108)
                     caretPosition = 0
                 }
                 root.add(header, BorderLayout.NORTH)
