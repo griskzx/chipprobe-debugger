@@ -333,9 +333,12 @@ class ProbeRsDebugProcess(
         }
     }
 
-    private fun captureStepOrigin(context: XSuspendContext?): StepOrigin {
+    private fun captureStepOrigin(
+        context: XSuspendContext?,
+        preselected: ProbeRsStackFrame? = null
+    ): StepOrigin {
         val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
-        val visible = selectedBeforeResume.consume(suspendCtx)
+        val visible = preselected ?: selectedBeforeResume.consume(suspendCtx)
         val frames = suspendCtx?.preloadedTopTrace?.stackFrames.orEmpty()
         val selectedIndex = frames.indexOfFirst { it.id == visible?.dapFrame?.id }.coerceAtLeast(0)
         val physical = frames.drop(selectedIndex).filterNot(RustStackPolicy::isInline)
@@ -347,6 +350,36 @@ class ProbeRsDebugProcess(
             physicalFrameName = physical.firstOrNull()?.name,
             physicalDepth = physical.size
         )
+    }
+
+    private fun tryVirtualInlineStepInto(
+        suspendCtx: ProbeRsSuspendContext?,
+        selected: ProbeRsStackFrame?,
+        skipLibraries: Boolean
+    ): Boolean {
+        val trace = suspendCtx?.preloadedTopTrace ?: return false
+        val selectedId = selected?.dapFrame?.id ?: return false
+        val sources = trace.stackFrames.map(resolver::source)
+        val targetIdx = SourceStepping.virtualInlineStepIntoIndex(
+            trace.stackFrames, sources, selectedId, skipLibraries
+        ) ?: return false
+        val revision = targetRevision.incrementAndGet()
+        val tid = suspendCtx.activeThreadId
+        val nextCtx = ProbeRsSuspendContext(
+            dapClient = dapClient,
+            rawThreads = suspendCtx.rawThreads,
+            activeThreadId = tid,
+            preloadedTopTrace = trace,
+            resolver = resolver,
+            preferUserOverInlineExternal = false,
+            forcedPromotedIndex = targetIdx
+        )
+        val targetFrame = trace.stackFrames[targetIdx]
+        val event = DapStoppedEvent("step", threadId = tid)
+        val summary = stopSummary(event, listOf(targetFrame) + trace.stackFrames.drop(targetIdx + 1),
+            listOf(sources[targetIdx]) + sources.drop(targetIdx + 1), resolver)
+        publishStop(nextCtx, event, summary, revision)
+        return true
     }
 
     private fun tryStartInlineEscape(
@@ -411,18 +444,25 @@ class ProbeRsDebugProcess(
 
     override fun startStepInto(context: XSuspendContext?) {
         physicalStepOut.cancel()
-        val origin = captureStepOrigin(context)
+        val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
+        val selected = selectedBeforeResume.consume(suspendCtx)
+        val skipLibraries = ChipProbeSteppingSettings.get().skipLibraryFrames
+        if (tryVirtualInlineStepInto(suspendCtx, selected, skipLibraries)) return
+        val origin = captureStepOrigin(suspendCtx, selected)
         sourceStepping.start(
             SourceStep.INTO,
             activeThreadId.get(),
-            ChipProbeSteppingSettings.get().skipLibraryFrames,
+            skipLibraries,
             origin
         )
     }
 
     override fun startForceStepInto(context: XSuspendContext?) {
         physicalStepOut.cancel()
-        sourceStepping.start(SourceStep.FORCE_INTO, activeThreadId.get(), false, captureStepOrigin(context))
+        val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
+        val selected = selectedBeforeResume.consume(suspendCtx)
+        if (tryVirtualInlineStepInto(suspendCtx, selected, skipLibraries = false)) return
+        sourceStepping.start(SourceStep.FORCE_INTO, activeThreadId.get(), false, captureStepOrigin(suspendCtx, selected))
     }
 
     private fun startStepInstruction() {
@@ -553,7 +593,8 @@ class ProbeRsDebugProcess(
                     actualTop?.let(::hasUserBreakpoint) == true,
                     fromCalleeEscape = returnedFromCallee
                 )) return@whenCompleteAsync
-            val completedStep = sourceStepping.consumeLastCompletedStep()
+            val completed = sourceStepping.consumeLastCompleted()
+            val completedStep = completed?.step
             val inlineChainEnd = trace.stackFrames.indexOfFirst { !RustStackPolicy.isInline(it) }
                 .let { if (it < 0) trace.stackFrames.lastIndex else it }
             val externalBreakpoint = (event.reason.equals("breakpoint", true) || event.hitBreakpointIds.isNotEmpty()) &&
@@ -569,16 +610,18 @@ class ProbeRsDebugProcess(
                         frame.line in verifiedLines[path].orEmpty() || (pc != null && pc in verifiedAddresses[path].orEmpty())
                     }
                 }
+            val forcedPromotedIndex = SourceStepping.physicalEntryFrameIndex(completed, trace.stackFrames, sources)
             val preferUserOverInlineExternal = SourceStepping.preferUserAtStop(
                 ChipProbeSteppingSettings.get().skipLibraryFrames, completedStep, event, actualTop, externalBreakpoint
             )
             val ctx = ProbeRsSuspendContext(
-                dapClient,
-                threads,
-                tid,
-                trace,
-                resolver,
-                preferUserOverInlineExternal = preferUserOverInlineExternal
+                dapClient = dapClient,
+                rawThreads = threads,
+                activeThreadId = tid,
+                preloadedTopTrace = trace,
+                resolver = resolver,
+                preferUserOverInlineExternal = preferUserOverInlineExternal,
+                forcedPromotedIndex = forcedPromotedIndex
             )
             val hasLocalSource = ctx.activeExecutionStack?.topFrame?.sourcePosition?.file?.isValid == true
             if (revision != targetRevision.get() || stoppedFlag.get()) return@whenCompleteAsync
@@ -614,7 +657,9 @@ class ProbeRsDebugProcess(
                 ?: printConsole(summary + "\n", ProcessOutputTypes.SYSTEM)
             if (!hasLocalSource) {
                 focusDisassemblyView()
-                if (settings.haltAfterReset && resetVectorHintShown.compareAndSet(false, true)) {
+                if (settings.mode == DebugSessionMode.LAUNCH && settings.haltAfterReset &&
+                    resetVectorHintShown.compareAndSet(false, true)
+                ) {
                     val hint = message("debug.halt.reset.vector")
                     session.consoleView?.print(hint, ConsoleViewContentType.SYSTEM_OUTPUT)
                         ?: printConsole(hint, ProcessOutputTypes.SYSTEM)

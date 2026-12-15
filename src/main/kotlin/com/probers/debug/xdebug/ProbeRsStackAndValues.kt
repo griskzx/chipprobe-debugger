@@ -30,21 +30,30 @@ import com.probers.debug.icons.ProbeIcons
 
 class ProbeRsSuspendContext(
     private val dapClient: ProbeRsDapClient,
-    threads: List<DapThread>,
-    activeThreadId: Int,
+    internal val rawThreads: List<DapThread>,
+    internal val activeThreadId: Int,
     internal val preloadedTopTrace: DapStackTraceResult? = null,
     resolver: RustSourceResolver = RustSourceResolver(""),
-    preferUserOverInlineExternal: Boolean = true
+    preferUserOverInlineExternal: Boolean = true,
+    forcedPromotedIndex: Int? = null
 ) : XSuspendContext() {
 
     private val stacks: Array<ProbeRsExecutionStack>
     private val activeStack: ProbeRsExecutionStack?
 
     init {
-        val effectiveThreads = threads.ifEmpty { listOf(DapThread(activeThreadId, message("debug.core", activeThreadId))) }
+        val effectiveThreads = rawThreads.ifEmpty { listOf(DapThread(activeThreadId, message("debug.core", activeThreadId))) }
         stacks = effectiveThreads.map { thread ->
             val preloaded = if (thread.id == activeThreadId) preloadedTopTrace else null
-            ProbeRsExecutionStack(dapClient, thread, preloaded, resolver, preferUserOverInlineExternal)
+            val forced = if (thread.id == activeThreadId) forcedPromotedIndex else null
+            ProbeRsExecutionStack(
+                dapClient = dapClient,
+                thread = thread,
+                initialTrace = preloaded,
+                resolver = resolver,
+                preferUserOverInlineExternal = preferUserOverInlineExternal,
+                forcedPromotedIndex = forced
+            )
         }.toTypedArray()
         activeStack = stacks.firstOrNull { it.threadId == activeThreadId } ?: stacks.firstOrNull()
     }
@@ -63,6 +72,7 @@ class ProbeRsExecutionStack(
         ApplicationManager.getApplication() == null ||
             XDebuggerSettingsManager.getInstance()?.dataViewSettings?.isShowLibraryStackFrames != false
     },
+    private val forcedPromotedIndex: Int? = null,
     private val loadPage: (Int, Int) -> CompletableFuture<DapStackTraceResult> = { start, count ->
         dapClient.stackTracePage(thread.id, start, count)
     }
@@ -88,7 +98,11 @@ class ProbeRsExecutionStack(
         }.toMutableList()
         if (offset == 0) {
             val navigable = sources.mapIndexed { i, source -> source.takeIf { mapped[i].sourcePosition != null } }
-            val preferred = RustStackPolicy.preferredFrame(frames, navigable, preferUserOverInlineExternal)
+            val preferred = when {
+                forcedPromotedIndex != null && forcedPromotedIndex in mapped.indices &&
+                    mapped[forcedPromotedIndex].sourcePosition != null -> forcedPromotedIndex
+                else -> RustStackPolicy.preferredFrame(frames, navigable, preferUserOverInlineExternal)
+            }
             if (preferred > 0) mapped.add(0, mapped.removeAt(preferred))
         }
         val next = offset + frames.size

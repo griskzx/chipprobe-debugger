@@ -14,6 +14,11 @@ internal data class StepOrigin(
     val physicalDepth: Int = 0
 )
 
+internal data class CompletedStep(
+    val step: SourceStep,
+    val origin: StepOrigin
+)
+
 /** Owns only the follow-up requests of one source step. Incoming non-step stops always reach the IDE. */
 internal class SourceStepping(
     private val send: (SourceStep, Int) -> CompletableFuture<*>,
@@ -34,7 +39,7 @@ internal class SourceStepping(
     )
     private var active: Active? = null
     private var lastStepNotice: Pair<Int, Long>? = null
-    private var lastCompletedStep: SourceStep? = null
+    private var lastCompleted: CompletedStep? = null
 
     @Synchronized
     fun start(step: SourceStep, thread: Int, filtering: Boolean, origin: DapStackFrame? = null) {
@@ -59,7 +64,7 @@ internal class SourceStepping(
         val budget = if (step == SourceStep.OVER) MAX_OVER_REQUESTS else MAX_REQUESTS
         val plan = Active(step, thread, filtering && step != SourceStep.INSTRUCTION && step != SourceStep.FORCE_INTO, origin, budget)
         active = plan
-        lastCompletedStep = null
+        lastCompleted = null
         val top = initialFrames.firstOrNull()
         if (step == SourceStep.OVER && plan.filter && origin.isUser &&
             top != null && RustStackPolicy.isInline(top) && top != origin.visibleFrame &&
@@ -77,13 +82,16 @@ internal class SourceStepping(
     fun cancel() {
         active = null
         lastStepNotice = null
-        lastCompletedStep = null
+        lastCompleted = null
     }
 
     @Synchronized
-    fun consumeLastCompletedStep(): SourceStep? {
-        val completed = lastCompletedStep
-        lastCompletedStep = null
+    fun consumeLastCompletedStep(): SourceStep? = consumeLastCompleted()?.step
+
+    @Synchronized
+    fun consumeLastCompleted(): CompletedStep? {
+        val completed = lastCompleted
+        lastCompleted = null
         return completed
     }
 
@@ -132,7 +140,7 @@ internal class SourceStepping(
             !stepLikeStop || event.hitBreakpointIds.isNotEmpty() || userBreakpoint ||
             exception || top == null) {
             // Preserve the notice until the reader sees the paired event, even if stack lookup won the race.
-            lastCompletedStep = plan.step
+            lastCompleted = CompletedStep(plan.step, plan.origin)
             active = null
             return false
         }
@@ -188,14 +196,14 @@ internal class SourceStepping(
         }
 
         if (shouldStopHere) {
-            lastCompletedStep = plan.step
+            lastCompleted = CompletedStep(plan.step, plan.origin)
             active = null
             return false
         }
         if (plan.sent >= plan.maxRequests) {
             val limitedStep = plan.step
             val limitedCount = plan.sent
-            lastCompletedStep = limitedStep
+            lastCompleted = CompletedStep(limitedStep, plan.origin)
             active = null
             onFilterLimitReached?.invoke(limitedStep, limitedCount)
             return false
@@ -273,6 +281,58 @@ internal class SourceStepping(
                              top: DapStackFrame?, externalBreakpoint: Boolean): Boolean =
             skipLibraries && completed != SourceStep.INTO && completed != SourceStep.FORCE_INTO &&
                 completed != SourceStep.INSTRUCTION && !isFault(event, top) && !externalBreakpoint
+
+        /**
+         * When F7 (Step Into) enters a new physical function whose first post-prologue instruction
+         * is already inside an inlined callee (e.g. `parse_at_up` -> `AtLineParser::new #[inline]`),
+         * promote the newly entered physical function first so 1 press of F7 enters 1 call level
+         * (matching GDB/LLDB virtual inline frames).
+         */
+        fun physicalEntryFrameIndex(
+            completed: CompletedStep?,
+            frames: List<DapStackFrame>,
+            sources: List<RustSourceResolver.Source?>
+        ): Int? {
+            if (completed == null || completed.step != SourceStep.INTO) return null
+            val top = frames.firstOrNull() ?: return null
+            if (!RustStackPolicy.isInline(top)) return null
+            val origin = completed.origin
+            if (origin.physicalDepth <= 0) return null
+            val physicalIdx = frames.indexOfFirst { !RustStackPolicy.isInline(it) }
+            if (physicalIdx <= 0) return null
+            val physicalFrames = frames.filterNot(RustStackPolicy::isInline)
+            if (physicalFrames.size <= origin.physicalDepth) return null
+            val entered = frames[physicalIdx]
+            if (origin.physicalFrameName != null && entered.name == origin.physicalFrameName) return null
+            val enteredSource = sources.getOrNull(physicalIdx) ?: return null
+            return if (entered.line > 0 && !RustStackPolicy.isToolchain(enteredSource.file.path)) physicalIdx else null
+        }
+
+        /**
+         * When paused at a virtually promoted caller frame above one or more inlined callees at
+         * the exact same PC, pressing F7 / Force Step Into steps one inline frame deeper without
+         * advancing the MCU past the inlined callee's entry statement.
+         */
+        fun virtualInlineStepIntoIndex(
+            frames: List<DapStackFrame>,
+            sources: List<RustSourceResolver.Source?>,
+            selectedFrameId: Int,
+            skipLibraries: Boolean
+        ): Int? {
+            val selectedIdx = frames.indexOfFirst { it.id == selectedFrameId }
+            if (selectedIdx <= 0) return null
+            for (i in 0 until selectedIdx) {
+                if (!RustStackPolicy.isInline(frames[i])) return null
+            }
+            for (candidate in (selectedIdx - 1) downTo 0) {
+                val frame = frames[candidate]
+                val src = sources.getOrNull(candidate) ?: continue
+                if (frame.line <= 0) continue
+                if (skipLibraries && RustStackPolicy.isToolchain(src.file.path)) continue
+                return candidate
+            }
+            return null
+        }
 
         private val stopPc = Regex("0x[0-9a-f]+", RegexOption.IGNORE_CASE)
     }

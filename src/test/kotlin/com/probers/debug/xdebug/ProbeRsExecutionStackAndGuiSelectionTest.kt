@@ -132,6 +132,28 @@ class ProbeRsExecutionStackAndGuiSelectionTest : BasePlatformTestCase() {
                     override fun getEditorsProvider() = ProbeRsEditorsProvider
                     override fun isLibraryFrameFilterSupported() = true
                     override fun stop() {}
+                    override fun startStepInto(context: XSuspendContext?) {
+                        val suspendCtx = context as? ProbeRsSuspendContext ?: return
+                        val trace = suspendCtx.preloadedTopTrace ?: return
+                        val selected = selection.consume(suspendCtx) ?: return
+                        val targetIdx = SourceStepping.virtualInlineStepIntoIndex(
+                            trace.stackFrames,
+                            trace.stackFrames.map(resolver::source),
+                            selected.dapFrame.id,
+                            skipLibraries = true
+                        ) ?: return
+                        session.positionReached(
+                            ProbeRsSuspendContext(
+                                dapClient = client,
+                                rawThreads = suspendCtx.rawThreads,
+                                activeThreadId = suspendCtx.activeThreadId,
+                                preloadedTopTrace = trace,
+                                resolver = resolver,
+                                preferUserOverInlineExternal = false,
+                                forcedPromotedIndex = targetIdx
+                            )
+                        )
+                    }
                     override fun startStepOut(context: XSuspendContext?) {
                         stepFrom = selection.consume(context)
                     }
@@ -172,6 +194,34 @@ class ProbeRsExecutionStackAndGuiSelectionTest : BasePlatformTestCase() {
                     assertSame(stack.topFrame, selection.consume(ctx))
                 }
             }
+
+            // Stepping into parse_at_up promotes modem.rs:68 first; pressing F7 again steps virtually into at.rs:20.
+            val atNew = frame(40, "AtLineParser<32>::new #[inline]", "shared/src/at.rs", 20, "0x08002134")
+            val parseAtUp = frame(41, "parse_at_up", "shared/src/modem.rs", 68, "0x08002134")
+            val main43 = frame(42, "__cortex_m_rt_main", "src/app.rs", 43, "0x080006a6")
+            val entryTrace = DapStackTraceResult(listOf(atNew, parseAtUp, main43))
+            val enteredCtx = ProbeRsSuspendContext(
+                dapClient = client,
+                rawThreads = listOf(thread),
+                activeThreadId = thread.id,
+                preloadedTopTrace = entryTrace,
+                resolver = resolver,
+                preferUserOverInlineExternal = false,
+                forcedPromotedIndex = 1
+            )
+            session.positionReached(enteredCtx)
+            PlatformTestUtil.waitWithEventsDispatching("session did not land on modem.rs:68",
+                { session.currentPosition?.file?.name == "modem.rs" && session.currentPosition?.line == 67 }, 10)
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertEquals("modem.rs", session.currentPosition?.file?.name)
+            assertEquals(67, session.currentPosition?.line)
+
+            session.stepInto()
+            PlatformTestUtil.waitWithEventsDispatching("virtual inline Step Into did not enter at.rs:20",
+                { session.currentPosition?.file?.name == "at.rs" && session.currentPosition?.line == 19 }, 10)
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertEquals("at.rs", session.currentPosition?.file?.name)
+            assertEquals(19, session.currentPosition?.line)
         } finally {
             session.stop()
             PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()

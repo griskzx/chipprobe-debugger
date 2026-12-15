@@ -270,4 +270,37 @@ class SourceSteppingTest {
         requireNotNull(pendingFallback).invoke()
         assertEquals(listOf(SourceStep.OVER), sent)
     }
+
+    @Test
+    fun stepIntoNewPhysicalFunctionStopsAtEnteredFunctionBeforeVirtualInlineStepInto() {
+        val workspace = temporary.newFolder("shared_ws")
+        val appFile = workspace.resolve("firmware/src/bin/app.rs").apply { parentFile.mkdirs(); writeText("// app") }
+        val modemFile = workspace.resolve("shared/src/modem.rs").apply { parentFile.mkdirs(); writeText("// modem") }
+        val atFile = workspace.resolve("shared/src/at.rs").apply { parentFile.mkdirs(); writeText("// at") }
+        val resolver = RustSourceResolver(workspace.path)
+
+        val main43 = DapStackFrame(1, "__cortex_m_rt_main", DapSource(path = appFile.path), 43, instructionPointerReference = "0x080006a4")
+        val trampoline = DapStackFrame(2, "__cortex_m_rt_main_trampoline", DapSource(path = appFile.path), 18, instructionPointerReference = "0x080007dc")
+        val atNew = DapStackFrame(10, "AtLineParser<32>::new #[inline]", DapSource(path = atFile.path), 20, instructionPointerReference = "0x08002134")
+        val parseAtUp = DapStackFrame(11, "parse_at_up", DapSource(path = modemFile.path), 68, instructionPointerReference = "0x08002134")
+
+        val origin = StepOrigin(visibleFrame = main43, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 2)
+        val afterStepInto = listOf(atNew, parseAtUp, main43, trampoline)
+        val sources = afterStepInto.map(resolver::source)
+
+        // 1. First F7 from app.rs:43 enters parse_at_up (modem.rs:68), NOT AtLineParser::new (at.rs:20).
+        assertEquals(
+            1,
+            SourceStepping.physicalEntryFrameIndex(CompletedStep(SourceStep.INTO, origin), afterStepInto, sources)
+        )
+        // Force Step Into does not promote past raw row 0.
+        assertNull(
+            SourceStepping.physicalEntryFrameIndex(CompletedStep(SourceStep.FORCE_INTO, origin), afterStepInto, sources)
+        )
+
+        // 2. Pressing F7 again while paused at promoted parse_at_up (id=11) steps virtually into AtLineParser::new (idx=0).
+        assertEquals(0, SourceStepping.virtualInlineStepIntoIndex(afterStepInto, sources, selectedFrameId = 11, skipLibraries = true))
+        // Once already at raw row 0 (id=10), virtual step-in returns null so real DAP stepIn runs.
+        assertNull(SourceStepping.virtualInlineStepIntoIndex(afterStepInto, sources, selectedFrameId = 10, skipLibraries = true))
+    }
 }
