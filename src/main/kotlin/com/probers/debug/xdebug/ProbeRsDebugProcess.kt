@@ -15,11 +15,10 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.DumbAwareAction
-import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.util.Key
 import com.intellij.xdebugger.XDebugProcess
 import com.intellij.xdebugger.XDebugSession
-import com.intellij.xdebugger.XDebuggerManager
+import com.intellij.xdebugger.XDebugSessionListener
 import com.intellij.xdebugger.XSourcePosition
 import com.intellij.xdebugger.breakpoints.XBreakpoint
 import com.intellij.xdebugger.breakpoints.XBreakpointHandler
@@ -99,7 +98,9 @@ class ProbeRsDebugProcess(
             ?.let { File(it, "lib/rustlib/src/rust/library") }?.takeIf(File::isDirectory)
     })
     private val lastStoppedTrace = AtomicReference<ProbeRsSuspendContext?>()
+    private val selectedBeforeResume = ResumeFrameSelection(session)
     private val targetRevision = AtomicLong()
+    private val verifiedBreakpointIds = ConcurrentHashMap<String, Set<Int>>()
     private val verifiedLines = ConcurrentHashMap<String, Set<Int>>()
     private val verifiedAddresses = ConcurrentHashMap<String, List<Long?>>()
     private val physicalStepOut = PhysicalStepOut(dapClient, workspace, settings.cargoTargetTriple,
@@ -113,7 +114,7 @@ class ProbeRsDebugProcess(
     private val sourceStepping = SourceStepping({ step, tid ->
         when (step) {
             SourceStep.OVER -> dapClient.next(tid)
-            SourceStep.INTO -> dapClient.stepIn(tid)
+            SourceStep.INTO, SourceStep.FORCE_INTO -> dapClient.stepIn(tid, instructionGranularity = false)
             SourceStep.INSTRUCTION -> dapClient.stepIn(tid, instructionGranularity = true)
             SourceStep.OUT -> dapClient.stepOut(tid)
         }
@@ -151,7 +152,7 @@ class ProbeRsDebugProcess(
     // Embedded visualization panels bound to this debug session
     val rttConsolePanel = RttConsolePanel(session.project, dapClient, settings.workingDirectory)
     val peripheralRegistersPanel = PeripheralRegistersPanel(session.project, dapClient, settings.svdFilePath, settings.chip)
-    val memoryAndDiagPanel = MemoryAndDiagPanel(session.project, dapClient, onStepInstruction = { startForceStepInto(null) })
+    val memoryAndDiagPanel = MemoryAndDiagPanel(session.project, dapClient, onStepInstruction = { startStepInstruction() })
     @Volatile private var runnerLayoutUi: RunnerLayoutUi? = null
     @Volatile private var memoryDiagContent: Content? = null
     private val pendingFocusDisassembly = AtomicBoolean(false)
@@ -172,7 +173,10 @@ class ProbeRsDebugProcess(
         dapClient.addListener(this)
     }
 
+    override fun isLibraryFrameFilterSupported() = true
+
     override fun sessionInitialized() {
+        session.addSessionListener(selectedBeforeResume)
         // Enable native Pause button in RustRover 2026.x Split Debugger toolbar while MCU is running
         session.setPauseActionSupported(true)
         // Invoked by IntelliJ AFTER all initial IDE breakpoints have been registered to breakpointHandlers!
@@ -260,7 +264,7 @@ class ProbeRsDebugProcess(
             AllIcons.Actions.TraceInto
         ) {
             override fun actionPerformed(e: AnActionEvent) {
-                startForceStepInto(null)
+                startStepInstruction()
             }
         })
     }
@@ -331,9 +335,10 @@ class ProbeRsDebugProcess(
 
     private fun captureStepOrigin(context: XSuspendContext?): StepOrigin {
         val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
-        val visible = suspendCtx?.activeExecutionStack?.topFrame as? ProbeRsStackFrame
+        val visible = selectedBeforeResume.consume(suspendCtx)
         val frames = suspendCtx?.preloadedTopTrace?.stackFrames.orEmpty()
-        val physical = frames.filterNot(RustStackPolicy::isInline)
+        val selectedIndex = frames.indexOfFirst { it.id == visible?.dapFrame?.id }.coerceAtLeast(0)
+        val physical = frames.drop(selectedIndex).filterNot(RustStackPolicy::isInline)
         val visibleDap = visible?.dapFrame ?: frames.firstOrNull()
         val isUser = visibleDap?.let { resolver.source(it)?.user } == true
         return StepOrigin(
@@ -417,14 +422,20 @@ class ProbeRsDebugProcess(
 
     override fun startForceStepInto(context: XSuspendContext?) {
         physicalStepOut.cancel()
+        sourceStepping.start(SourceStep.FORCE_INTO, activeThreadId.get(), false, captureStepOrigin(context))
+    }
+
+    private fun startStepInstruction() {
+        physicalStepOut.cancel()
         sourceStepping.start(SourceStep.INSTRUCTION, activeThreadId.get(), false)
     }
 
     override fun startStepOut(context: XSuspendContext?) {
         sourceStepping.cancel()
         val tid = activeThreadId.get()
-        val frames = ((context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get())?.preloadedTopTrace?.stackFrames.orEmpty()
-        physicalStepOut.start(tid, frames)
+        val ctx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
+        val selected = selectedBeforeResume.consume(ctx)
+        physicalStepOut.start(tid, ctx?.preloadedTopTrace?.stackFrames.orEmpty(), selected?.dapFrame)
     }
 
     override fun runToPosition(position: XSourcePosition, context: XSuspendContext?) {
@@ -459,6 +470,7 @@ class ProbeRsDebugProcess(
             sourceStepping.cancel()
             startupConfigured.cancel(false)
             physicalStepOut.cancel()
+            selectedBeforeResume.clear()
             lastStoppedTrace.set(null)
             targetRevision.incrementAndGet()
             dapClient.removeListener(this)
@@ -505,6 +517,7 @@ class ProbeRsDebugProcess(
                 watchpoints.isNotEmpty() || functionBreakpoints.isNotEmpty() ||
                     verifiedAddresses.values.any { pc in it || null in it }
             }) return
+        selectedBeforeResume.clear()
         val revision = targetRevision.incrementAndGet()
         val tid = event.threadId ?: 0
         activeThreadId.set(tid)
@@ -523,7 +536,7 @@ class ProbeRsDebugProcess(
             if (err != null || pair == null) {
                 sourceStepping.cancel()
                 physicalStepOut.cancel()
-                val fallbackCtx = ProbeRsSuspendContext(dapClient, emptyList(), tid, null, resolver)
+                val fallbackCtx = ProbeRsSuspendContext(dapClient, emptyList(), tid, null, resolver, false)
                 publishStop(fallbackCtx, event, stopSummary(event, emptyList(), emptyList(), resolver), revision)
                 return@whenCompleteAsync
             }
@@ -541,8 +554,24 @@ class ProbeRsDebugProcess(
                     fromCalleeEscape = returnedFromCallee
                 )) return@whenCompleteAsync
             val completedStep = sourceStepping.consumeLastCompletedStep()
-            val preferUserOverInlineExternal = ChipProbeSteppingSettings.get().skipLibraryFrames &&
-                completedStep != SourceStep.INTO && completedStep != SourceStep.INSTRUCTION
+            val inlineChainEnd = trace.stackFrames.indexOfFirst { !RustStackPolicy.isInline(it) }
+                .let { if (it < 0) trace.stackFrames.lastIndex else it }
+            val externalBreakpoint = (event.reason.equals("breakpoint", true) || event.hitBreakpointIds.isNotEmpty()) &&
+                (0..inlineChainEnd).any { index ->
+                    val source = sources[index]
+                    if (source == null || source.user) return@any false
+                    val path = ProbeRsDapClient.normalizeSourcePathForDap(source.file.path)
+                    if (event.hitBreakpointIds.isNotEmpty()) {
+                        event.hitBreakpointIds.any { it in verifiedBreakpointIds[path].orEmpty() }
+                    } else {
+                        val frame = trace.stackFrames[index]
+                        val pc = StepOutPlan.codeAddress(actualTop?.instructionPointerReference)
+                        frame.line in verifiedLines[path].orEmpty() || (pc != null && pc in verifiedAddresses[path].orEmpty())
+                    }
+                }
+            val preferUserOverInlineExternal = SourceStepping.preferUserAtStop(
+                ChipProbeSteppingSettings.get().skipLibraryFrames, completedStep, event, actualTop, externalBreakpoint
+            )
             val ctx = ProbeRsSuspendContext(
                 dapClient,
                 threads,
@@ -557,8 +586,7 @@ class ProbeRsDebugProcess(
                 ctx,
                 event,
                 stopSummary(event, trace.stackFrames, sources, resolver),
-                revision,
-                navigateToSource = event.reason.equals("step", true) || returnedFromCallee
+                revision
             )
             if (actualTop != null && RustStackPolicy.atExecutorWait(actualTop)) {
                 val message = message("debug.await")
@@ -573,8 +601,7 @@ class ProbeRsDebugProcess(
         ctx: ProbeRsSuspendContext,
         event: DapStoppedEvent,
         summary: String,
-        revision: Long,
-        navigateToSource: Boolean = event.reason.equals("step", true)
+        revision: Long
     ) {
         val position = ctx.activeExecutionStack?.topFrame?.sourcePosition
         val hasLocalSource = position != null && position.file.isValid
@@ -585,10 +612,7 @@ class ProbeRsDebugProcess(
             session.positionReached(ctx)
             session.consoleView?.print(summary + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
                 ?: printConsole(summary + "\n", ProcessOutputTypes.SYSTEM)
-            if (position != null && position.file.isValid && navigateToSource &&
-                XDebuggerManager.getInstance(project).currentSession === session) {
-                OpenFileDescriptor(project, position.file, position.line, 0).navigate(true)
-            } else if (!hasLocalSource) {
+            if (!hasLocalSource) {
                 focusDisassemblyView()
                 if (settings.haltAfterReset && resetVectorHintShown.compareAndSet(false, true)) {
                     val hint = message("debug.halt.reset.vector")
@@ -778,6 +802,7 @@ class ProbeRsDebugProcess(
             .whenComplete { pair, err ->
                 if (pair != null) {
                     val (results, snappedLines) = pair
+                    verifiedBreakpointIds[canonicalPath] = results.filter { it.verified }.mapNotNull { it.id }.toSet()
                     verifiedAddresses[canonicalPath] = results.filter { it.verified }.map { StepOutPlan.codeAddress(it.instructionReference) }
                     verifiedLines[canonicalPath] = results.mapIndexedNotNull { index, result ->
                         if (result.verified) result.line ?: snappedLines[index] ?: dapBps.getOrNull(index)?.line else null
@@ -985,6 +1010,19 @@ class ProbeRsDebugProcess(
             if (initialized.get() && !stoppedFlag.get()) syncWatchpoints()
         }
     }
+}
+
+internal class ResumeFrameSelection(private val session: XDebugSession) : XDebugSessionListener {
+    private val selected = AtomicReference<ProbeRsStackFrame?>()
+
+    override fun beforeSessionResume() {
+        selected.set(session.currentStackFrame as? ProbeRsStackFrame)
+    }
+
+    fun consume(context: XSuspendContext?): ProbeRsStackFrame? =
+        selected.getAndSet(null) ?: context?.activeExecutionStack?.topFrame as? ProbeRsStackFrame
+
+    fun clear() = selected.set(null)
 }
 
 private class ProbeRsSyntheticProcessHandler(

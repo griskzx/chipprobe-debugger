@@ -48,11 +48,13 @@ internal object RustStackPolicy {
     ): Int {
         val top = frames.firstOrNull() ?: return 0
         val source = resolved.firstOrNull()
-        if (source?.user == true) return 0
-        val hideInlineLibrary = isInline(top) &&
-            (isToolchain(top.source?.path) || (preferUserOverInlineExternal && source != null))
-        if (source != null && !hideInlineLibrary) return 0
-        return resolved.indexOfFirst { it?.user == true }.coerceAtLeast(0)
+        if (source == null) return resolved.indexOfFirst { it?.user == true }.coerceAtLeast(0)
+        if (source.user || !preferUserOverInlineExternal || !isInline(top)) return 0
+        for (index in 1 until frames.size) {
+            if (resolved.getOrNull(index)?.user == true) return index
+            if (!isInline(frames[index])) break
+        }
+        return 0
     }
 
     fun atExecutorWait(frame: DapStackFrame): Boolean {
@@ -166,14 +168,16 @@ internal data class StepOutPlan(
             threadId: Int,
             frames: List<DapStackFrame>,
             root: String,
-            resolver: RustSourceResolver = RustSourceResolver(root)
+            resolver: RustSourceResolver = RustSourceResolver(root),
+            selectedFrame: DapStackFrame? = null
         ): StepOutPlan? {
             val sources = frames.map(resolver::source)
-            val preferred = RustStackPolicy.preferredFrame(frames, sources)
+            val preferred = if (selectedFrame == null) RustStackPolicy.preferredFrame(frames, sources)
+                else frames.indexOfFirst { it.id == selectedFrame.id }.takeIf { it >= 0 } ?: return null
             val selected = frames.getOrNull(preferred)
             // When stepping out of an inlined user function, stay on native DWARF inline stepOut
             // instead of skipping past its enclosing physical caller (which may even be noreturn).
-            if (selected != null && RustStackPolicy.isInline(selected) && sources.getOrNull(preferred)?.user == true) {
+            if (selected != null && RustStackPolicy.isInline(selected) && (selectedFrame != null || sources.getOrNull(preferred)?.user == true)) {
                 return null
             }
             val physical = frames.drop(preferred).filterNot(RustStackPolicy::isInline)

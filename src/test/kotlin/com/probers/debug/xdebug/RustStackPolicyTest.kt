@@ -145,6 +145,14 @@ class RustStackPolicyTest {
         assertTrue(requireNotNull(resolved[1]).user)
         assertEquals(1, RustStackPolicy.preferredFrame(listOf(inlinedDep, userMain), resolved, preferUserOverInlineExternal = true))
         assertEquals(0, RustStackPolicy.preferredFrame(listOf(inlinedDep, userMain), resolved, preferUserOverInlineExternal = false))
+        val physicalLibrary = inlinedDep.copy(name = "driver")
+        val crossed = listOf(inlinedDep, physicalLibrary, userMain)
+        assertEquals(0, RustStackPolicy.preferredFrame(crossed, crossed.map(resolver::source)))
+        val stdInline = inlinedDep.copy(source = DapSource(path = "/rustc/hash/library/core/src/iter.rs"))
+        assertEquals(0, RustStackPolicy.preferredFrame(listOf(stdInline, userMain), resolved, false))
+        val clicked = listOf(inlinedDep.copy(id = 1), userMain.copy(id = 2), userMain.copy(id = 3))
+        assertNull(StepOutPlan.start(0, clicked, root.path, resolver, clicked.first()))
+        assertNotNull(StepOutPlan.start(0, clicked, root.path, resolver, clicked[1]))
     }
 
     @Test

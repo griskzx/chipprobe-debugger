@@ -28,8 +28,8 @@ internal class PhysicalStepOut(
     private var armedReturnTargets: Set<Long> = emptySet()
 
     @Synchronized
-    fun start(tid: Int, frames: List<DapStackFrame>) {
-        startWithPlan(tid, StepOutPlan.start(tid, frames, workspace, resolver))
+    fun start(tid: Int, frames: List<DapStackFrame>, selectedFrame: DapStackFrame? = null) {
+        startWithPlan(tid, StepOutPlan.start(tid, frames, workspace, resolver, selectedFrame))
     }
 
     /** Safely escapes an accidentally entered non-inline callee at frames[0] back to its direct caller. */

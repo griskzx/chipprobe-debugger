@@ -5,7 +5,7 @@ import com.probers.debug.dap.DapStoppedEvent
 import com.probers.debug.i18n.ChipProbeBundle.message
 import java.util.concurrent.CompletableFuture
 
-internal enum class SourceStep { OVER, INTO, INSTRUCTION, OUT }
+internal enum class SourceStep { OVER, INTO, FORCE_INTO, INSTRUCTION, OUT }
 
 internal data class StepOrigin(
     val visibleFrame: DapStackFrame? = null,
@@ -57,7 +57,7 @@ internal class SourceStepping(
         initialFrames: List<DapStackFrame> = emptyList()
     ) {
         val budget = if (step == SourceStep.OVER) MAX_OVER_REQUESTS else MAX_REQUESTS
-        val plan = Active(step, thread, filtering && step != SourceStep.INSTRUCTION, origin, budget)
+        val plan = Active(step, thread, filtering && step != SourceStep.INSTRUCTION && step != SourceStep.FORCE_INTO, origin, budget)
         active = plan
         lastCompletedStep = null
         val top = initialFrames.firstOrNull()
@@ -127,8 +127,7 @@ internal class SourceStepping(
         val expectedEscapeReturn = fromCalleeEscape && plan.awaitingCalleeEscape
         plan.awaitingCalleeEscape = false
         val stepLikeStop = event.reason.equals("step", true) || expectedEscapeReturn
-        val diagnostics = listOfNotNull(event.description, event.text, top?.name)
-        val exception = diagnostics.any { fault.containsMatchIn(it) }
+        val exception = isFault(event, top)
         if (!plan.filter || (event.threadId ?: plan.thread) != plan.thread ||
             !stepLikeStop || event.hitBreakpointIds.isNotEmpty() || userBreakpoint ||
             exception || top == null) {
@@ -266,6 +265,15 @@ internal class SourceStepping(
         const val MAX_INLINE_ESCAPES = 4
         private val fault = Regex("hard.?fault|memmanage|bus.?fault|usage.?fault|default.?handler|panic|exception",
             RegexOption.IGNORE_CASE)
+        private fun isFault(event: DapStoppedEvent, top: DapStackFrame?) =
+            event.reason.equals("exception", true) ||
+                listOfNotNull(event.description, event.text, top?.name).any(fault::containsMatchIn)
+
+        fun preferUserAtStop(skipLibraries: Boolean, completed: SourceStep?, event: DapStoppedEvent,
+                             top: DapStackFrame?, externalBreakpoint: Boolean): Boolean =
+            skipLibraries && completed != SourceStep.INTO && completed != SourceStep.FORCE_INTO &&
+                completed != SourceStep.INSTRUCTION && !isFault(event, top) && !externalBreakpoint
+
         private val stopPc = Regex("0x[0-9a-f]+", RegexOption.IGNORE_CASE)
     }
 }

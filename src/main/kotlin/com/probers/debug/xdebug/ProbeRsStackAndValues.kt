@@ -5,6 +5,9 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.ui.ColoredTextContainer
 import com.intellij.ui.SimpleTextAttributes
+import com.intellij.xdebugger.settings.XDebuggerSettingsManager
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import com.intellij.xdebugger.XExpression
 import com.intellij.xdebugger.XSourcePosition
 import com.intellij.xdebugger.evaluation.XDebuggerEvaluator
@@ -53,63 +56,76 @@ class ProbeRsSuspendContext(
 class ProbeRsExecutionStack(
     private val dapClient: ProbeRsDapClient,
     private val thread: DapThread,
-    private val initialTrace: DapStackTraceResult? = null,
+    initialTrace: DapStackTraceResult? = null,
     private val resolver: RustSourceResolver = RustSourceResolver(""),
-    private val preferUserOverInlineExternal: Boolean = true
+    private val preferUserOverInlineExternal: Boolean = true,
+    private val showLibraryFrames: () -> Boolean = {
+        ApplicationManager.getApplication() == null ||
+            XDebuggerSettingsManager.getInstance()?.dataViewSettings?.isShowLibraryStackFrames != false
+    },
+    private val loadPage: (Int, Int) -> CompletableFuture<DapStackTraceResult> = { start, count ->
+        dapClient.stackTracePage(thread.id, start, count)
+    }
 ) : XExecutionStack("MCU ${thread.name}", AllIcons.Debugger.ThreadSuspended) {
-
     val threadId: Int get() = thread.id
-    private val pageSize = 64
-    // Preserve adapter order in the stack listing, even when the navigation frame differs.
-    private var navigationFrame: ProbeRsStackFrame? = null
-    private val firstPage = initialTrace?.stackFrames?.let { frames ->
-        val sources = frames.map(resolver::source)
-        val positions = frames.mapIndexed { i, frame -> sources[i]?.let { resolver.position(frame, it) } }
-        val preferred = RustStackPolicy.preferredFrame(
-            frames,
-            sources.mapIndexed { i, source -> source.takeIf { positions[i] != null } },
-            preferUserOverInlineExternal = preferUserOverInlineExternal
-        )
-        val mapped = frames.mapIndexed { i, frame -> ProbeRsStackFrame(dapClient, thread.id, frame, positions[i]) }
-        navigationFrame = mapped.getOrNull(preferred)
-        mapped
+
+    private data class Page(val displayed: List<ProbeRsStackFrame>, val nextOffset: Int?)
+    private val pages = ConcurrentHashMap<Int, CompletableFuture<Page>>()
+    private val totalFrames = initialTrace?.totalFrames?.takeIf { it > 0 }
+
+    init {
+        if (initialTrace != null) {
+            pages[0] = CompletableFuture.completedFuture(mapPage(initialTrace, 0, 50))
+        }
     }
 
-    override fun getTopFrame(): XStackFrame? = navigationFrame
+    private fun mapPage(trace: DapStackTraceResult, offset: Int, requested: Int): Page {
+        val frames = trace.stackFrames
+        val sources = frames.map(resolver::source)
+        val mapped = frames.mapIndexed { i, frame ->
+            val source = sources[i]
+            ProbeRsStackFrame(dapClient, thread.id, frame, source?.let { resolver.position(frame, it) }, source?.user == true)
+        }.toMutableList()
+        if (offset == 0) {
+            val navigable = sources.mapIndexed { i, source -> source.takeIf { mapped[i].sourcePosition != null } }
+            val preferred = RustStackPolicy.preferredFrame(frames, navigable, preferUserOverInlineExternal)
+            if (preferred > 0) mapped.add(0, mapped.removeAt(preferred))
+        }
+        val next = offset + frames.size
+        val total = trace.totalFrames?.takeIf { it > 0 } ?: totalFrames
+        val more = frames.isNotEmpty() && (total?.let { next < it } ?: (frames.size == requested))
+        return Page(mapped, next.takeIf { more })
+    }
+
+    override fun getTopFrame(): XStackFrame? =
+        pages[0]?.takeUnless { it.isCompletedExceptionally }?.getNow(null)?.displayed?.firstOrNull()
 
     override fun computeStackFrames(firstFrameIndex: Int, container: XStackFrameContainer) {
-        if (firstPage != null && (firstFrameIndex == 0 || firstFrameIndex < firstPage.size)) {
-            container.addStackFrames(firstPage.drop(firstFrameIndex), isLastPage(0, firstPage.size, initialTrace?.totalFrames, 50))
-            return
-        }
-        val remaining = initialTrace?.totalFrames?.minus(firstFrameIndex)
-        if (remaining != null && remaining <= 0) {
-            container.addStackFrames(emptyList(), true)
-            return
-        }
-        val count = remaining?.coerceAtMost(pageSize) ?: pageSize
-        dapClient.stackTracePage(thread.id, startFrame = firstFrameIndex, levels = count)
-            .whenCompleteAsync { res, err ->
-                if (err != null || res == null) {
-                    container.errorOccurred(err?.message ?: message("stack.read.failed"))
-                } else {
-                    val isLast = isLastPage(firstFrameIndex, res.stackFrames.size, res.totalFrames, pageSize)
-                    val mapped = res.stackFrames.map { frame ->
-                        val position = resolver.source(frame)?.let { resolver.position(frame, it) }
-                        ProbeRsStackFrame(dapClient, thread.id, frame, position)
-                    }
-                    container.addStackFrames(mapped, isLast)
-                }
+        val includeLibraries = showLibraryFrames()
+        fun deliver(offset: Int, skip: Int) {
+            if (container.isObsolete) return
+            val pageFuture = pages.computeIfAbsent(offset) {
+                val count = totalFrames?.minus(offset)?.coerceIn(1, 64) ?: 64
+                loadPage(offset, count).thenApplyAsync { mapPage(it, offset, count) }
             }
-    }
-
-    private fun isLastPage(startIndex: Int, fetchedCount: Int, totalFrames: Int?, requestedPageSize: Int): Boolean {
-        if (fetchedCount == 0) return true
-        return if (totalFrames != null && totalFrames > 0) {
-            startIndex + fetchedCount >= totalFrames
-        } else {
-            fetchedCount < requestedPageSize
+            pageFuture.whenComplete { page, error ->
+                if (container.isObsolete) return@whenComplete
+                if (error != null) {
+                    pages.remove(offset, pageFuture)
+                    container.errorOccurred(error.message ?: message("stack.read.failed"))
+                    return@whenComplete
+                }
+                val visible = page.displayed.filterIndexed { i, frame ->
+                    includeLibraries || (offset == 0 && i == 0) || frame.isUser
+                }
+                val batch = visible.drop(skip)
+                if (batch.isNotEmpty() || page.nextOffset == null) {
+                    container.addStackFrames(batch, page.nextOffset == null)
+                }
+                page.nextOffset?.let { deliver(it, (skip - visible.size).coerceAtLeast(0)) }
+            }
         }
+        deliver(0, firstFrameIndex)
     }
 }
 
@@ -117,7 +133,8 @@ class ProbeRsStackFrame(
     private val dapClient: ProbeRsDapClient,
     val threadId: Int,
     val dapFrame: DapStackFrame,
-    private val resolvedPosition: XSourcePosition? = null
+    private val resolvedPosition: XSourcePosition? = null,
+    val isUser: Boolean = false
 ) : XStackFrame() {
 
     private val evaluator by lazy { ProbeRsDebuggerEvaluator(dapClient, dapFrame.id) }
@@ -129,7 +146,7 @@ class ProbeRsStackFrame(
     override fun getEqualityObject(): Any = "${threadId}:${dapFrame.id}:${dapFrame.name}"
 
     override fun customizePresentation(component: ColoredTextContainer) {
-        val fnAttrs = if (resolvedPosition != null) {
+        val fnAttrs = if (isUser) {
             SimpleTextAttributes.REGULAR_ATTRIBUTES
         } else {
             SimpleTextAttributes.GRAYED_ATTRIBUTES

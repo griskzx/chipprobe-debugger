@@ -16,6 +16,29 @@ class SourceSteppingTest {
     private val step = DapStoppedEvent("step", threadId = 1)
 
     @Test
+    fun explicitEntryAndFaultStopsKeepTheMappedAdapterFrame() {
+        val sent = mutableListOf<SourceStep>()
+        val controller = SourceStepping({ kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            { _, error -> throw AssertionError(error) })
+        for (kind in listOf(SourceStep.FORCE_INTO, SourceStep.INSTRUCTION)) {
+            controller.start(kind, 1, true)
+            assertFalse(controller.isFiltering())
+            assertFalse(controller.stopped(step, stdlib, true, false))
+            assertEquals(kind, controller.consumeLastCompletedStep())
+        }
+        assertEquals(listOf(SourceStep.FORCE_INTO, SourceStep.INSTRUCTION), sent)
+        for (kind in listOf(SourceStep.INTO, SourceStep.FORCE_INTO, SourceStep.INSTRUCTION)) {
+            assertFalse(SourceStepping.preferUserAtStop(true, kind, step, stdlib, false))
+        }
+        assertFalse(SourceStepping.preferUserAtStop(false, SourceStep.OVER, step, stdlib, false))
+        assertFalse(SourceStepping.preferUserAtStop(true, null, step.copy(reason = "exception"), stdlib, false))
+        assertFalse(SourceStepping.preferUserAtStop(true, null, step.copy(text = "HardFault"), stdlib, false))
+        val breakpoint = step.copy(reason = "breakpoint")
+        assertFalse(SourceStepping.preferUserAtStop(true, null, breakpoint, stdlib, true))
+        assertTrue(SourceStepping.preferUserAtStop(true, null, breakpoint, stdlib, false))
+    }
+
+    @Test
     fun boundedFilteringAndProtectedStops() {
         val sent = mutableListOf<SourceStep>()
         val controller = SourceStepping({ kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
