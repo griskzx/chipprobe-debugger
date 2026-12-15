@@ -6,11 +6,13 @@ import com.intellij.openapi.util.Disposer
 import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.i18n.ChipProbeLanguage
 import com.probers.debug.i18n.ChipProbeLanguageSettings
+import com.probers.debug.run.ProbeRsSettingsEditor
 import java.awt.Component
 import java.awt.Container
-import javax.swing.JTextField
+import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JLabel
+import javax.swing.JTextField
 import javax.swing.SwingUtilities
 
 class ChipProbeSettingsLayoutTest : BasePlatformTestCase() {
@@ -55,6 +57,54 @@ class ChipProbeSettingsLayoutTest : BasePlatformTestCase() {
             assertEquals(ChipProbeLanguage.SIMPLIFIED_CHINESE, combo.selectedItem)
         } finally {
             settings.disposeUIResources()
+            languages.select(initial)
+        }
+    }
+
+    fun testRunConfigurationEditorFitsAndAlignsInBothLanguages() {
+        val languages = ApplicationManager.getApplication().getService(ChipProbeLanguageSettings::class.java)
+        val initial = languages.language
+        try {
+            val expectedByLang = listOf(
+                ChipProbeLanguage.ENGLISH to "Halt at reset vector",
+                ChipProbeLanguage.SIMPLIFIED_CHINESE to "复位后停在启动向量"
+            )
+            for ((lang, haltLabel) in expectedByLang) {
+                languages.select(lang)
+                val editor = ProbeRsSettingsEditor(project)
+                try {
+                    val panel = editor.component
+                    val dialogWidth = 760
+                    panel.setSize(dialogWidth, panel.preferredSize.height)
+                    descendants(panel).filterIsInstance<Container>().forEach { it.doLayout() }
+
+                    val checks = descendants(panel).filterIsInstance<JCheckBox>().toList()
+                    val haltCheck = checks.single { it.text == haltLabel }
+                    assertFalse("Reset-halt checkbox must have explanatory tooltip ($lang)", haltCheck.toolTipText.isNullOrBlank())
+
+                    val faultCheck = checks.single { it.text == message("cmd.reset.hardfault") }
+                    val rttCheck = checks.single { it.text == message("cmd.rtt.enable") }
+                    val flashCheck = checks.single { it.text == message("cmd.flash.enable") }
+                    val preverifyCheck = checks.single { it.text == message("cmd.flash.preverify") }
+
+                    val haltX = SwingUtilities.convertPoint(haltCheck, 0, 0, panel).x
+                    assertEquals("Catch hardfault aligns flush with halt checkbox ($lang)",
+                        haltX, SwingUtilities.convertPoint(faultCheck, 0, 0, panel).x)
+                    assertEquals("Flash checkbox aligns flush with reset checkbox ($lang)",
+                        haltX, SwingUtilities.convertPoint(flashCheck, 0, 0, panel).x)
+                    assertEquals("Preverify checkbox aligns flush with flash checkbox ($lang)",
+                        haltX, SwingUtilities.convertPoint(preverifyCheck, 0, 0, panel).x)
+                    assertEquals("RTT checkbox aligns flush with flash checkbox ($lang)",
+                        haltX, SwingUtilities.convertPoint(rttCheck, 0, 0, panel).x)
+
+                    val rightMostCheck = checks.maxOf { SwingUtilities.convertPoint(it, it.width, 0, panel).x }
+                    assertTrue("All checkboxes fit inside ${dialogWidth}px ($lang): rightMost=$rightMostCheck",
+                        rightMostCheck <= dialogWidth)
+                } finally {
+                    Disposer.dispose(editor)
+                }
+            }
+        } finally {
             languages.select(initial)
         }
     }

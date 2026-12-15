@@ -37,7 +37,8 @@ import com.probers.debug.i18n.ChipProbeLanguage
 import com.probers.debug.i18n.ChipProbeLanguageSettings
 import com.probers.debug.model.ProbeRsToolchainMode
 import java.awt.BorderLayout
-import java.awt.FlowLayout
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.io.File
 import javax.swing.JButton
 import javax.swing.JComponent
@@ -49,7 +50,7 @@ import javax.swing.table.DefaultTableModel
 class ChipProbeSettingsConfigurable(private val project: Project) : SearchableConfigurable {
 
     private val languageSettings get() = ApplicationManager.getApplication().getService(ChipProbeLanguageSettings::class.java)
-    private val skipLibraryFrames = javax.swing.JCheckBox(message("tier3.step.filter"))
+    private val skipLibraryFrames = JBCheckBox(message("tier3.step.filter"))
     private val languageCombo = ComboBox(ChipProbeLanguage.entries.toTypedArray()).apply {
         renderer = object : DefaultListCellRenderer() {
             override fun getListCellRendererComponent(list: JList<*>?, value: Any?, index: Int, selected: Boolean, focused: Boolean) =
@@ -159,9 +160,25 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
             }
         }
 
-        val toolchainActions = JPanel(FlowLayout(FlowLayout.LEADING, JBUI.scale(6), 0)).apply {
-            add(downloadManagedButton)
-            add(refreshToolchainButton)
+        val toolchainActions = JPanel(GridBagLayout()).apply {
+            border = JBUI.Borders.emptyTop(2)
+            add(downloadManagedButton, GridBagConstraints().apply {
+                gridx = 0
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+            })
+            add(refreshToolchainButton, GridBagConstraints().apply {
+                gridx = 1
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+                insets = JBUI.insetsLeft(6)
+            })
+            add(JPanel().apply { isOpaque = false }, GridBagConstraints().apply {
+                gridx = 2
+                gridy = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+            })
         }
 
         val helpLabel = JBTextArea(

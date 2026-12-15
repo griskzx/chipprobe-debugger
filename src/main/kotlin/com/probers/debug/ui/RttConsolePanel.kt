@@ -31,8 +31,9 @@ import com.probers.debug.model.DefmtLogLevel
 import com.probers.debug.model.ParsedLogLine
 import com.probers.debug.project.DefmtLogParser
 import java.awt.BorderLayout
-import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.io.File
@@ -138,15 +139,19 @@ private class SingleRttChannelView(
         actionToolbar.targetComponent = logList
         setToolbar(actionToolbar.component)
 
-        val filterHeader = JPanel(BorderLayout(8, 0)).apply {
+        val filterHeader = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
             border = JBUI.Borders.compound(
                 JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0),
-                JBUI.Borders.empty(3, 6)
+                JBUI.Borders.empty(3, 8)
             )
-            val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+            val left = JPanel(GridBagLayout()).apply {
                 border = JBUI.Borders.empty()
-                add(JBLabel(message("rtt.level")))
-                add(levelFilterCombo)
+                add(JBLabel(message("rtt.level")), GridBagConstraints().apply {
+                    gridx = 0; gridy = 0; anchor = GridBagConstraints.WEST
+                })
+                add(levelFilterCombo, GridBagConstraints().apply {
+                    gridx = 1; gridy = 0; anchor = GridBagConstraints.WEST; insets = JBUI.insetsLeft(6)
+                })
             }
             add(left, BorderLayout.WEST)
             add(searchField, BorderLayout.CENTER)

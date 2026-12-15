@@ -37,8 +37,9 @@ import com.probers.debug.model.SvdRegister
 import com.probers.debug.svd.SvdParser
 import java.awt.BorderLayout
 import java.awt.Component
-import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.swing.JButton
@@ -103,9 +104,12 @@ class PeripheralRegistersPanel(
 
         // Left pane: CPU Core Registers
         val corePanel = JPanel(BorderLayout()).apply {
-            val header = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
-                border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
-                add(JBLabel(message("periph.cpu")))
+            val header = JPanel(BorderLayout()).apply {
+                border = JBUI.Borders.compound(
+                    JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0),
+                    JBUI.Borders.empty(4, 8)
+                )
+                add(JBLabel(message("periph.cpu")), BorderLayout.WEST)
             }
             add(header, BorderLayout.NORTH)
             add(JBScrollPane(coreTable).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
@@ -299,17 +303,26 @@ class PeripheralRegistersPanel(
             add(filterField, BorderLayout.CENTER)
         }
 
-        val svdBottomBar = JPanel(BorderLayout(8, 0)).apply {
+        val svdBottomBar = JPanel(BorderLayout(0, JBUI.scale(4))).apply {
             border = JBUI.Borders.compound(
                 JBUI.Borders.customLine(JBColor.border(), 1, 0, 0, 0),
-                JBUI.Borders.empty(3, 8)
+                JBUI.Borders.empty(4, 8)
             )
-            val editControls = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+            val editControls = JPanel(GridBagLayout()).apply {
                 border = JBUI.Borders.empty()
-                add(selectedTargetLabel)
-                add(writeValueField)
+                add(selectedTargetLabel, GridBagConstraints().apply {
+                    gridx = 0; gridy = 0; anchor = GridBagConstraints.WEST
+                })
+                add(writeValueField, GridBagConstraints().apply {
+                    gridx = 1; gridy = 0; anchor = GridBagConstraints.WEST; insets = JBUI.insetsLeft(6)
+                })
                 add(JButton(message("periph.write")).apply {
                     addActionListener { writeSelectedRegisterOrField() }
+                }, GridBagConstraints().apply {
+                    gridx = 2; gridy = 0; anchor = GridBagConstraints.WEST; insets = JBUI.insetsLeft(6)
+                })
+                add(JPanel().apply { isOpaque = false }, GridBagConstraints().apply {
+                    gridx = 3; gridy = 0; weightx = 1.0; fill = GridBagConstraints.HORIZONTAL
                 })
             }
             add(editControls, BorderLayout.CENTER)

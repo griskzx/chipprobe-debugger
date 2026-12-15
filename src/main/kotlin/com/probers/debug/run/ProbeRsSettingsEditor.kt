@@ -52,7 +52,9 @@ import com.intellij.execution.configurations.GeneralCommandLine
 import java.nio.charset.StandardCharsets
 import java.awt.BorderLayout
 import java.awt.Component
-import java.awt.FlowLayout
+import java.awt.Dimension
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.io.File
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicBoolean
@@ -74,6 +76,38 @@ internal fun cargoBuildFields(command: ExpandableTextField, profile: JBLabel): J
         add(profile, BorderLayout.EAST)
     }
 
+internal fun horizontalInlineRow(vararg items: Pair<JComponent, Int>): JPanel =
+    JPanel(GridBagLayout()).apply {
+        border = JBUI.Borders.empty()
+        items.forEachIndexed { index, (component, gapBefore) ->
+            add(component, GridBagConstraints().apply {
+                gridx = index
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+                insets = JBUI.insets(0, if (index == 0) 0 else gapBefore, 0, 0)
+            })
+        }
+        add(JPanel().apply { isOpaque = false }, GridBagConstraints().apply {
+            gridx = items.size
+            gridy = 0
+            weightx = 1.0
+            fill = GridBagConstraints.HORIZONTAL
+        })
+    }
+
+internal fun rightAlignedActionStrip(vararg items: Pair<JComponent, Int>): JPanel =
+    JPanel(GridBagLayout()).apply {
+        border = JBUI.Borders.empty()
+        items.forEachIndexed { index, (component, gapBefore) ->
+            add(component, GridBagConstraints().apply {
+                gridx = index
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+                insets = JBUI.insets(0, if (index == 0) 0 else gapBefore, 0, 0)
+            })
+        }
+    }
+
 internal fun probeSelectionRow(
     probeCombo: JComponent,
     manualButton: JComponent,
@@ -81,18 +115,146 @@ internal fun probeSelectionRow(
     refreshButton: JComponent
 ): JPanel {
     val minHeight = probeCombo.minimumSize?.height ?: probeCombo.preferredSize?.height ?: JBUI.scale(28)
-    probeCombo.minimumSize = java.awt.Dimension(JBUI.scale(160), minHeight)
-    val actions = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
-        border = JBUI.Borders.empty()
-        add(manualButton)
-        add(defaultButton)
-        add(refreshButton)
-    }
+    probeCombo.minimumSize = Dimension(JBUI.scale(160), minHeight)
+    val actions = rightAlignedActionStrip(
+        manualButton to 0,
+        defaultButton to 4,
+        refreshButton to 4
+    )
     return JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
         border = JBUI.Borders.empty()
         add(probeCombo, BorderLayout.CENTER)
         add(actions, BorderLayout.EAST)
     }
+}
+
+internal fun chipSelectionRow(
+    chipCombo: JComponent,
+    searchButton: JComponent,
+    sniffButton: JComponent,
+    autoFillLink: JComponent,
+    errorLabel: JComponent
+): JPanel {
+    val minHeight = chipCombo.minimumSize?.height ?: chipCombo.preferredSize?.height ?: JBUI.scale(28)
+    chipCombo.minimumSize = Dimension(JBUI.scale(150), minHeight)
+    val actions = rightAlignedActionStrip(
+        searchButton to 0,
+        sniffButton to 6,
+        autoFillLink to 10
+    )
+    return JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+        border = JBUI.Borders.empty()
+        add(chipCombo, BorderLayout.CENTER)
+        add(actions, BorderLayout.EAST)
+        add(errorLabel, BorderLayout.SOUTH)
+    }
+}
+
+internal fun wireOptionsRow(
+    modeCombo: JComponent,
+    protocolLabel: JComponent,
+    protocolCombo: JComponent,
+    speedLabel: JComponent,
+    speedSpinner: JSpinner,
+    coreLabel: JComponent,
+    coreSpinner: JSpinner
+): JPanel {
+    (speedSpinner.editor as? JSpinner.DefaultEditor)?.textField?.columns = 6
+    (coreSpinner.editor as? JSpinner.DefaultEditor)?.textField?.columns = 2
+    return horizontalInlineRow(
+        modeCombo to 0,
+        protocolLabel to 12,
+        protocolCombo to 6,
+        speedLabel to 12,
+        speedSpinner to 6,
+        coreLabel to 12,
+        coreSpinner to 6
+    )
+}
+
+internal fun flashPrimaryRow(
+    flashCheck: JComponent,
+    eraseLabel: JComponent,
+    eraseModeCombo: JComponent
+): JPanel = horizontalInlineRow(
+    flashCheck to 0,
+    eraseLabel to 16,
+    eraseModeCombo to 6
+)
+
+internal fun flashSecondaryRow(
+    preverifyCheck: JComponent,
+    verifyCheck: JComponent,
+    eraseDialogButton: JComponent
+): JPanel = horizontalInlineRow(
+    preverifyCheck to 0,
+    verifyCheck to 14,
+    eraseDialogButton to 14
+)
+
+internal fun resetAndExceptionRows(
+    haltAfterResetCheck: JComponent,
+    connectUnderResetCheck: JComponent,
+    catchHardfaultCheck: JComponent,
+    catchResetCheck: JComponent
+): Pair<JPanel, JPanel> {
+    val leftColumnWidth = maxOf(
+        haltAfterResetCheck.preferredSize.width,
+        catchHardfaultCheck.preferredSize.width
+    )
+    haltAfterResetCheck.preferredSize = Dimension(leftColumnWidth, haltAfterResetCheck.preferredSize.height)
+    haltAfterResetCheck.minimumSize = Dimension(leftColumnWidth, haltAfterResetCheck.minimumSize.height)
+    catchHardfaultCheck.preferredSize = Dimension(leftColumnWidth, catchHardfaultCheck.preferredSize.height)
+    catchHardfaultCheck.minimumSize = Dimension(leftColumnWidth, catchHardfaultCheck.minimumSize.height)
+    val row1 = horizontalInlineRow(
+        haltAfterResetCheck to 0,
+        connectUnderResetCheck to 24
+    )
+    val row2 = horizontalInlineRow(
+        catchHardfaultCheck to 0,
+        catchResetCheck to 24
+    )
+    return row1 to row2
+}
+
+internal fun rttOptionsRow(
+    rttEnableCheck: JComponent,
+    formatLabel: JComponent,
+    rttFormatCombo: JComponent,
+    rttTimestampCheck: JComponent
+): JPanel = horizontalInlineRow(
+    rttEnableCheck to 0,
+    formatLabel to 16,
+    rttFormatCombo to 6,
+    rttTimestampCheck to 16
+)
+
+internal fun probeToolchainRow(
+    sourceCombo: JComponent,
+    exeField: JComponent,
+    downloadButton: JComponent
+): JPanel {
+    val minHeight = exeField.minimumSize?.height ?: exeField.preferredSize?.height ?: JBUI.scale(28)
+    exeField.minimumSize = Dimension(JBUI.scale(150), minHeight)
+    return JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+        border = JBUI.Borders.empty()
+        add(sourceCombo, BorderLayout.WEST)
+        add(exeField, BorderLayout.CENTER)
+        add(downloadButton, BorderLayout.EAST)
+    }
+}
+
+internal fun formatCompactToolchainSummary(
+    versionText: String?,
+    resolvedPath: String,
+    readyFallback: String
+): String {
+    val compactVersion = versionText
+        ?.replace(Regex("""\s*\(git commit:[^)]*\)"""), "")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: readyFallback
+    return if (resolvedPath.isNotBlank()) "$compactVersion — $resolvedPath" else compactVersion
 }
 
 private fun <T> ComboBox<T>.formatItems(format: (T) -> String) {
@@ -116,6 +278,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private val chipLoadSeq = AtomicInteger(0)
 
     private val modeCombo = ComboBox(DebugSessionMode.entries.toTypedArray()).apply {
+        toolTipText = message("cmd.mode.tip")
         formatItems { message(if (it == DebugSessionMode.LAUNCH) "cmd.mode.launch" else "cmd.mode.attach") }
     }
 
@@ -347,7 +510,9 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         (textField as? JBTextField)?.emptyText?.text = message("cmd.svd.placeholder")
     }
 
-    private val connectUnderResetCheck = JBCheckBox(message("cmd.reset.connect"), false)
+    private val connectUnderResetCheck = JBCheckBox(message("cmd.reset.connect"), false).apply {
+        toolTipText = message("cmd.reset.connect.tip")
+    }
     private val flashCheck = JBCheckBox(message("cmd.flash.enable"), true).apply {
         toolTipText = message("tier2.flash.tip")
     }
@@ -359,9 +524,15 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         addActionListener { openStandaloneEraseDialogFromEditor() }
     }
 
-    private val haltAfterResetCheck = JBCheckBox(message("cmd.reset.halt"), false)
-    private val catchHardfaultCheck = JBCheckBox(message("cmd.reset.hardfault"), true)
-    private val catchResetCheck = JBCheckBox(message("cmd.reset.catch"), false)
+    private val haltAfterResetCheck = JBCheckBox(message("cmd.reset.halt"), false).apply {
+        toolTipText = message("cmd.reset.halt.tip")
+    }
+    private val catchHardfaultCheck = JBCheckBox(message("cmd.reset.hardfault"), true).apply {
+        toolTipText = message("cmd.reset.hardfault.tip")
+    }
+    private val catchResetCheck = JBCheckBox(message("cmd.reset.catch"), false).apply {
+        toolTipText = message("cmd.reset.catch.tip")
+    }
 
     private val rttEnableCheck = JBCheckBox(message("cmd.rtt.enable"), true)
     private val rttFormatCombo = ComboBox(RttDataFormat.entries.toTypedArray()).apply { formatItems { it.displayName } }
@@ -379,29 +550,17 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             toolTipText = message("cmd.autofill.tip")
         }
 
-        val chipActionsPanel = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
-            border = JBUI.Borders.empty()
-            add(chipSearchButton)
-            add(sniffMcuButton)
-            add(autoFillLink)
-        }
+        val chipRow = chipSelectionRow(chipCombo, chipSearchButton, sniffMcuButton, autoFillLink, chipErrorLabel)
 
-        val chipRow = JPanel(BorderLayout(6, 0)).apply {
-            add(chipCombo, BorderLayout.CENTER)
-            add(chipActionsPanel, BorderLayout.EAST)
-            add(chipErrorLabel, BorderLayout.SOUTH)
-        }
-
-        val wireRow = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
-            border = JBUI.Borders.empty()
-            add(modeCombo)
-            add(JBLabel(message("cmd.wire.protocol")))
-            add(protocolCombo)
-            add(JBLabel(message("cmd.wire.speed")))
-            add(speedSpinner)
-            add(JBLabel(message("cmd.wire.core")))
-            add(coreSpinner)
-        }
+        val wireRow = wireOptionsRow(
+            modeCombo = modeCombo,
+            protocolLabel = JBLabel(message("cmd.wire.protocol")),
+            protocolCombo = protocolCombo,
+            speedLabel = JBLabel(message("cmd.wire.speed")),
+            speedSpinner = speedSpinner,
+            coreLabel = JBLabel(message("cmd.wire.core")),
+            coreSpinner = coreSpinner
+        )
 
         val buildRow = cargoBuildFields(commandField, activeProfileBadge)
         commandValidator.withValidator {
@@ -440,31 +599,20 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             }
         })
 
-        val envRow = JPanel(BorderLayout(6, 0)).apply {
+        val envRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+            border = JBUI.Borders.empty()
             add(envComponent.component, BorderLayout.CENTER)
             add(globalEnvSettingsButton, BorderLayout.EAST)
         }
 
-        val flashRow = JPanel(BorderLayout(0, JBUI.scale(2))).apply {
-            add(JPanel(FlowLayout(FlowLayout.LEADING, 8, 0)).apply {
-                add(flashCheck)
-                add(JBLabel(message("cmd.flash.erase")))
-                add(flashEraseModeCombo)
-            }, BorderLayout.NORTH)
-            add(JPanel(FlowLayout(FlowLayout.LEADING, 8, 0)).apply {
-                add(preverifyCheck)
-                add(verifyCheck)
-                add(openEraseDialogButton)
-            }, BorderLayout.SOUTH)
-        }
-
-        val resetCatchRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
-            border = JBUI.Borders.empty()
-            add(haltAfterResetCheck)
-            add(catchHardfaultCheck)
-            add(catchResetCheck)
-            add(connectUnderResetCheck)
-        }
+        val flashRow1 = flashPrimaryRow(flashCheck, JBLabel(message("cmd.flash.erase")), flashEraseModeCombo)
+        val flashRow2 = flashSecondaryRow(preverifyCheck, verifyCheck, openEraseDialogButton)
+        val (resetRow1, resetRow2) = resetAndExceptionRows(
+            haltAfterResetCheck = haltAfterResetCheck,
+            connectUnderResetCheck = connectUnderResetCheck,
+            catchHardfaultCheck = catchHardfaultCheck,
+            catchResetCheck = catchResetCheck
+        )
 
         probeToolchainSourceCombo.addActionListener {
             updateProbeToolchainRowState()
@@ -473,36 +621,32 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         }
         flashCheck.addActionListener { updateFlashControls() }
         modeCombo.addActionListener { updateFlashControls() }
+        rttEnableCheck.addActionListener { updateRttControls() }
         updateFlashControls()
+        updateRttControls()
 
-        val probeToolchainRow = JPanel(BorderLayout(6, 0)).apply {
-            add(probeToolchainSourceCombo, BorderLayout.WEST)
-            add(probeExeField, BorderLayout.CENTER)
-            add(downloadProbeRsButton, BorderLayout.EAST)
-        }
+        val probeToolchainRow = probeToolchainRow(probeToolchainSourceCombo, probeExeField, downloadProbeRsButton)
 
-        val rttRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
-            border = JBUI.Borders.empty()
-            add(rttEnableCheck)
-            add(JBLabel(message("cmd.rtt.format")))
-            add(rttFormatCombo)
-            add(rttTimestampCheck)
-        }
+        val rttRow = rttOptionsRow(rttEnableCheck, JBLabel(message("cmd.rtt.format")), rttFormatCombo, rttTimestampCheck)
 
         val form = FormBuilder.createFormBuilder()
             .addComponent(TitledSeparator(message("cmd.target.section")))
             .addLabeledComponent(message("cmd.target.chip"), chipRow)
             .addLabeledComponent(message("cmd.target.probe"), probeRow)
             .addLabeledComponent(message("cmd.target.session"), wireRow)
+            .addVerticalGap(6)
             .addComponent(TitledSeparator(message("cmd.build.section")))
             .addLabeledComponent(message("cmd.build.directory"), workDirField)
             .addLabeledComponent(message("cargo.command.label"), buildRow)
             .addLabeledComponent(message("cmd.build.env"), envRow)
             .addLabeledComponent(message("cmd.build.elf"), elfPathField)
+            .addVerticalGap(6)
             .addComponent(TitledSeparator(message("cmd.flash.section")))
-            .addLabeledComponent(message("cmd.flash.options"), flashRow)
-            .addLabeledComponent(message("cmd.reset.options"), resetCatchRow)
-            .addLabeledComponent("RTT / defmt:", rttRow)
+            .addLabeledComponent(message("cmd.flash.options"), flashRow1)
+            .addLabeledComponent(JBLabel(), flashRow2, JBUI.scale(4), false)
+            .addLabeledComponent(message("cmd.reset.options"), resetRow1)
+            .addLabeledComponent(JBLabel(), resetRow2, JBUI.scale(4), false)
+            .addLabeledComponent(message("cmd.rtt.label"), rttRow)
             .addLabeledComponent(message("cmd.svd.label"), svdPathField)
             .addLabeledComponent(message("cmd.toolchain.label"), probeToolchainRow)
             .panel
@@ -596,6 +740,8 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         val innerField = probeExeField.textField as? JBTextField ?: return
         if (isCustom) {
             innerField.emptyText.text = message("cmd.toolchain.path")
+            probeExeField.toolTipText = probeExeField.text.trim().ifEmpty { null }
+            innerField.toolTipText = probeExeField.toolTipText
         } else {
             val token = currentProbeRsExecutable()
             val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
@@ -606,10 +752,19 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
                     if ((probeToolchainSourceCombo.selectedItem as? EditorToolchainSource) == EditorToolchainSource.CUSTOM_BINARY) {
                         return@runOnEdtModalSafe
                     }
-                    innerField.emptyText.text = if (status.exists) {
-                        "${status.versionText ?: message("cmd.toolchain.ready")} (${status.resolvedPath})"
+                    if (status.exists) {
+                        innerField.emptyText.text = formatCompactToolchainSummary(
+                            status.versionText,
+                            status.resolvedPath,
+                            message("cmd.toolchain.ready")
+                        )
+                        val fullTip = "${status.versionText ?: message("cmd.toolchain.ready")} (${status.resolvedPath})"
+                        probeExeField.toolTipText = fullTip
+                        innerField.toolTipText = fullTip
                     } else {
-                        message("cmd.toolchain.missing")
+                        innerField.emptyText.text = message("cmd.toolchain.missing")
+                        probeExeField.toolTipText = message("cmd.toolchain.missing")
+                        innerField.toolTipText = message("cmd.toolchain.missing")
                     }
                 }
             }, "chipprobe-editor-toolchain-status").apply { isDaemon = true; start() }
@@ -1033,10 +1188,17 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         rttEnableCheck.isSelected = s.rttEnabled
         rttFormatCombo.selectedItem = s.rttDataFormat
         rttTimestampCheck.isSelected = s.rttShowTimestamps
+        updateRttControls()
 
         refreshProbeListAsync(userInitiated = false)
         chipSearchButton.isEnabled = true
         loadChipCatalogAsync()
+    }
+
+    private fun updateRttControls() {
+        val enabled = rttEnableCheck.isSelected
+        rttFormatCombo.isEnabled = enabled
+        rttTimestampCheck.isEnabled = enabled
     }
 
     private fun updateFlashControls() {
@@ -1048,6 +1210,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         verifyCheck.isEnabled = reflash
         openEraseDialogButton.isEnabled = launch
         haltAfterResetCheck.isEnabled = reflash
+        catchResetCheck.isEnabled = reflash
         connectUnderResetCheck.isEnabled = reflash
     }
 

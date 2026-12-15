@@ -9,7 +9,8 @@ import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.run.CargoImportTarget
 import java.awt.BorderLayout
 import java.awt.Dimension
-import java.awt.FlowLayout
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import javax.swing.BoxLayout
 import javax.swing.JButton
 import javax.swing.JComponent
@@ -40,10 +41,24 @@ internal class CargoTargetImportDialog(project: Project, targets: List<CargoImpo
         add(JBScrollPane(list).apply {
             preferredSize = Dimension(JBUI.scale(440), JBUI.scale((choices.size * 26 + 20).coerceIn(100, 360)))
         }, BorderLayout.CENTER)
-        add(JPanel(FlowLayout(FlowLayout.LEADING)).apply {
-            for ((label, checked) in listOf("explorer.import.all" to true, "explorer.import.none" to false)) {
-                add(JButton(message(label)).apply { addActionListener { choices.values.forEach { it.isSelected = checked } } })
+        add(JPanel(GridBagLayout()).apply {
+            border = JBUI.Borders.emptyTop(6)
+            listOf("explorer.import.all" to true, "explorer.import.none" to false).forEachIndexed { index, (label, checked) ->
+                add(JButton(message(label)).apply {
+                    addActionListener { choices.values.forEach { it.isSelected = checked } }
+                }, GridBagConstraints().apply {
+                    gridx = index
+                    gridy = 0
+                    anchor = GridBagConstraints.WEST
+                    insets = JBUI.insetsLeft(if (index == 0) 0 else 6)
+                })
             }
+            add(JPanel().apply { isOpaque = false }, GridBagConstraints().apply {
+                gridx = 2
+                gridy = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+            })
         }, BorderLayout.SOUTH)
     }
 }

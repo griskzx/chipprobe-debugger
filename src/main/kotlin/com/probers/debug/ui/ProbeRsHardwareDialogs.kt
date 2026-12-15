@@ -36,7 +36,6 @@ import com.probers.debug.model.ProbeTargetSniffResult
 import com.probers.debug.model.WireProtocol
 import java.awt.BorderLayout
 import java.awt.Dimension
-import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
@@ -413,15 +412,31 @@ class ProbeRsEraseAndDumpDialog(
             .addComponent(connectUnderResetCheck)
             .panel
 
-        val rangeInputsRow = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
+        val rangeInputsRow = JPanel(GridBagLayout()).apply {
             border = JBUI.Borders.emptyLeft(20)
-            add(JBLabel(message("hw.start")))
-            add(customStartField)
-            add(JBLabel(message("hw.erase.length")))
-            add(customSizeField)
+            val startLabel = JBLabel(message("hw.start"))
+            val lenLabel = JBLabel(message("hw.erase.length"))
+            add(startLabel, GridBagConstraints().apply {
+                gridx = 0; gridy = 0; anchor = GridBagConstraints.WEST
+            })
+            add(customStartField, GridBagConstraints().apply {
+                gridx = 1; gridy = 0; anchor = GridBagConstraints.WEST
+                insets = JBUI.insetsLeft(6)
+            })
+            add(lenLabel, GridBagConstraints().apply {
+                gridx = 2; gridy = 0; anchor = GridBagConstraints.WEST
+                insets = JBUI.insetsLeft(14)
+            })
+            add(customSizeField, GridBagConstraints().apply {
+                gridx = 3; gridy = 0; anchor = GridBagConstraints.WEST
+                insets = JBUI.insetsLeft(6)
+            })
+            add(JPanel().apply { isOpaque = false }, GridBagConstraints().apply {
+                gridx = 4; gridy = 0; weightx = 1.0; fill = GridBagConstraints.HORIZONTAL
+            })
         }
-        val regionPresetRow = JPanel(BorderLayout(6, 0)).apply {
-            border = JBUI.Borders.empty(0, 20, 0, 0)
+        val regionPresetRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+            border = JBUI.Borders.emptyLeft(20)
             add(JBLabel(message("hw.region")), BorderLayout.WEST)
             add(nvmRegionCombo, BorderLayout.CENTER)
         }
@@ -454,7 +469,7 @@ class ProbeRsEraseAndDumpDialog(
 
         return JPanel(BorderLayout(0, 8)).apply {
             border = JBUI.Borders.empty(4)
-            preferredSize = Dimension(JBUI.scale(590), JBUI.scale(430))
+            preferredSize = Dimension(JBUI.scale(640), JBUI.scale(460))
             add(headerPanel, BorderLayout.NORTH)
             add(tabs, BorderLayout.CENTER)
         }
