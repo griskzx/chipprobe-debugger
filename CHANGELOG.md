@@ -2,6 +2,21 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.3.2] - 2026-12-15
+
+### Added
+
+- **Linker-Script Memory Layout & Formatted ELF Usage Table:** Parses `MEMORY` regions from project and Cargo build-script linker scripts (including `memory.x` and `flip-link` inverted RAM layouts), matches ELF section VMAs and LMAs to each region, and prints an aligned English memory usage table in the Build window and monospace ELF usage dialog.
+- **DWARF + ARM/Thumb Fast Inline Step Over:** Added a lightweight pure-Kotlin DWARF v2–v5 and ARM/Thumb-2 control-flow exit analyzer that jumps cleanly across heavily LTO-inlined HAL/library calls in a single **Step Over (F8)** via temporary hardware breakpoints, automatically excluding unreachable `DW_AT_noreturn` panic blocks and supporting `IT` blocks and bounded jump tables.
+- **Native Library Frame Filter & Virtual Inline Step Into:** Enabled RustRover's built-in **Hide Frames from Libraries** Frames-panel toggle (`isLibraryFrameFilterSupported()`) and added GDB/LLDB-style virtual inline **Step Into (F7)** so entering a function whose first post-prologue statement is inlined stops at the entered function first before stepping into the inlined callee on the next F7.
+
+### Fixed
+
+- **XDebugger GUI Frame Selection on Step Over:** Unified `ProbeRsExecutionStack.getTopFrame()` and `computeStackFrames(0..N)` onto the same displayed stack sequence so RustRover's Frames view no longer overrides Step Over navigation into inlined Cargo dependency files (`primask.rs`, `gpio.rs`, `usart/mod.rs`), while keeping displaced inline library frames grayed and individually selectable below row 0. Also fixes multi-page (>50 frames) stack streaming and skips intermediate DWARF `line = 0` instructions inside the same physical frame.
+- **Standard Stepping Semantics & Clicked-Frame Capture:** Separated **Force Step Into** (`Alt+Shift+F7`, statement-level without skip filters) from the dedicated toolbar/disassembly **Step Instruction** action, captured manually clicked Frames rows via `XDebugSessionListener.beforeSessionResume()`, classified Cargo registry/git crates and build-script `target/.../build/.../out/` files as external libraries, and suppressed noisy reset-assembly `Step error` adapter messages while auto-filtering.
+- **No-Flash Launch Entry Breakpoints:** Keeping **Session mode = Launch** with **Reflash firmware before Run/Debug** unchecked now sends `DAP launch` with `flashingEnabled = false` so the MCU resets cleanly from startup and hits `#[cortex_m_rt::entry]` / `main()` breakpoints without touching Flash, while **Attach (no flash)** remains non-resetting for live targets.
+- **Disassembly Auto-Focus & Multi-Language UI Alignment:** Automatically opens and highlights the current PC in the Disassembly view when halted without local source (with PC-register fallback and clarified **Halt at reset vector** wording), and aligned rows and checkbox grids across the Run Configuration editor, Settings page, and dialogs for both English and Simplified Chinese.
+
 ## [0.3.1] - 2026-12-11
 
 ### Added

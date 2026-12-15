@@ -17,6 +17,15 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.3.2</h3>
+        <ul>
+            <li><b>Linker-aware ELF memory table:</b> Parse <code>MEMORY</code> regions from project and build-script linker scripts (including <code>memory.x</code> and <code>flip-link</code> layouts) and render a clean aligned English flash/RAM table after builds.</li>
+            <li><b>Fast LTO-inline Step Over &amp; consistent GUI frame selection:</b> Jump across heavily LTO-inlined HAL/library calls in a single Step Over using lightweight DWARF v2–v5 + ARM/Thumb-2 exit analysis, keep the editor on user call-site lines in RustRover's Frames view, support the native <b>Hide Frames from Libraries</b> toggle, and skip intermediate DWARF line-0 bridges.</li>
+            <li><b>Standards-compliant Step Into, Force Step Into &amp; Instruction Step:</b> Land Step Into at newly entered functions before stepping virtually into inlined callees (GDB/LLDB semantics), separate statement-level <b>Force Step Into</b> from dedicated <b>Step Instruction</b>, and honor manually clicked stack frames via <code>beforeSessionResume</code>.</li>
+            <li><b>No-flash Launch reset debugging:</b> Unchecking reflash in <b>Launch</b> mode now resets and launches from entry (<code>flashingEnabled=false</code>) so startup breakpoints such as <code>#[cortex_m_rt::entry]</code> hit immediately without writing Flash; use <b>Attach (no flash)</b> to connect without resetting.</li>
+            <li><b>Disassembly auto-focus &amp; UI alignment:</b> Auto-focus and highlight the active PC in Disassembly on unmapped/reset-vector stops, and align English and Simplified Chinese layouts across configuration editors and dialogs.</li>
+        </ul>
+
         <h3>0.3.1</h3>
         <ul>
             <li><b>Multi-probe sync &amp; pre-launch protection:</b> Share a project default probe across presets, prompt with a probe picker when multiple probes are connected, render the probe name and grayed ID in the closed selector, check ELF-to-chip architecture and memory compatibility before flashing, and recover cleanly from DAP timeouts.</li>
