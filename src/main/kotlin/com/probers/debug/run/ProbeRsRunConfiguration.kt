@@ -445,12 +445,21 @@ class ProbeRsRunConfiguration(
 
     fun toLaunchSettings(builtExecutableOverride: String? = null): ProbeRsLaunchSettings {
         val effectiveEnv = resolveEffectiveEnvironment(forCargoBuild = programBinary.isBlank() || builtExecutableOverride != null)
+        val workDir = effectiveWorkingDirectory()
+        val effectiveTargetTriple = cargoTargetTriple.ifBlank {
+            runCatching {
+                CargoBuildSelection(workDir, FirmwareCargoCommand.arguments(cargoCommand))
+                    .expectedTargets(effectiveEnv)
+                    .singleOrNull()
+                    .orEmpty()
+            }.getOrDefault("")
+        }
         return ProbeRsLaunchSettings(
             mode = sessionMode,
             probeRsExecutable = probeRsExecutable.ifBlank { "probe-rs" },
-            workingDirectory = effectiveWorkingDirectory().path,
+            workingDirectory = workDir.path,
             buildBeforeLaunch = buildBeforeLaunch,
-            cargoTargetTriple = cargoTargetTriple,
+            cargoTargetTriple = effectiveTargetTriple,
             cargoBinaryName = cargoBinaryName,
             cargoReleaseBuild = cargoReleaseBuild,
             cargoProfile = effectiveCargoProfileName(),

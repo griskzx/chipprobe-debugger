@@ -120,6 +120,50 @@ class RustStackPolicyTest {
         assertEquals("Filter::update", RustStackPolicy.frameLabel("Filter::update"))
     }
 
+    @Test
+    fun classifiesCargoRegistryGitAndBuildScriptOutputsAsExternalLibraries() {
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("/home/user/.cargo/registry/src/index.crates.io-1949/cortex-m-0.7.10/src/register/primask.rs"))
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("""C:\Users\dev\.cargo\git\checkouts\embassy-123\src\lib.rs"""))
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/firmware/target/thumbv6m-none-eabi/release/build/embassy-stm32/abc/out/_generated.rs"))
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/firmware/target/thumbv6m-none-eabi/debug/build/embassy-stm32-abc123/out/_generated.rs"))
+        assertFalse(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/firmware/src/bin/app.rs"))
+        assertFalse(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/shared/src/modem.rs"))
+    }
+
+    @Test
+    fun prefersEnclosingUserFrameOverInlinedExternalCrateUnlessInspectingStepInto() {
+        val root = temporary.root
+        val appFile = temporary.newFolder("firmware", "src", "bin").resolve("app.rs").apply { writeText("fn main() {}") }
+        val regFile = temporary.newFolder(".cargo", "registry", "src", "idx", "cortex-m-0.7.10", "src")
+            .resolve("primask.rs").apply { writeText("pub fn read() {}") }
+        val inlinedDep = frame("primask::read #[inline]", regFile.path, "0x0800012e").copy(line = 48)
+        val userMain = frame("__cortex_m_rt_main", appFile.path, "0x0800012e").copy(line = 22)
+        val resolver = RustSourceResolver(root.resolve("firmware").path)
+        val resolved = listOf(inlinedDep, userMain).map(resolver::source)
+
+        assertFalse(requireNotNull(resolved[0]).user)
+        assertTrue(requireNotNull(resolved[1]).user)
+        assertEquals(1, RustStackPolicy.preferredFrame(listOf(inlinedDep, userMain), resolved, preferUserOverInlineExternal = true))
+        assertEquals(0, RustStackPolicy.preferredFrame(listOf(inlinedDep, userMain), resolved, preferUserOverInlineExternal = false))
+    }
+
+    @Test
+    fun stepOutFromInlinedUserFunctionDefersToNativeInlineStepOutInsteadOfPhysicalCaller() {
+        val root = temporary.root
+        val appFile = temporary.newFolder("src", "bin").resolve("app.rs").apply { writeText("fn main() {}") }
+        val helperFile = root.resolve("src/helper.rs").apply { writeText("fn helper() {}") }
+        val inlinedUser = frame("helper #[inline]", helperFile.path, "0x08000200").copy(line = 10)
+        val mainBody = frame("__cortex_m_rt_main", appFile.path, "0x08000200").copy(line = 25)
+        val trampoline = frame("main", appFile.path, "0x080007dc").copy(line = 18)
+
+        assertNull(StepOutPlan.start(0, listOf(inlinedUser, mainBody, trampoline), root.path))
+
+        val physicalCallee = frame("defmt::acquire", "/home/user/.cargo/registry/src/idx/defmt/src/lib.rs", "0x08001312").copy(line = 12)
+        val escapePlan = requireNotNull(StepOutPlan.forPhysicalCallee(0, listOf(physicalCallee, mainBody, trampoline)))
+        assertEquals(0x08000202L, escapePlan.thumbReturnAddress("thumbv6m-none-eabi"))
+        assertNull(StepOutPlan.forPhysicalCallee(0, listOf(inlinedUser, mainBody)))
+    }
+
     private fun frame(name: String, path: String, pc: String) =
         DapStackFrame(1, name, DapSource(path = path), line = 1, instructionPointerReference = pc)
 }

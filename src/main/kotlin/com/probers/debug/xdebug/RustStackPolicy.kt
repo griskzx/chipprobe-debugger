@@ -6,6 +6,7 @@ import java.io.File
 
 internal object RustStackPolicy {
     private val toolchainPath = Regex("""^(?:[A-Z]:)?/rustc/[^/]+/|(?:^|/)(?:rustc/[^/]+/library/|rustlib/src/rust/library/|intellij-rust/stdlib(?:-local-copy)?/[^/]+/)""", RegexOption.IGNORE_CASE)
+    private val dependencyOrGeneratedPath = Regex("""(?:^|/)(?:\.cargo/(?:registry/src|git/checkouts)/|target/(?:[^/]+/)*build/(?:[^/]+/){1,2}out/)""", RegexOption.IGNORE_CASE)
     private val numericMacros = Regex("""/core/src/num/[^/]+_macros\.rs$""", RegexOption.IGNORE_CASE)
     private val macroDefinition = Regex("""\bmacro_rules\s*!|\bmacro\s+\w+""")
     private val summaryTokens = Regex(""""(?:\\.|[^"\\])*"|(?:\\r\\n|\\n|\\t|\s)+""")
@@ -14,6 +15,10 @@ internal object RustStackPolicy {
     private val waitInstruction = Regex("\\basm!\\s*\\(\\s*\"wfe\"", RegexOption.IGNORE_CASE)
 
     fun isToolchain(path: String?) = path != null && toolchainPath.containsMatchIn(path.replace('\\', '/'))
+
+    fun isDependencyOrGenerated(path: String?) = path != null && dependencyOrGeneratedPath.containsMatchIn(path.replace('\\', '/'))
+
+    fun isExternalLibrary(path: String?) = isToolchain(path) || isDependencyOrGenerated(path)
 
     fun isInline(frame: DapStackFrame) = frame.name.endsWith(" #[inline]")
 
@@ -27,15 +32,26 @@ internal object RustStackPolicy {
         return runCatching { file.useLines { lines -> lines.any(macroDefinition::containsMatchIn) } }.getOrDefault(true)
     }
 
-    fun preferredFrame(frames: List<DapStackFrame>, root: String): Int {
+    fun preferredFrame(
+        frames: List<DapStackFrame>,
+        root: String,
+        preferUserOverInlineExternal: Boolean = true
+    ): Int {
         val resolver = RustSourceResolver(root)
-        return preferredFrame(frames, frames.map(resolver::source))
+        return preferredFrame(frames, frames.map(resolver::source), preferUserOverInlineExternal)
     }
 
-    fun preferredFrame(frames: List<DapStackFrame>, resolved: List<RustSourceResolver.Source?>): Int {
+    fun preferredFrame(
+        frames: List<DapStackFrame>,
+        resolved: List<RustSourceResolver.Source?>,
+        preferUserOverInlineExternal: Boolean = true
+    ): Int {
         val top = frames.firstOrNull() ?: return 0
         val source = resolved.firstOrNull()
-        if (source?.user == true || (source != null && !(isInline(top) && isToolchain(top.source?.path)))) return 0
+        if (source?.user == true) return 0
+        val hideInlineLibrary = isInline(top) &&
+            (isToolchain(top.source?.path) || (preferUserOverInlineExternal && source != null))
+        if (source != null && !hideInlineLibrary) return 0
         return resolved.indexOfFirst { it?.user == true }.coerceAtLeast(0)
     }
 
@@ -109,7 +125,7 @@ internal data class StepOutPlan(
         val top = frames.firstOrNull() ?: return null
         val physical = frames.filterNot(RustStackPolicy::isInline)
         if (countActivations(physical, origin, caller) != activationsAtThisCallSite) return null
-        val insideLibrary = RustStackPolicy.isToolchain(top.source?.path)
+        val insideLibrary = RustStackPolicy.isExternalLibrary(top.source?.path)
         if (!sameFunction(top, origin) && !(insideLibrary && (requestsSent > 1 || RustStackPolicy.isInline(top)))) return null
         return copy(requestsSent = requestsSent + 1)
     }
@@ -146,8 +162,31 @@ internal data class StepOutPlan(
                     parent.instructionPointerReference == caller.instructionPointerReference
             }
 
-        fun start(threadId: Int, frames: List<DapStackFrame>, root: String): StepOutPlan? {
-            val physical = frames.drop(RustStackPolicy.preferredFrame(frames, root)).filterNot(RustStackPolicy::isInline)
+        fun start(
+            threadId: Int,
+            frames: List<DapStackFrame>,
+            root: String,
+            resolver: RustSourceResolver = RustSourceResolver(root)
+        ): StepOutPlan? {
+            val sources = frames.map(resolver::source)
+            val preferred = RustStackPolicy.preferredFrame(frames, sources)
+            val selected = frames.getOrNull(preferred)
+            // When stepping out of an inlined user function, stay on native DWARF inline stepOut
+            // instead of skipping past its enclosing physical caller (which may even be noreturn).
+            if (selected != null && RustStackPolicy.isInline(selected) && sources.getOrNull(preferred)?.user == true) {
+                return null
+            }
+            val physical = frames.drop(preferred).filterNot(RustStackPolicy::isInline)
+            val from = physical.firstOrNull() ?: return null
+            val caller = physical.getOrNull(1)?.takeIf { it.instructionPointerReference != null } ?: return null
+            return StepOutPlan(threadId, from, caller, countActivations(physical, from, caller))
+        }
+
+        /** Targets the direct physical caller of frames[0] when escaping an accidentally entered non-inline callee. */
+        fun forPhysicalCallee(threadId: Int, frames: List<DapStackFrame>): StepOutPlan? {
+            val top = frames.firstOrNull() ?: return null
+            if (RustStackPolicy.isInline(top)) return null
+            val physical = frames.filterNot(RustStackPolicy::isInline)
             val from = physical.firstOrNull() ?: return null
             val caller = physical.getOrNull(1)?.takeIf { it.instructionPointerReference != null } ?: return null
             return StepOutPlan(threadId, from, caller, countActivations(physical, from, caller))

@@ -30,7 +30,8 @@ class ProbeRsSuspendContext(
     threads: List<DapThread>,
     activeThreadId: Int,
     internal val preloadedTopTrace: DapStackTraceResult? = null,
-    resolver: RustSourceResolver = RustSourceResolver("")
+    resolver: RustSourceResolver = RustSourceResolver(""),
+    preferUserOverInlineExternal: Boolean = true
 ) : XSuspendContext() {
 
     private val stacks: Array<ProbeRsExecutionStack>
@@ -40,7 +41,7 @@ class ProbeRsSuspendContext(
         val effectiveThreads = threads.ifEmpty { listOf(DapThread(activeThreadId, message("debug.core", activeThreadId))) }
         stacks = effectiveThreads.map { thread ->
             val preloaded = if (thread.id == activeThreadId) preloadedTopTrace else null
-            ProbeRsExecutionStack(dapClient, thread, preloaded, resolver)
+            ProbeRsExecutionStack(dapClient, thread, preloaded, resolver, preferUserOverInlineExternal)
         }.toTypedArray()
         activeStack = stacks.firstOrNull { it.threadId == activeThreadId } ?: stacks.firstOrNull()
     }
@@ -53,7 +54,8 @@ class ProbeRsExecutionStack(
     private val dapClient: ProbeRsDapClient,
     private val thread: DapThread,
     private val initialTrace: DapStackTraceResult? = null,
-    private val resolver: RustSourceResolver = RustSourceResolver("")
+    private val resolver: RustSourceResolver = RustSourceResolver(""),
+    private val preferUserOverInlineExternal: Boolean = true
 ) : XExecutionStack("MCU ${thread.name}", AllIcons.Debugger.ThreadSuspended) {
 
     val threadId: Int get() = thread.id
@@ -63,7 +65,11 @@ class ProbeRsExecutionStack(
     private val firstPage = initialTrace?.stackFrames?.let { frames ->
         val sources = frames.map(resolver::source)
         val positions = frames.mapIndexed { i, frame -> sources[i]?.let { resolver.position(frame, it) } }
-        val preferred = RustStackPolicy.preferredFrame(frames, sources.mapIndexed { i, source -> source.takeIf { positions[i] != null } })
+        val preferred = RustStackPolicy.preferredFrame(
+            frames,
+            sources.mapIndexed { i, source -> source.takeIf { positions[i] != null } },
+            preferUserOverInlineExternal = preferUserOverInlineExternal
+        )
         val mapped = frames.mapIndexed { i, frame -> ProbeRsStackFrame(dapClient, thread.id, frame, positions[i]) }
         navigationFrame = mapped.getOrNull(preferred)
         mapped

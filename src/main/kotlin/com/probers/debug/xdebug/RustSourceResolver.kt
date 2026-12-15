@@ -33,7 +33,9 @@ class RustSourceResolver(
             root.resolve(relative).normalize().takeIf { it.toPath().startsWith(root.toPath()) && it.isFile }
         } ?: resolveFile(normalized)
         return file?.takeUnless(RustStackPolicy::blocksSource)?.let {
-            Source(it, !RustStackPolicy.isToolchain(normalized) &&
+            val canonicalPath = it.invariantSeparatorsPath
+            val external = RustStackPolicy.isExternalLibrary(normalized) || RustStackPolicy.isExternalLibrary(canonicalPath)
+            Source(it, !external &&
                 (workspaceRoot?.let { root -> it.toPath().startsWith(root.toPath()) } == true ||
                     packages.any { pkg -> it.toPath().startsWith(pkg.absoluteFile.normalize().toPath()) }))
         }

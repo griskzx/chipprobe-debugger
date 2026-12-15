@@ -94,5 +94,93 @@ class SourceSteppingTest {
         assertTrue(summary.contains("wrapping_add"))
         assertTrue(summary.contains("0x0800C0DE [step]"))
         assertTrue(summary.contains("LedState::advance (crates/shared-core/src/lib.rs:27)"))
+
+        // Build-script generated files inside workspace target/ must not be classified as user source code.
+        val generated = workspace.resolve("target/thumbv6m-none-eabi/release/build/embassy-stm32/abc/out/_generated.rs")
+            .apply { parentFile.mkdirs(); writeText("// generated") }
+        val genFrame = DapStackFrame(3, "init_clocks #[inline]", DapSource(path = generated.path), 855)
+        assertFalse(requireNotNull(resolver.source(genFrame)).user)
+    }
+
+    @Test
+    fun stepOverSkipsInlinedDependencyCratesAndStopsAtNextUserLine() {
+        val sent = mutableListOf<SourceStep>()
+        val controller = SourceStepping({ kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            { _, error -> throw AssertionError(error) })
+        val appFile = temporary.newFolder("src", "bin").resolve("app.rs").apply { writeText("// app") }
+        val regFile = temporary.newFolder(".cargo", "registry", "src", "idx", "cortex-m-0.7.10", "src")
+            .resolve("primask.rs").apply { writeText("// reg") }
+        val genFile = temporary.root.resolve("target/thumbv6m-none-eabi/release/build/embassy-stm32/abc/out/_generated.rs")
+            .apply { parentFile.mkdirs(); writeText("// gen") }
+        val resolver = RustSourceResolver(temporary.root.path)
+
+        val mainLine21 = DapStackFrame(1, "__cortex_m_rt_main", DapSource(path = appFile.path), 21, instructionPointerReference = "0x08000126")
+        val mainLine22 = mainLine21.copy(id = 2, line = 22, instructionPointerReference = "0x0800012e")
+        val mainLine27 = mainLine21.copy(id = 3, line = 27, instructionPointerReference = "0x08000490")
+        val primask = DapStackFrame(10, "primask::read #[inline]", DapSource(path = regFile.path), 48, instructionPointerReference = "0x0800012e")
+        val generated = DapStackFrame(11, "rcc_init #[inline]", DapSource(path = genFile.path), 855, instructionPointerReference = "0x08000402")
+
+        // Step Over from app.rs:21 stops directly at app.rs:22 even though the top frame is an inlined crate.
+        controller.start(SourceStep.OVER, 1, true, StepOrigin(mainLine21, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 1))
+        val atLine22 = listOf(primask, mainLine22)
+        assertFalse(controller.stopped(step, atLine22, atLine22.map(resolver::source), userBreakpoint = false))
+
+        // Step Over from app.rs:22 skips subsequent inlined dependency / generated frames on line 22 until app.rs:27.
+        controller.start(SourceStep.OVER, 1, true, StepOrigin(mainLine22, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 1))
+        val stillLine22 = listOf(generated, mainLine22)
+        assertTrue(controller.stopped(step, stillLine22, stillLine22.map(resolver::source), userBreakpoint = false))
+        val atLine27 = listOf(primask.copy(instructionPointerReference = "0x08000490"), mainLine27)
+        assertFalse(controller.stopped(step, atLine27, atLine27.map(resolver::source), userBreakpoint = false))
+    }
+
+    @Test
+    fun stepOverEscapesNonInlineLibraryCalleeAndPreservesEntryTrampolineAndDependencyStepping() {
+        val sent = mutableListOf<SourceStep>()
+        val escapes = mutableListOf<List<DapStackFrame>>()
+        val limitHits = mutableListOf<Pair<SourceStep, Int>>()
+        val controller = SourceStepping(
+            send = { kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            onFailure = { _, error -> throw AssertionError(error) },
+            onEscapePhysicalCallee = { _, frames -> escapes.add(frames) },
+            onFilterLimitReached = { s, n -> limitHits.add(s to n) }
+        )
+        val appFile = temporary.newFolder("app_proj", "src", "bin").resolve("app.rs").apply { writeText("// app") }
+        val depFile = temporary.newFolder(".cargo", "registry", "src", "idx", "defmt-1.2.0", "src")
+            .resolve("export.rs").apply { writeText("// defmt") }
+        val resolver = RustSourceResolver(temporary.root.resolve("app_proj").path)
+
+        val trampoline = DapStackFrame(1, "main", DapSource(path = appFile.path), 18, instructionPointerReference = "0x080007d8")
+        val mainBody19 = DapStackFrame(2, "__cortex_m_rt_main", DapSource(path = appFile.path), 19, instructionPointerReference = "0x08000118")
+        val mainBody21 = mainBody19.copy(id = 3, line = 21, instructionPointerReference = "0x08000126")
+        val mainBody22 = mainBody19.copy(id = 4, line = 22, instructionPointerReference = "0x0800012e")
+        val defmtCallee = DapStackFrame(5, "defmt::export::acquire", DapSource(path = depFile.path), 40, instructionPointerReference = "0x08001312")
+
+        // 1. Stepping over #[cortex_m_rt::entry] trampoline into user __cortex_m_rt_main stops at line 19 immediately.
+        controller.start(SourceStep.OVER, 1, true, StepOrigin(trampoline, isUser = true, physicalFrameName = "main", physicalDepth = 1))
+        val enteredMain = listOf(mainBody19, trampoline)
+        assertFalse(controller.stopped(step, enteredMain, enteredMain.map(resolver::source), userBreakpoint = false))
+
+        // 2. Accidentally stepping into non-inline library callee triggers physical callee escape and completes cleanly on return.
+        controller.start(SourceStep.OVER, 1, true, StepOrigin(mainBody21, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 2))
+        val inDefmt = listOf(defmtCallee, mainBody21, trampoline)
+        assertTrue(controller.stopped(step, inDefmt, inDefmt.map(resolver::source), userBreakpoint = false))
+        assertEquals(1, escapes.size)
+        val returned = listOf(mainBody22, trampoline)
+        assertFalse(controller.stopped(step.copy(reason = "breakpoint"), returned, returned.map(resolver::source), userBreakpoint = false, fromCalleeEscape = true))
+
+        // 3. Starting Step Over explicitly inside a dependency crate stays inside that crate.
+        controller.start(SourceStep.OVER, 1, true, StepOrigin(defmtCallee, isUser = false, physicalFrameName = "defmt::export::acquire", physicalDepth = 3))
+        val nextDepLine = listOf(defmtCallee.copy(id = 6, line = 41), mainBody21, trampoline)
+        assertFalse(controller.stopped(step, nextDepLine, nextDepLine.map(resolver::source), userBreakpoint = false))
+
+        // 4. Hitting the Step Over filter limit reports the diagnostic callback cleanly.
+        controller.start(SourceStep.OVER, 1, true, StepOrigin(mainBody22, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 2))
+        val stuckInline = listOf(defmtCallee.copy(name = "init #[inline]"), mainBody22, trampoline)
+        val stuckSources = stuckInline.map(resolver::source)
+        repeat(SourceStepping.MAX_OVER_REQUESTS - 1) {
+            assertTrue(controller.stopped(step, stuckInline, stuckSources, userBreakpoint = false))
+        }
+        assertFalse(controller.stopped(step, stuckInline, stuckSources, userBreakpoint = false))
+        assertEquals(listOf(SourceStep.OVER to SourceStepping.MAX_OVER_REQUESTS), limitHits)
     }
 }

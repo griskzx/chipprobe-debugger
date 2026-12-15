@@ -7,20 +7,51 @@ import java.util.concurrent.CompletableFuture
 
 internal enum class SourceStep { OVER, INTO, INSTRUCTION, OUT }
 
+internal data class StepOrigin(
+    val visibleFrame: DapStackFrame? = null,
+    val isUser: Boolean = false,
+    val physicalFrameName: String? = null,
+    val physicalDepth: Int = 0
+)
+
 /** Owns only the follow-up requests of one source step. Incoming non-step stops always reach the IDE. */
 internal class SourceStepping(
     private val send: (SourceStep, Int) -> CompletableFuture<*>,
-    private val onFailure: (Int, Throwable) -> Unit
+    private val onFailure: (Int, Throwable) -> Unit,
+    private val onEscapePhysicalCallee: ((Int, List<DapStackFrame>) -> Unit)? = null,
+    private val onFilterLimitReached: ((SourceStep, Int) -> Unit)? = null
 ) {
-    private data class Active(val step: SourceStep, val thread: Int, val filter: Boolean,
-                              val origin: DapStackFrame?, var sent: Int = 0)
+    private data class Active(
+        val step: SourceStep,
+        val thread: Int,
+        val filter: Boolean,
+        val origin: StepOrigin,
+        val maxRequests: Int,
+        var sent: Int = 0,
+        var awaitingCalleeEscape: Boolean = false
+    )
     private var active: Active? = null
     private var lastStepNotice: Pair<Int, Long>? = null
+    private var lastCompletedStep: SourceStep? = null
 
     @Synchronized
     fun start(step: SourceStep, thread: Int, filtering: Boolean, origin: DapStackFrame? = null) {
-        val plan = Active(step, thread, filtering && step != SourceStep.INSTRUCTION, origin)
+        val isUser = origin?.source?.path?.let { !RustStackPolicy.isExternalLibrary(it) } == true
+        val stepOrigin = StepOrigin(
+            visibleFrame = origin,
+            isUser = isUser,
+            physicalFrameName = origin?.takeUnless(RustStackPolicy::isInline)?.name,
+            physicalDepth = if (origin != null && !RustStackPolicy.isInline(origin)) 1 else 0
+        )
+        start(step, thread, filtering, stepOrigin)
+    }
+
+    @Synchronized
+    fun start(step: SourceStep, thread: Int, filtering: Boolean, origin: StepOrigin) {
+        val budget = if (step == SourceStep.OVER) MAX_OVER_REQUESTS else MAX_REQUESTS
+        val plan = Active(step, thread, filtering && step != SourceStep.INSTRUCTION, origin, budget)
         active = plan
+        lastCompletedStep = null
         issue(plan, step)
     }
 
@@ -28,6 +59,14 @@ internal class SourceStepping(
     fun cancel() {
         active = null
         lastStepNotice = null
+        lastCompletedStep = null
+    }
+
+    @Synchronized
+    fun consumeLastCompletedStep(): SourceStep? {
+        val completed = lastCompletedStep
+        lastCompletedStep = null
+        return completed
     }
 
     /** probe-rs 0.32 can emit a "step" notice plus a polled breakpoint stop for the same PC. */
@@ -47,28 +86,112 @@ internal class SourceStepping(
 
     @Synchronized
     fun stopped(event: DapStoppedEvent, top: DapStackFrame?, mapped: Boolean, userBreakpoint: Boolean): Boolean {
+        val frames = listOfNotNull(top)
+        val sources = if (top == null) emptyList() else listOf(
+            if (mapped) {
+                val path = top.source?.path.orEmpty()
+                RustSourceResolver.Source(java.io.File(path), !RustStackPolicy.isExternalLibrary(path))
+            } else null
+        )
+        return stopped(event, frames, sources, userBreakpoint, fromCalleeEscape = false)
+    }
+
+    @Synchronized
+    fun stopped(
+        event: DapStoppedEvent,
+        frames: List<DapStackFrame>,
+        sources: List<RustSourceResolver.Source?>,
+        userBreakpoint: Boolean,
+        fromCalleeEscape: Boolean = false
+    ): Boolean {
         val plan = active ?: return false
-        val toolchain = RustStackPolicy.isToolchain(top?.source?.path)
-        val sameLine = plan.step == SourceStep.OVER && plan.origin != null && top != null &&
-            top.line > 0 && top.line == plan.origin.line && top.source?.path == plan.origin.source?.path &&
-            top.name == plan.origin.name
+        val top = frames.firstOrNull()
+        val expectedEscapeReturn = fromCalleeEscape && plan.awaitingCalleeEscape
+        plan.awaitingCalleeEscape = false
+        val stepLikeStop = event.reason.equals("step", true) || expectedEscapeReturn
         val diagnostics = listOfNotNull(event.description, event.text, top?.name)
         val exception = diagnostics.any { fault.containsMatchIn(it) }
         if (!plan.filter || (event.threadId ?: plan.thread) != plan.thread ||
-            !event.reason.equals("step", true) || event.hitBreakpointIds.isNotEmpty() || userBreakpoint ||
-            exception || top == null || (mapped && !toolchain && !sameLine) || plan.sent >= MAX_REQUESTS) {
+            !stepLikeStop || event.hitBreakpointIds.isNotEmpty() || userBreakpoint ||
+            exception || top == null) {
             // Preserve the notice until the reader sees the paired event, even if stack lookup won the race.
+            lastCompletedStep = plan.step
             active = null
             return false
         }
-        // Over an inline expansion, continue the original source step. Escape a physical
-        // wrapper when stepping into, so following the wrapper cannot descend further.
-        val next = when {
-            plan.step == SourceStep.OVER -> SourceStep.OVER
-            RustStackPolicy.isInline(top) -> SourceStep.OVER
-            else -> SourceStep.OUT
+
+        val topSource = sources.firstOrNull()
+        val topIsToolchain = RustStackPolicy.isToolchain(top.source?.path)
+        val topIsExternal = RustStackPolicy.isExternalLibrary(top.source?.path)
+        val preferUser = plan.step == SourceStep.OVER && plan.origin.isUser
+        val visibleIdx = RustStackPolicy.preferredFrame(frames, sources, preferUserOverInlineExternal = preferUser)
+        val visible = frames.getOrNull(visibleIdx)
+        val visibleSource = sources.getOrNull(visibleIdx)
+        val originFrame = plan.origin.visibleFrame
+        val sameVisibleLine = originFrame != null && visible != null &&
+            visible.line > 0 && visible.line == originFrame.line &&
+            visible.source?.path == originFrame.source?.path &&
+            visible.name == originFrame.name
+        val physicalFrames = frames.filterNot(RustStackPolicy::isInline)
+        val enteredPhysicalCallee = !RustStackPolicy.isInline(top) &&
+            plan.origin.physicalFrameName != null &&
+            plan.origin.physicalDepth > 0 &&
+            physicalFrames.size > plan.origin.physicalDepth &&
+            physicalFrames.drop(1).any { it.name == plan.origin.physicalFrameName }
+        val inlinedCalleeOfOrigin = originFrame != null && !RustStackPolicy.isInline(originFrame) &&
+            visible != null && RustStackPolicy.isInline(visible) &&
+            frames.drop(1).any { it.name == originFrame.name && it.line == originFrame.line }
+
+        val shouldStopHere = when (plan.step) {
+            SourceStep.OVER -> {
+                if (plan.origin.isUser) {
+                    if (enteredPhysicalCallee && topSource?.user != true) {
+                        false
+                    } else {
+                        visibleSource?.user == true && !sameVisibleLine && !inlinedCalleeOfOrigin
+                    }
+                } else {
+                    val originPath = originFrame?.source?.path
+                    if (originPath != null && !RustStackPolicy.isToolchain(originPath)) {
+                        // Started explicitly inside a mapped external crate: step cleanly within it.
+                        topSource != null && !topIsToolchain && !sameVisibleLine
+                    } else {
+                        (visibleSource?.user == true && !sameVisibleLine) ||
+                            (topSource != null && !topIsExternal && !sameVisibleLine)
+                    }
+                }
+            }
+            SourceStep.INTO -> topSource != null && !topIsToolchain
+            else -> true
         }
-        issue(plan, next)
+
+        if (shouldStopHere) {
+            lastCompletedStep = plan.step
+            active = null
+            return false
+        }
+        if (plan.sent >= plan.maxRequests) {
+            val limitedStep = plan.step
+            val limitedCount = plan.sent
+            lastCompletedStep = limitedStep
+            active = null
+            onFilterLimitReached?.invoke(limitedStep, limitedCount)
+            return false
+        }
+
+        // Escape an accidentally entered non-inline callee (physical frame) via safe return breakpoint
+        // when possible; over an inline expansion, continue with statement Step Over.
+        if (!RustStackPolicy.isInline(top) && (enteredPhysicalCallee || plan.step == SourceStep.INTO)) {
+            if (onEscapePhysicalCallee != null && StepOutPlan.forPhysicalCallee(plan.thread, frames) != null) {
+                plan.sent++
+                plan.awaitingCalleeEscape = true
+                onEscapePhysicalCallee.invoke(plan.thread, frames)
+                return true
+            }
+            issue(plan, SourceStep.OUT)
+            return true
+        }
+        issue(plan, SourceStep.OVER)
         return true
     }
 
@@ -86,6 +209,7 @@ internal class SourceStepping(
 
     companion object {
         const val MAX_REQUESTS = 8
+        const val MAX_OVER_REQUESTS = 32
         private val fault = Regex("hard.?fault|memmanage|bus.?fault|usage.?fault|default.?handler|panic|exception",
             RegexOption.IGNORE_CASE)
         private val stopPc = Regex("0x[0-9a-f]+", RegexOption.IGNORE_CASE)

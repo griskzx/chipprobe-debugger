@@ -98,22 +98,6 @@ class ProbeRsDebugProcess(
         rustc.stdout.trim().takeIf { rustc.isSuccess && it.isNotBlank() }
             ?.let { File(it, "lib/rustlib/src/rust/library") }?.takeIf(File::isDirectory)
     })
-    private val sourceStepping = SourceStepping({ step, tid ->
-        when (step) {
-            SourceStep.OVER -> dapClient.next(tid)
-            SourceStep.INTO -> dapClient.stepIn(tid)
-            SourceStep.INSTRUCTION -> dapClient.stepIn(tid, instructionGranularity = true)
-            SourceStep.OUT -> dapClient.stepOut(tid)
-        }
-    }, { tid, error ->
-        if (!stoppedFlag.get()) {
-            val diagnostic = message("tier3.step.failed", error.message.orEmpty())
-            session.consoleView?.print(diagnostic + "\n", ConsoleViewContentType.ERROR_OUTPUT)
-                ?: printConsole(diagnostic + "\n", ProcessOutputTypes.STDERR)
-            if (error is java.util.concurrent.TimeoutException) stopSession()
-            else onStopped(DapStoppedEvent("pause", threadId = tid))
-        }
-    })
     private val lastStoppedTrace = AtomicReference<ProbeRsSuspendContext?>()
     private val targetRevision = AtomicLong()
     private val verifiedLines = ConcurrentHashMap<String, Set<Int>>()
@@ -124,12 +108,33 @@ class ProbeRsDebugProcess(
         restoreUnknownSourceBreakpoints = {
             verifiedAddresses.filterValues { null in it }.keys.forEach { syncFileBreakpoints(it) }
         },
-        onFailure = { tid, error ->
-            if (!stoppedFlag.get()) {
-                printConsole(message("debug.stepout.failed", error.cause?.message ?: error.message), ProcessOutputTypes.STDERR)
-                onStopped(DapStoppedEvent("pause", description = message("debug.stepout.request"), threadId = tid))
-            }
-        })
+        onFailure = ::handlePhysicalStepOutFailure,
+        resolver = resolver)
+    private val sourceStepping = SourceStepping({ step, tid ->
+        when (step) {
+            SourceStep.OVER -> dapClient.next(tid)
+            SourceStep.INTO -> dapClient.stepIn(tid)
+            SourceStep.INSTRUCTION -> dapClient.stepIn(tid, instructionGranularity = true)
+            SourceStep.OUT -> dapClient.stepOut(tid)
+        }
+    }, { tid, error ->
+        if (!stoppedFlag.get()) {
+            physicalStepOut.cancel()
+            val diagnostic = message("tier3.step.failed", error.message.orEmpty())
+            session.consoleView?.print(diagnostic + "\n", ConsoleViewContentType.ERROR_OUTPUT)
+                ?: printConsole(diagnostic + "\n", ProcessOutputTypes.STDERR)
+            if (error is java.util.concurrent.TimeoutException) stopSession()
+            else onStopped(DapStoppedEvent("pause", threadId = tid))
+        }
+    }, onEscapePhysicalCallee = { tid, frames ->
+        physicalStepOut.startCalleeEscape(tid, frames)
+    }, onFilterLimitReached = { step, count ->
+        if (step == SourceStep.OVER && !stoppedFlag.get()) {
+            val hint = message("tier3.step.limit", count)
+            session.consoleView?.print(hint + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
+                ?: printConsole(hint + "\n", ProcessOutputTypes.SYSTEM)
+        }
+    })
     @Volatile
     private var reportedExitCode: Int = 0
     private val startupConfigured = java.util.concurrent.CompletableFuture<Unit>()
@@ -314,16 +319,49 @@ class ProbeRsDebugProcess(
         }
     }
 
+    private fun handlePhysicalStepOutFailure(tid: Int, error: Throwable) {
+        if (!stoppedFlag.get()) {
+            sourceStepping.cancel()
+            printConsole(message("debug.stepout.failed", error.cause?.message ?: error.message), ProcessOutputTypes.STDERR)
+            onStopped(DapStoppedEvent("pause", description = message("debug.stepout.request"), threadId = tid))
+        }
+    }
+
+    private fun captureStepOrigin(context: XSuspendContext?): StepOrigin {
+        val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
+        val visible = suspendCtx?.activeExecutionStack?.topFrame as? ProbeRsStackFrame
+        val frames = suspendCtx?.preloadedTopTrace?.stackFrames.orEmpty()
+        val physical = frames.filterNot(RustStackPolicy::isInline)
+        val visibleDap = visible?.dapFrame ?: frames.firstOrNull()
+        val isUser = visibleDap?.let { resolver.source(it)?.user } == true
+        return StepOrigin(
+            visibleFrame = visibleDap,
+            isUser = isUser,
+            physicalFrameName = physical.firstOrNull()?.name,
+            physicalDepth = physical.size
+        )
+    }
+
     override fun startStepOver(context: XSuspendContext?) {
         physicalStepOut.cancel()
-        val origin = (context ?: lastStoppedTrace.get())?.activeExecutionStack?.topFrame as? ProbeRsStackFrame
-        sourceStepping.start(SourceStep.OVER, activeThreadId.get(), ChipProbeSteppingSettings.get().skipLibraryFrames,
-            origin?.dapFrame)
+        val origin = captureStepOrigin(context)
+        sourceStepping.start(
+            SourceStep.OVER,
+            activeThreadId.get(),
+            ChipProbeSteppingSettings.get().skipLibraryFrames,
+            origin
+        )
     }
 
     override fun startStepInto(context: XSuspendContext?) {
         physicalStepOut.cancel()
-        sourceStepping.start(SourceStep.INTO, activeThreadId.get(), ChipProbeSteppingSettings.get().skipLibraryFrames)
+        val origin = captureStepOrigin(context)
+        sourceStepping.start(
+            SourceStep.INTO,
+            activeThreadId.get(),
+            ChipProbeSteppingSettings.get().skipLibraryFrames,
+            origin
+        )
     }
 
     override fun startForceStepInto(context: XSuspendContext?) {
@@ -347,7 +385,12 @@ class ProbeRsDebugProcess(
         syncFileBreakpoints(canonicalPath).whenComplete { results, err ->
             val tempVerified = err == null && results != null && results.any { it.verified && it.line == oneBasedLine }
             if (tempVerified || (err == null && results?.lastOrNull()?.verified == true)) {
-                dapClient.continueExecution(activeThreadId.get())
+                dapClient.continueExecution(activeThreadId.get()).exceptionally { contErr ->
+                    temporaryRunToCursorLocation = null
+                    syncFileBreakpoints(canonicalPath)
+                    printConsole(message("debug.continue.error", contErr.cause?.message ?: contErr.message), ProcessOutputTypes.STDERR)
+                    null
+                }
             } else {
                 temporaryRunToCursorLocation = null
                 syncFileBreakpoints(canonicalPath)
@@ -435,14 +478,37 @@ class ProbeRsDebugProcess(
             }
             val (threads, trace) = pair
             val actualTop = trace.stackFrames.firstOrNull()
-            if (physicalStepOut.stopped(event, trace.stackFrames)) return@whenCompleteAsync
+            val stepOutOutcome = physicalStepOut.handleStop(event, trace.stackFrames)
+            if (stepOutOutcome == PhysicalStepOut.StopOutcome.CONTINUED_INTERNALLY) return@whenCompleteAsync
+            val returnedFromCallee = stepOutOutcome == PhysicalStepOut.StopOutcome.RETURNED_TO_CALLER
             val sources = trace.stackFrames.map(resolver::source)
-            if (sourceStepping.stopped(event, actualTop, sources.firstOrNull() != null,
-                    actualTop?.let(::hasUserBreakpoint) == true)) return@whenCompleteAsync
-            val ctx = ProbeRsSuspendContext(dapClient, threads, tid, trace, resolver)
+            if (sourceStepping.stopped(
+                    event,
+                    trace.stackFrames,
+                    sources,
+                    actualTop?.let(::hasUserBreakpoint) == true,
+                    fromCalleeEscape = returnedFromCallee
+                )) return@whenCompleteAsync
+            val completedStep = sourceStepping.consumeLastCompletedStep()
+            val preferUserOverInlineExternal = ChipProbeSteppingSettings.get().skipLibraryFrames &&
+                completedStep != SourceStep.INTO && completedStep != SourceStep.INSTRUCTION
+            val ctx = ProbeRsSuspendContext(
+                dapClient,
+                threads,
+                tid,
+                trace,
+                resolver,
+                preferUserOverInlineExternal = preferUserOverInlineExternal
+            )
             val hasLocalSource = ctx.activeExecutionStack?.topFrame?.sourcePosition?.file?.isValid == true
             if (revision != targetRevision.get() || stoppedFlag.get()) return@whenCompleteAsync
-            publishStop(ctx, event, stopSummary(event, trace.stackFrames, sources, resolver), revision)
+            publishStop(
+                ctx,
+                event,
+                stopSummary(event, trace.stackFrames, sources, resolver),
+                revision,
+                navigateToSource = event.reason.equals("step", true) || returnedFromCallee
+            )
             if (actualTop != null && RustStackPolicy.atExecutorWait(actualTop)) {
                 val message = message("debug.await")
                 session.consoleView?.print(message, ConsoleViewContentType.SYSTEM_OUTPUT)
@@ -452,7 +518,13 @@ class ProbeRsDebugProcess(
         }
     }
 
-    private fun publishStop(ctx: ProbeRsSuspendContext, event: DapStoppedEvent, summary: String, revision: Long) {
+    private fun publishStop(
+        ctx: ProbeRsSuspendContext,
+        event: DapStoppedEvent,
+        summary: String,
+        revision: Long,
+        navigateToSource: Boolean = event.reason.equals("step", true)
+    ) {
         val position = ctx.activeExecutionStack?.topFrame?.sourcePosition
         val hasLocalSource = position != null && position.file.isValid
         ApplicationManager.getApplication().invokeLater {
@@ -462,7 +534,7 @@ class ProbeRsDebugProcess(
             session.positionReached(ctx)
             session.consoleView?.print(summary + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
                 ?: printConsole(summary + "\n", ProcessOutputTypes.SYSTEM)
-            if (position != null && position.file.isValid && event.reason.equals("step", true) &&
+            if (position != null && position.file.isValid && navigateToSource &&
                 XDebuggerManager.getInstance(project).currentSession === session) {
                 OpenFileDescriptor(project, position.file, position.line, 0).navigate(true)
             } else if (!hasLocalSource) {
