@@ -9,6 +9,7 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.util.Key
 import com.probers.debug.model.DebugSessionMode
+import com.probers.debug.project.LinkerScriptLayout
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.Icon
 
@@ -64,7 +65,7 @@ class ProbeRsCargoBuildBeforeRunTaskProvider : BeforeRunTaskProvider<ProbeRsCarg
         }
         val result = ProbeRsCargoBuildRunner.runCargoBuild(env.project, probeConfig, env)
         if (result.success && !result.executablePath.isNullOrBlank()) {
-            recordExecutable(env, result.executablePath)
+            recordExecutable(env, result.executablePath, result.linkerLayout)
         }
         return result.success
     }
@@ -75,8 +76,13 @@ class ProbeRsCargoBuildBeforeRunTaskProvider : BeforeRunTaskProvider<ProbeRsCarg
                                         attachOverride: Boolean, firmwarePreparation: Boolean): Boolean =
             !firmwarePreparation && (attachOverride || mode == DebugSessionMode.ATTACH || !flashingEnabled)
 
+        private data class RecordedBuildArtifact(
+            val executable: String,
+            val linkerLayout: LinkerScriptLayout? = null
+        )
+
         val FIRMWARE_PREPARATION = Key.create<Boolean>("ChipProbe.PrepareFirmware")
-        private val BUILD_RESULT = Key.create<AtomicReference<String?>>("ChipProbe.CargoBuildResult")
+        private val BUILD_RESULT = Key.create<AtomicReference<RecordedBuildArtifact?>>("ChipProbe.CargoBuildResult")
 
         // The IDE copies user data into a child ExecutionEnvironment for each Before Launch task.
         // Give one launch and its task environments the same holder, including concurrent launches of one config.
@@ -86,10 +92,17 @@ class ProbeRsCargoBuildBeforeRunTaskProvider : BeforeRunTaskProvider<ProbeRsCarg
         }
 
         fun builtExecutable(environment: ExecutionEnvironment): String? =
-            environment.getUserData(BUILD_RESULT)?.get() ?: environment.getUserData(BUILT_EXECUTABLE_PATH_KEY)
+            environment.getUserData(BUILD_RESULT)?.get()?.executable ?: environment.getUserData(BUILT_EXECUTABLE_PATH_KEY)
 
-        internal fun recordExecutable(environment: ExecutionEnvironment, executable: String) {
-            environment.getUserData(BUILD_RESULT)?.set(executable)
+        fun builtLinkerLayout(environment: ExecutionEnvironment): LinkerScriptLayout? =
+            environment.getUserData(BUILD_RESULT)?.get()?.linkerLayout
+
+        internal fun recordExecutable(
+            environment: ExecutionEnvironment,
+            executable: String,
+            linkerLayout: LinkerScriptLayout? = null
+        ) {
+            environment.getUserData(BUILD_RESULT)?.set(RecordedBuildArtifact(executable, linkerLayout))
             environment.putUserData(BUILT_EXECUTABLE_PATH_KEY, executable)
         }
 

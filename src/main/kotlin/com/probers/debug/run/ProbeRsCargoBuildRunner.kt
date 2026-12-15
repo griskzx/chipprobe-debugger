@@ -35,6 +35,7 @@ import com.probers.debug.console.TerminalTextFilter
 import com.probers.debug.model.ChipMemoryRegion
 import com.probers.debug.project.CargoEmbeddedDetector
 import com.probers.debug.project.ElfSizeAnalyzer
+import com.probers.debug.project.LinkerScriptLayout
 import java.io.File
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
@@ -61,10 +62,11 @@ internal class CargoOutputDecoder(
  */
 object ProbeRsCargoBuildRunner {
 
-    data class CargoBuildResult(
+    data class CargoBuildResult @JvmOverloads constructor(
         val success: Boolean,
         val executablePath: String? = null,
-        val cancelled: Boolean = false
+        val cancelled: Boolean = false,
+        val linkerLayout: LinkerScriptLayout? = null
     )
 
     data class CargoBuildRequest(
@@ -192,7 +194,11 @@ object ProbeRsCargoBuildRunner {
         val artifactTargetName: String? = null,
         val isBinArtifact: Boolean = false,
         val artifactManifestPath: String? = null,
-        val testArtifact: Boolean = false
+        val testArtifact: Boolean = false,
+        val artifactPackageId: String? = null,
+        val buildScriptPackageId: String? = null,
+        val buildScriptOutDir: String? = null,
+        val buildScriptLinkedPaths: List<String> = emptyList()
     )
 
     internal fun plainDiagnostic(message: String): String =
@@ -236,7 +242,20 @@ object ProbeRsCargoBuildRunner {
                     artifactTargetName = targetName,
                     isBinArtifact = "bin" in kinds,
                     artifactManifestPath = obj.get("manifest_path")?.takeIf { it.isJsonPrimitive }?.asString,
-                    testArtifact = obj.getAsJsonObject("profile")?.get("test")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
+                    testArtifact = obj.getAsJsonObject("profile")?.get("test")?.takeIf { it.isJsonPrimitive }?.asBoolean == true,
+                    artifactPackageId = obj.get("package_id")?.takeIf { it.isJsonPrimitive }?.asString
+                )
+            }
+            "build-script-executed" -> {
+                val pkgId = obj.get("package_id")?.takeIf { it.isJsonPrimitive }?.asString
+                val outDir = obj.get("out_dir")?.takeIf { it.isJsonPrimitive }?.asString
+                val linkedPaths = obj.get("linked_paths")?.takeIf { it.isJsonArray }?.asJsonArray
+                    ?.mapNotNull { runCatching { it.asString }.getOrNull() }
+                    .orEmpty()
+                ParsedCargoJsonEvent(
+                    buildScriptPackageId = pkgId,
+                    buildScriptOutDir = outDir,
+                    buildScriptLinkedPaths = linkedPaths
                 )
             }
             "compiler-message" -> {
@@ -302,20 +321,28 @@ object ProbeRsCargoBuildRunner {
             flashCapacityBytes = memInfo?.totalFlashBytes?.takeIf { it > 0 },
             ramCapacityBytes = memInfo?.totalRamBytes?.takeIf { it > 0 }
         )
-        return runCargoBuild(project, request, memInfo?.mappedRamRegions.orEmpty(), configuration.programBinary.isBlank())
+        return runCargoBuild(
+            project = project,
+            request = request,
+            ramRegions = memInfo?.mappedRamRegions.orEmpty(),
+            flashRegions = memInfo?.programFlashExtents.orEmpty(),
+            requireArtifact = configuration.programBinary.isBlank()
+        )
     }
 
     @JvmOverloads
     fun runCargoBuild(
         project: Project,
         request: CargoBuildRequest,
-        ramRegions: List<ChipMemoryRegion> = emptyList()
-    ): CargoBuildResult = runCargoBuild(project, request, ramRegions, requireArtifact = true)
+        ramRegions: List<ChipMemoryRegion> = emptyList(),
+        flashRegions: List<ChipMemoryRegion> = emptyList()
+    ): CargoBuildResult = runCargoBuild(project, request, ramRegions, flashRegions, requireArtifact = true)
 
     private fun runCargoBuild(
         project: Project,
         request: CargoBuildRequest,
         ramRegions: List<ChipMemoryRegion>,
+        flashRegions: List<ChipMemoryRegion>,
         requireArtifact: Boolean
     ): CargoBuildResult {
         if (project.isDisposed) return CargoBuildResult(false, cancelled = true)
@@ -537,9 +564,14 @@ object ProbeRsCargoBuildRunner {
                         .withTime(System.currentTimeMillis()).build())
                     return CargoBuildResult(false)
                 }
+                var matchedLayout: LinkerScriptLayout? = null
                 if (artifact != null) {
-                    ElfSizeAnalyzer.analyze(workDir.resolve(artifact), ramRegions)?.let { size ->
-                        val summary = size.formatSummary(request.flashCapacityBytes, request.ramCapacityBytes)
+                    val candidateLayouts = artifacts.candidateLinkerLayouts()
+                    ElfSizeAnalyzer.analyze(workDir.resolve(artifact), ramRegions, candidateLayouts)?.let { size ->
+                        if (size.linkerRegionUsage.isNotEmpty() && size.linkerSourceLabel != null) {
+                            matchedLayout = LinkerScriptLayout(size.linkerSourceLabel, size.linkerRegionUsage.keys.toList())
+                        }
+                        val summary = size.formatSummary(request.flashCapacityBytes, request.ramCapacityBytes, flashRegions)
                         emitOutput("\n$summary\n", ProcessOutputType.STDOUT)
                     }
                 }
@@ -549,7 +581,7 @@ object ProbeRsCargoBuildRunner {
                         .withTime(System.currentTimeMillis())
                         .build()
                 )
-                CargoBuildResult(true, artifact)
+                CargoBuildResult(true, artifact, linkerLayout = matchedLayout)
             } else {
                 buildViewManager.onEvent(
                     buildId,

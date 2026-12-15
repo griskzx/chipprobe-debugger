@@ -15,13 +15,19 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
+import com.intellij.util.ui.JBUI
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.cli.ProbeRsHardwareOps
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.model.ProbeInfo
 import com.probers.debug.model.ProbeRsLaunchSettings
 import com.probers.debug.project.ElfSizeAnalyzer
+import com.probers.debug.project.LinkerScriptLayout
+import com.probers.debug.project.LinkerScriptMemoryParser
 import com.probers.debug.run.ProbeRsBuildProfileExecutionTarget
 import com.probers.debug.run.ProbeRsCargoBuildBeforeRunTaskProvider
 import com.probers.debug.run.ProbeRsCargoBuildRunner
@@ -29,8 +35,13 @@ import com.probers.debug.run.ProbeRsCommandRun
 import com.probers.debug.run.ProbeRsProgramRunner
 import com.probers.debug.run.ProbeRsRunConfiguration
 import com.probers.debug.run.ProbeLaunchGuard
+import java.awt.BorderLayout
+import java.awt.Font
 import java.io.File
 import java.nio.charset.StandardCharsets
+import javax.swing.Action
+import javax.swing.JComponent
+import javax.swing.JPanel
 
 internal enum class ProbeRsExplorerAction { RUN, DEBUG, ATTACH, ATTACH_LOGS, BUILD, FLASH, SIZE, RESET, FLASH_MANAGER, SNIFF, INFO }
 
@@ -97,6 +108,7 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                         return@executeOnPooledThread
                     }
                     var built = ProbeRsCargoBuildBeforeRunTaskProvider.builtExecutable(env)
+                    var linkerLayout = ProbeRsCargoBuildBeforeRunTaskProvider.builtLinkerLayout(env)
                     // Two feature variants can share exactly the same Cargo output path.
                     // Without a build task or an explicit ELF, ask Cargo for this variant's artifact.
                     if (!hasTasks && snapshot.programBinary.isBlank()) {
@@ -106,11 +118,12 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                             return@executeOnPooledThread
                         }
                         built = result.executablePath
+                        linkerLayout = result.linkerLayout
                     }
                     val firmware = preparedFirmware(snapshot, built)
                     val selected = if (action == ProbeRsExplorerAction.FLASH)
                         firmware.copy(chip = snapshot.validatedChip(firmware.envVars)) else firmware
-                    useFirmware(action, snapshot.name, selected, built != null)
+                    useFirmware(action, snapshot.name, selected, built != null, linkerLayout)
                     done(true, false)
                 } catch (e: ProcessCanceledException) {
                     done(false, true)
@@ -123,7 +136,13 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
         }, env, { done(false, true) })
     }
 
-    private fun useFirmware(action: ProbeRsExplorerAction, name: String, firmware: ProbeRsLaunchSettings, built: Boolean) {
+    private fun useFirmware(
+        action: ProbeRsExplorerAction,
+        name: String,
+        firmware: ProbeRsLaunchSettings,
+        built: Boolean,
+        linkerLayout: LinkerScriptLayout?
+    ) {
         val elf = File(firmware.programBinary)
         when (action) {
             ProbeRsExplorerAction.FLASH -> {
@@ -134,7 +153,7 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                 val board = withProbeExecutable(guarded)
                 onUi { showCommand(message("explorer.flash.title", name, firmware.chip), board, args) }
             }
-            ProbeRsExplorerAction.SIZE -> showFirmwareSize(name, elf, firmware)
+            ProbeRsExplorerAction.SIZE -> showFirmwareSize(name, elf, firmware, linkerLayout)
             ProbeRsExplorerAction.BUILD -> if (!built) onUi {
                 notify(message("explorer.build.done", elf.path), NotificationType.INFORMATION)
             }
@@ -142,14 +161,57 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
         }
     }
 
-    private fun showFirmwareSize(name: String, elf: File, board: ProbeRsLaunchSettings) {
+    private fun showFirmwareSize(name: String, elf: File, board: ProbeRsLaunchSettings, builtLayout: LinkerScriptLayout?) {
+        val dir = directory(board)
         val info = ProbeRsHardwareOps.getChipMemoryInfo(board.chip, board.probeRsExecutable, board.envVars,
-            board.passParentEnvs, directory(board))
-        val summary = requireNotNull(ElfSizeAnalyzer.analyze(elf, info?.mappedRamRegions.orEmpty())) {
+            board.passParentEnvs, dir)
+        val candidateLayouts = buildList {
+            if (builtLayout != null) add(builtLayout)
+            addAll(
+                LinkerScriptMemoryParser.discoverCandidateLayouts(
+                    binaryName = board.cargoBinaryName.takeIf(String::isNotBlank),
+                    outDir = null,
+                    linkedPaths = emptyList(),
+                    packageDir = dir,
+                    workDir = dir
+                )
+            )
+        }
+        val summary = requireNotNull(ElfSizeAnalyzer.analyze(elf, info?.mappedRamRegions.orEmpty(), candidateLayouts)) {
             message("explorer.elf.invalid", elf.absolutePath)
         }
-        val usage = summary.formatSummary(info?.totalFlashBytes, info?.totalRamBytes)
-        onUi { Messages.showInfoMessage(project, "$name [${board.chip}]\n${elf.absolutePath}\n\n$usage", message("explorer.size")) }
+        val usage = summary.formatSummary(info?.totalFlashBytes, info?.totalRamBytes, info?.programFlashExtents.orEmpty())
+        onUi { showMonospaceSizeDialog(name, board.chip, elf.absolutePath, usage) }
+    }
+
+    private fun showMonospaceSizeDialog(name: String, chip: String, elfPath: String, usageTable: String) {
+        object : DialogWrapper(project, true) {
+            init {
+                title = message("explorer.size")
+                init()
+            }
+
+            override fun createActions(): Array<Action> = arrayOf(okAction)
+
+            override fun createCenterPanel(): JComponent {
+                val root = JPanel(BorderLayout(0, 8))
+                val header = JBLabel("<html><b>${name.escapeHtml()}</b> [${chip.escapeHtml()}]<br/>${elfPath.escapeHtml()}</html>")
+                val textArea = JBTextArea(usageTable).apply {
+                    isEditable = false
+                    font = Font(Font.MONOSPACED, Font.PLAIN, 13)
+                    border = JBUI.Borders.empty(8, 10)
+                    rows = (usageTable.lines().size + 1).coerceIn(6, 18)
+                    columns = (usageTable.lines().maxOfOrNull { it.length } ?: 66).coerceIn(62, 96)
+                    caretPosition = 0
+                }
+                root.add(header, BorderLayout.NORTH)
+                root.add(JBScrollPane(textArea), BorderLayout.CENTER)
+                return root
+            }
+
+            private fun String.escapeHtml(): String =
+                replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        }.show()
     }
 
     fun scanProbes(configuration: ProbeRsRunConfiguration?): List<ProbeInfo> {

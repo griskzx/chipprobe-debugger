@@ -380,4 +380,59 @@ class ProbeRsRunAndBuildTest {
             boot.defaultElfPath
         )
     }
+
+    @Test
+    fun collectsBuildScriptLinkerLayoutForCompiledFirmwarePackage() {
+        val projectDir = Files.createTempDirectory("chipprobe-build-script-layout-").toFile()
+        try {
+            File(projectDir, "Cargo.toml").writeText("[package]\nname = \"firmware\"\nversion = \"0.1.0\"\n")
+            val appLinkDir = File(projectDir, "link/app").apply { mkdirs() }
+            File(appLinkDir, "memory.x").writeText("MEMORY {\n  FLASH : ORIGIN = 0x08006800, LENGTH = 84K\n  RAM : ORIGIN = 0x20000000, LENGTH = 36K\n}\n")
+
+            val buildHashDir = File(projectDir, "target/thumbv6m-none-eabi/release/build/firmware/abc123").apply { mkdirs() }
+            val outDir = File(buildHashDir, "out").apply { mkdirs() }
+            val runDir = File(buildHashDir, "run").apply { mkdirs() }
+            File(outDir, "memory.x").writeText("MEMORY {\n  FLASH : ORIGIN = 0x08000000, LENGTH = 128K\n  RAM : ORIGIN = 0x20000000, LENGTH = 36K\n}\n")
+            File(runDir, "stdout").writeText(
+                "cargo::rustc-link-arg-bin=app=-L\n" +
+                    "cargo::rustc-link-arg-bin=app=${appLinkDir.absolutePath}\n" +
+                    "cargo::rustc-link-arg=-L\n" +
+                    "cargo::rustc-link-arg=${outDir.absolutePath}\n"
+            )
+
+            val elfPath = File(projectDir, "target/thumbv6m-none-eabi/release/app").apply {
+                parentFile.mkdirs()
+                writeBytes(ByteArray(52).apply {
+                    "\u007fELF".toByteArray().copyInto(this)
+                    this[4] = 1
+                    this[5] = 1
+                    this[18] = 40 // EM_ARM
+                })
+            }
+
+            val collector = CargoArtifactCollector(
+                projectDir,
+                listOf("--release", "--package", "firmware", "--bin", "app", "--target", "thumbv6m-none-eabi"),
+                emptyMap()
+            )
+            val pkgId = "path+file://${projectDir.invariantSeparatorsPath}#firmware@0.1.0"
+            val buildScriptEvt = ProbeRsCargoBuildRunner.parseCargoJsonLine(
+                """{"reason":"build-script-executed","package_id":"$pkgId","linked_paths":[],"out_dir":"${outDir.invariantSeparatorsPath}"}"""
+            )!!
+            val artifactEvt = ProbeRsCargoBuildRunner.parseCargoJsonLine(
+                """{"reason":"compiler-artifact","package_id":"$pkgId","manifest_path":"${File(projectDir, "Cargo.toml").invariantSeparatorsPath}","target":{"kind":["bin"],"name":"app"},"profile":{"test":false},"executable":"${elfPath.invariantSeparatorsPath}","fresh":true}"""
+            )!!
+            collector.accept(buildScriptEvt)
+            collector.accept(artifactEvt)
+
+            assertEquals(elfPath.absoluteFile.normalize(), collector.firmware())
+            val layouts = collector.candidateLinkerLayouts()
+            assertTrue(layouts.isNotEmpty())
+            assertEquals("link/app/memory.x", layouts[0].sourceLabel)
+            assertEquals(0x0800_6800L, layouts[0].regions[0].startAddress)
+            assertEquals(84L * 1024L, layouts[0].regions[0].sizeBytes)
+        } finally {
+            projectDir.deleteRecursively()
+        }
+    }
 }

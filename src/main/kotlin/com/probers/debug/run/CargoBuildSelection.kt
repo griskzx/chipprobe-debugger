@@ -1,6 +1,8 @@
 package com.probers.debug.run
 
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.project.LinkerScriptLayout
+import com.probers.debug.project.LinkerScriptMemoryParser
 import java.io.File
 import java.io.IOException
 import java.nio.file.Path
@@ -76,20 +78,54 @@ internal class CargoBuildSelection(private val workDir: File, private val args: 
 
 /** Only compiler-artifact events emitted by this cargo process can supply a launchable firmware. */
 internal class CargoArtifactCollector(private val workDir: File, args: List<String>, env: Map<String, String>) {
+    private data class BuildScriptRecord(val outDir: File?, val linkedPaths: List<String>)
+    private data class MatchedArtifact(
+        val manifestPath: String?,
+        val file: File,
+        val packageId: String?,
+        val targetName: String?
+    )
+
     private val selection = CargoBuildSelection(workDir, args)
     private val targets = selection.expectedTargets(env)
-    private val executables = linkedSetOf<Pair<String?, File>>()
+    private val executables = linkedMapOf<Pair<String?, File>, MatchedArtifact>()
+    private val buildScripts = linkedMapOf<String, BuildScriptRecord>()
 
     val ambiguous: Boolean get() = executables.size > 1
 
     fun accept(event: ProbeRsCargoBuildRunner.ParsedCargoJsonEvent) {
+        if (!event.buildScriptPackageId.isNullOrBlank()) {
+            val outDir = event.buildScriptOutDir?.takeIf(String::isNotBlank)?.let { workDir.resolve(it).absoluteFile.normalize() }
+            buildScripts[event.buildScriptPackageId] = BuildScriptRecord(outDir, event.buildScriptLinkedPaths)
+        }
         val executable = event.artifactExecutable ?: return
         if (selection.artifactMatches(event, targets)) {
-            executables.add(event.artifactManifestPath to workDir.resolve(executable).absoluteFile.normalize())
+            val resolved = workDir.resolve(executable).absoluteFile.normalize()
+            executables[event.artifactManifestPath to resolved] = MatchedArtifact(
+                manifestPath = event.artifactManifestPath,
+                file = resolved,
+                packageId = event.artifactPackageId,
+                targetName = event.artifactTargetName
+            )
         }
     }
 
-    fun firmware(): File? = executables.singleOrNull()?.second?.takeIf(::isFirmwareElf)
+    fun firmware(): File? = executables.values.singleOrNull()?.file?.takeIf(::isFirmwareElf)
+
+    fun candidateLinkerLayouts(): List<LinkerScriptLayout> {
+        val matched = executables.values.singleOrNull() ?: return emptyList()
+        val script = matched.packageId?.let(buildScripts::get)
+        val packageDir = matched.manifestPath?.takeIf(String::isNotBlank)?.let {
+            workDir.resolve(it).absoluteFile.normalize().parentFile
+        }
+        return LinkerScriptMemoryParser.discoverCandidateLayouts(
+            binaryName = matched.targetName,
+            outDir = script?.outDir,
+            linkedPaths = script?.linkedPaths.orEmpty(),
+            packageDir = packageDir,
+            workDir = workDir
+        )
+    }
 
     private fun isFirmwareElf(file: File): Boolean = try {
         file.inputStream().use { input ->
