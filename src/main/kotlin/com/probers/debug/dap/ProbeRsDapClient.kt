@@ -4,6 +4,7 @@ import com.probers.debug.i18n.ChipProbeBundle.message
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeRsLaunchSettings
 import com.probers.debug.model.RttDataFormat
@@ -46,7 +47,7 @@ class ProbeRsDapClient private constructor(
     companion object {
         // probe-rs 0.32 restarts the core for every DAP launch, even with flashing disabled.
         internal fun launchCommand(settings: ProbeRsLaunchSettings): String =
-            if (settings.reflashesOnStart) "launch" else "attach"
+            if (settings.mode == DebugSessionMode.LAUNCH) "launch" else "attach"
 
         fun spawnProcess(
             settings: ProbeRsLaunchSettings,
@@ -197,27 +198,30 @@ class ProbeRsDapClient private constructor(
             if (settings.speedKhz > 0) {
                 addProperty("speed", settings.speedKhz)
             }
-            addProperty("connectUnderReset", settings.reflashesOnStart && settings.connectUnderReset)
+            val isLaunch = settings.mode == DebugSessionMode.LAUNCH
+            addProperty("connectUnderReset", isLaunch && settings.connectUnderReset)
             if (settings.reflashesOnStart && settings.allowEraseAll) {
                 addProperty("allowEraseAll", true)
             }
             addProperty("consoleLogLevel", settings.consoleLogLevel)
 
-            if (settings.reflashesOnStart) {
+            if (isLaunch) {
                 add("flashingConfig", JsonObject().apply {
                     addProperty("flashingEnabled", settings.flashingEnabled)
                     addProperty("haltAfterReset", settings.haltAfterReset)
-                    if (settings.flashEraseMode == FlashEraseMode.FULL_CHIP_ERASE) {
-                        addProperty("fullChipErase", true)
-                    }
-                    if (settings.flashEraseMode == FlashEraseMode.RESTORE_UNWRITTEN) {
-                        addProperty("restoreUnwrittenBytes", true)
-                    }
-                    if (settings.preverifyBeforeFlashing) {
-                        addProperty("verifyBeforeFlashing", true)
-                    }
-                    if (settings.verifyAfterFlashing) {
-                        addProperty("verifyAfterFlashing", true)
+                    if (settings.flashingEnabled) {
+                        if (settings.flashEraseMode == FlashEraseMode.FULL_CHIP_ERASE) {
+                            addProperty("fullChipErase", true)
+                        }
+                        if (settings.flashEraseMode == FlashEraseMode.RESTORE_UNWRITTEN) {
+                            addProperty("restoreUnwrittenBytes", true)
+                        }
+                        if (settings.preverifyBeforeFlashing) {
+                            addProperty("verifyBeforeFlashing", true)
+                        }
+                        if (settings.verifyAfterFlashing) {
+                            addProperty("verifyAfterFlashing", true)
+                        }
                     }
                 })
             }
@@ -225,7 +229,7 @@ class ProbeRsDapClient private constructor(
             val coreObj = JsonObject().apply {
                 addProperty("coreIndex", settings.coreIndex)
                 addProperty("catchHardfault", settings.catchHardfault)
-                addProperty("catchReset", settings.reflashesOnStart && settings.catchReset)
+                addProperty("catchReset", isLaunch && settings.catchReset)
                 if (settings.programBinary.isNotBlank()) {
                     addProperty("programBinary", normalizeSourcePathForDap(settings.programBinary))
                 }

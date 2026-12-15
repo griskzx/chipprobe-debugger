@@ -1209,9 +1209,9 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         preverifyCheck.isEnabled = reflash
         verifyCheck.isEnabled = reflash
         openEraseDialogButton.isEnabled = launch
-        haltAfterResetCheck.isEnabled = reflash
-        catchResetCheck.isEnabled = reflash
-        connectUnderResetCheck.isEnabled = reflash
+        haltAfterResetCheck.isEnabled = launch
+        catchResetCheck.isEnabled = launch
+        connectUnderResetCheck.isEnabled = launch
     }
 
     override fun applyEditorTo(s: ProbeRsRunConfiguration) {
