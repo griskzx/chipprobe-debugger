@@ -1,7 +1,7 @@
 package com.probers.debug.project
 
-import com.probers.debug.model.ChipMemoryRegion
 import com.probers.debug.i18n.ChipProbeBundle.message
+import com.probers.debug.model.ChipMemoryRegion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -52,6 +52,94 @@ class ElfSizeAnalyzerTest {
         return bytes.array()
     }
 
+    /** Builds a realistic 32-bit embedded ELF with PT_LOAD segments (distinct LMA/VMA for .data) and flip-link symbols. */
+    private fun embeddedFlipLinkElf(flashOrigin: Int, ramOrigin: Int, ramLength: Int): ByteArray {
+        val ehdrSize = 52
+        val phdrSize = 32
+        val phCount = 3 // PT_LOAD #0: text+rodata in FLASH; #1: .data (VMA=RAM top, LMA=FLASH); #2: .bss (VMA=RAM top)
+        val phOffset = ehdrSize
+        val payloadOffset = phOffset + phCount * phdrSize // 52 + 96 = 148
+        val textSize = 1400
+        val dataSize = 24
+        val bssSize = 108
+
+        val dataLma = flashOrigin + textSize
+        val dataVma = ramOrigin + ramLength - dataSize - bssSize
+        val bssVma = dataVma + dataSize
+
+        val shCount = 7 // 0=NULL, 1=.text, 2=.data, 3=.bss, 4=.debug_info, 5=.symtab, 6=.strtab
+        val shdrSize = 40
+        val symSize = 16
+        val strings = "\u0000_stack_end\u0000_stack_start\u0000_ram_end\u0000__sdata\u0000__sbss\u0000"
+        val symCount = 6
+        val symOffset = payloadOffset + textSize + dataSize
+        val strOffset = symOffset + symCount * symSize
+        val shOffset = ((strOffset + strings.length + 3) / 4) * 4
+        val totalSize = shOffset + shCount * shdrSize
+
+        val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(0, 0x464c457f)
+        buf.put(4, 1) // 32-bit
+        buf.put(5, 1) // little-endian
+        buf.put(6, 1) // ELF version
+        buf.putInt(20, 1)
+        buf.putInt(28, phOffset)
+        buf.putInt(32, shOffset)
+        buf.putShort(40, ehdrSize.toShort())
+        buf.putShort(42, phdrSize.toShort())
+        buf.putShort(44, phCount.toShort())
+        buf.putShort(46, shdrSize.toShort())
+        buf.putShort(48, shCount.toShort())
+
+        fun phdr(idx: Int, off: Int, vaddr: Int, paddr: Int, fileSz: Int, memSz: Int) {
+            val p = phOffset + idx * phdrSize
+            buf.putInt(p + 0, 1) // PT_LOAD
+            buf.putInt(p + 4, off)
+            buf.putInt(p + 8, vaddr)
+            buf.putInt(p + 12, paddr)
+            buf.putInt(p + 16, fileSz)
+            buf.putInt(p + 20, memSz)
+        }
+        phdr(0, payloadOffset, flashOrigin, flashOrigin, textSize, textSize)
+        phdr(1, payloadOffset + textSize, dataVma, dataLma, dataSize, dataSize)
+        phdr(2, payloadOffset + textSize + dataSize, bssVma, bssVma, 0, bssSize)
+
+        fun shdr(idx: Int, type: Int, flags: Int, addr: Int, off: Int, size: Int, link: Int = 0, entsize: Int = 0) {
+            val p = shOffset + idx * shdrSize
+            buf.putInt(p + 4, type)
+            buf.putInt(p + 8, flags)
+            buf.putInt(p + 12, addr)
+            buf.putInt(p + 16, off)
+            buf.putInt(p + 20, size)
+            buf.putInt(p + 24, link)
+            buf.putInt(p + 36, entsize)
+        }
+        shdr(1, 1, 6, flashOrigin, payloadOffset, textSize) // .text (SHF_ALLOC | SHF_EXECINSTR)
+        shdr(2, 1, 3, dataVma, payloadOffset + textSize, dataSize) // .data (SHF_WRITE | SHF_ALLOC)
+        shdr(3, 8, 3, bssVma, payloadOffset + textSize + dataSize, bssSize) // .bss (SHT_NOBITS)
+        shdr(4, 1, 0, 0, payloadOffset, 16) // non-alloc debug section
+        shdr(5, 2, 0, 0, symOffset, symCount * symSize, link = 6, entsize = symSize)
+        shdr(6, 3, 0, 0, strOffset, strings.length)
+
+        buf.position(strOffset)
+        buf.put(strings.toByteArray(Charsets.US_ASCII))
+
+        fun sym(idx: Int, name: String, value: Int, shndx: Int) {
+            val p = symOffset + idx * symSize
+            buf.putInt(p + 0, strings.indexOf(name))
+            buf.putInt(p + 4, value)
+            buf.put(p + 12, 0x10) // STB_GLOBAL
+            buf.putShort(p + 14, shndx.toShort())
+        }
+        sym(1, "_stack_end", ramOrigin, 0xfff1)
+        sym(2, "_stack_start", dataVma, 0xfff1)
+        sym(3, "_ram_end", ramOrigin + ramLength, 0xfff1)
+        sym(4, "__sdata", dataVma, 2)
+        sym(5, "__sbss", bssVma, 3)
+
+        return buf.array()
+    }
+
     @Test
     fun computesSectionSizesForBothClassesAndExtendedSectionCounts() {
         val image = folder.newFile("app")
@@ -85,9 +173,11 @@ class ElfSizeAnalyzerTest {
             val regions = listOf(sram, ccm)
             val summary = ElfSizeAnalyzer.analyze(image, regions)!!
             assertEquals(mapOf(sram to 40L, ccm to 0L), summary.ramRegionUsage)
-            val message = summary.formatSummary(2097152, 262144)
-            assertTrue(message.contains("40 / 196608 B"))
-            assertTrue(message.contains(com.probers.debug.i18n.ChipProbeBundle.message("elf.total.ram", 262144, "256 KiB")))
+            val formatted = summary.formatSummary(2097152, 262144)
+            assertTrue(formatted.contains("0x20000000"))
+            assertTrue(formatted.contains("40 B"))
+            assertTrue(formatted.contains("196608 B (192 KiB)"))
+            assertTrue(formatted.contains("262144 B (256 KiB)"))
             address(1, 0x10000000) // code executing from CCM also occupies physical RAM
             image.writeBytes(bytes.array())
             assertEquals(mapOf(sram to 40L, ccm to 64L), ElfSizeAnalyzer.analyze(image, regions)!!.ramRegionUsage)
@@ -149,15 +239,66 @@ class ElfSizeAnalyzerTest {
                 assertEquals(physical[0].slice(base.toLong(), 0x20030000), summary.linkedRam)
                 assertEquals(40L, summary.linkedRamBytes)
                 val formatted = summary.formatSummary()
-                assertTrue(formatted.contains(message("elf.linked.ram").format(base) + "40 / $capacity B"))
-                assertTrue(formatted.contains(message("elf.total.ram", 262144, "256 KiB")))
+                assertTrue(formatted.contains("RAM (ELF)"))
+                assertTrue(formatted.contains(String.format("0x%08X", base)))
+                assertTrue(formatted.contains("$capacity B"))
+                assertTrue(formatted.contains("262144 B (256 KiB)"))
                 assertEquals(summary.linkedRam, ElfSizeAnalyzer.analyze(image)!!.linkedRam)
             }
             image.writeBytes(firmwareWithLinkerSymbols(is64, 0x20010000, withEnd = false))
             val partial = ElfSizeAnalyzer.analyze(image, physical)!!
             assertNull(partial.linkedRam)
-            assertTrue(partial.formatSummary().contains(message("elf.bank.ram").format(0x20000000)))
+            val partialFormatted = partial.formatSummary()
+            assertTrue(partialFormatted.contains("0x20000000"))
+            assertTrue(partialFormatted.contains("196608 B (192 KiB)"))
         }
+    }
+
+    @Test
+    fun validatesPartitionedLinkerScriptAndHandlesFlipLinkLmaAndSymbols() {
+        val image = folder.newFile("app-partitioned")
+        image.writeBytes(embeddedFlipLinkElf(flashOrigin = 0x0800_6800, ramOrigin = 0x2000_0000, ramLength = 36 * 1024))
+        val physicalRam = listOf(ChipMemoryRegion("RAM", 0x2000_0000, 0x2000_9000, 36864, "36 KiB"))
+
+        val staleBootLayout = LinkerScriptLayout(
+            "link/boot/memory.x",
+            listOf(
+                LinkerMemoryRegion("FLASH", "", 0x0800_0000, 26 * 1024),
+                LinkerMemoryRegion("RAM", "", 0x2000_0000, 36 * 1024)
+            )
+        )
+        val appLayout = LinkerScriptLayout(
+            "link/app/memory.x",
+            listOf(
+                LinkerMemoryRegion("FLASH", "", 0x0800_6800, 84 * 1024),
+                LinkerMemoryRegion("RAM", "", 0x2000_0000, 36 * 1024)
+            )
+        )
+
+        // Even if the boot layout appears first, ELF address validation rejects it and selects link/app/memory.x!
+        val summary = ElfSizeAnalyzer.analyze(image, physicalRam, listOf(staleBootLayout, appLayout))!!
+        assertEquals("link/app/memory.x", summary.linkerSourceLabel)
+        assertEquals(1424L, summary.linkerRegionUsage[appLayout.regions[0]]) // text 1400 + .data LMA 24
+        assertEquals(132L, summary.linkerRegionUsage[appLayout.regions[1]])  // .data VMA 24 + .bss 108
+        // Also detects flip-link RAM bounds directly from ELF symbols (_stack_end .. _ram_end).
+        assertEquals(ChipMemoryRegion("RAM", 0x2000_0000, 0x2000_9000, 36864, "36 KiB"), summary.linkedRam)
+        assertEquals(132L, summary.linkedRamBytes)
+
+        val table = summary.formatSummary(flashCapacityBytes = 131072, ramCapacityBytes = 36864)
+        assertTrue(table.contains(message("elf.table.title.linker", "link/app/memory.x")))
+        assertTrue(table.contains("0x08006800"))
+        assertTrue(table.contains("1424 B"))
+        assertTrue(table.contains("86016 B (84 KiB)"))
+        assertTrue(table.contains("1.7%")) // 1424 / 86016 = 1.655% -> 1.7% (NOT 1.1% of 128 KiB!)
+        assertTrue(table.contains("132 B"))
+        assertTrue(table.contains("36864 B (36 KiB)"))
+        assertTrue(table.contains("0.4%"))
+        assertTrue(table.contains("131072 B (128 KiB)"))
+
+        // Verify monospace table columns all share identical line length.
+        val tableLines = table.lines().drop(1).take(5) // header, sep, FLASH, RAM, sep
+        assertEquals(5, tableLines.size)
+        assertTrue(tableLines.map { it.length }.distinct().size == 1)
     }
 
     @Test
@@ -197,10 +338,22 @@ class ElfSizeAnalyzerTest {
     }
 
     @Test
-    fun formatsCapacitiesIndependentlyInBytes() {
+    fun formatsMonospaceTableWithOrWithoutCapacities() {
         val summary = ElfSizeSummary(80, 8, 32)
-        assertEquals("Flash 88 / 160 B (55.0%) | RAM 40 / 80 B (50.0%) (text 80 B, data 8 B, bss 32 B)",
-            summary.formatSummary(160, 80))
-        assertEquals("Flash 88 B | RAM 40 B (text 80 B, data 8 B, bss 32 B)", summary.formatSummary(null, 0))
+        val withCap = summary.formatSummary(160, 80)
+        assertTrue(withCap.contains("FLASH"))
+        assertTrue(withCap.contains("88 B"))
+        assertTrue(withCap.contains("160 B"))
+        assertTrue(withCap.contains("55.0%"))
+        assertTrue(withCap.contains("RAM"))
+        assertTrue(withCap.contains("40 B"))
+        assertTrue(withCap.contains("80 B"))
+        assertTrue(withCap.contains("50.0%"))
+        assertTrue(withCap.contains(message("elf.table.sections", 80, 8, 32)))
+
+        val withoutCap = summary.formatSummary(null, 0)
+        assertTrue(withoutCap.contains("88 B"))
+        assertTrue(withoutCap.contains("40 B"))
+        assertTrue(withoutCap.contains("-"))
     }
 }
