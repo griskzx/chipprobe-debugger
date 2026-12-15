@@ -13,18 +13,24 @@ import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import com.probers.debug.dap.DapDisassembledInstruction
+import com.probers.debug.dap.DapVariable
 import com.probers.debug.dap.ProbeRsDapClient
 import com.probers.debug.icons.ProbeIcons
 import com.probers.debug.model.CortexMFaultReport
 import com.probers.debug.svd.CortexMFaultAnalyzer
 import java.awt.BorderLayout
 import java.awt.Component
-import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JButton
 import javax.swing.JComboBox
+import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JTable
 import javax.swing.Timer
@@ -33,16 +39,25 @@ import javax.swing.table.DefaultTableCellRenderer
 
 class MemoryAndDiagPanel(
     private val project: Project,
-    private val dapClient: ProbeRsDapClient
+    private val dapClient: ProbeRsDapClient,
+    private val onStepInstruction: (() -> Unit)? = null
 ) : JPanel(BorderLayout()) {
+
+    companion object {
+        internal const val MEMORY_TAB_INDEX = 0
+        internal const val DISASM_TAB_INDEX = 1
+        internal const val FAULT_TAB_INDEX = 2
+    }
 
     private val subTabs = JBTabbedPane()
 
     // --- Memory Viewer state ---
-    private val memAddrField = JBTextField("0x20000000", 14)
+    private val memAddrField = JBTextField("0x20000000", 11)
     private val memLengthCombo = JComboBox(arrayOf(64, 128, 256, 512, 1024)).apply { selectedItem = 256 }
     private val liveWatchCheck = JBCheckBox(message("mem.watch"), false)
-    private val memStatusLabel = JBLabel(message("mem.address.help"))
+    private val memStatusLabel = JBLabel(message("mem.address.help")).apply {
+        foreground = UIUtil.getContextHelpForeground()
+    }
     private val memoryModel = HexMemoryTableModel()
     private val memoryTable = JBTable(memoryModel).apply {
         font = Font(Font.MONOSPACED, Font.PLAIN, 12)
@@ -57,11 +72,19 @@ class MemoryAndDiagPanel(
     }
 
     // --- Disassembly state ---
-    private val disasmAddrField = JBTextField("0x08000400", 14)
+    private val disasmAddrField = JBTextField("0x08000400", 11)
+    private val disasmStatusLabel = JBLabel(message("mem.disasm.idle")).apply {
+        foreground = UIUtil.getContextHelpForeground()
+    }
+    private val disasmRequestSeq = AtomicLong(0)
     private var currentPcAddress: String? = null
+    private var currentFrameLabel: String? = null
     private val disasmModel = DisassemblyTableModel()
     private val disasmTable = JBTable(disasmModel).apply {
         font = Font(Font.MONOSPACED, Font.PLAIN, 12)
+        autoResizeMode = JTable.AUTO_RESIZE_LAST_COLUMN
+        setDefaultRenderer(Any::class.java, DisassemblyCellRenderer(disasmModel))
+        configureDisassemblyColumns(this)
     }
 
     // --- Fault Analyzer state ---
@@ -88,28 +111,78 @@ class MemoryAndDiagPanel(
         }
     }
 
-    fun onTargetHalted(pcReference: String?) {
+    fun selectDisassemblyTab() {
+        val select = {
+            if (!disposed.get() && subTabs.tabCount > DISASM_TAB_INDEX) {
+                subTabs.selectedIndex = DISASM_TAB_INDEX
+            }
+        }
+        val app = ApplicationManager.getApplication()
+        if (app == null || app.isDispatchThread) select() else app.invokeLater(select)
+    }
+
+    fun onTargetHalted(
+        pcReference: String?,
+        frameLabel: String? = null,
+        showDisassembly: Boolean = false
+    ) {
         ApplicationManager.getApplication().invokeLater {
+            if (disposed.get()) return@invokeLater
+            if (showDisassembly && subTabs.tabCount > DISASM_TAB_INDEX) {
+                subTabs.selectedIndex = DISASM_TAB_INDEX
+            }
             if (!pcReference.isNullOrBlank()) {
                 currentPcAddress = pcReference
+                currentFrameLabel = frameLabel?.takeIf { it.isNotBlank() }
                 disasmAddrField.text = pcReference
                 refreshDisassembly(pcReference)
             }
         }
     }
 
-    private fun buildMemoryTab(): JPanel {
-        val bar = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
-            add(JBLabel(message("mem.start")))
-            add(memAddrField)
-            add(JBLabel(message("mem.length")))
-            add(memLengthCombo)
-            add(JButton(message("mem.read")).apply {
-                addActionListener { refreshMemoryView(silentErrors = false) }
+    private fun buildToolbarRow(vararg items: Pair<JComponent, Int>): JPanel =
+        JPanel(GridBagLayout()).apply {
+            border = JBUI.Borders.compound(
+                JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0),
+                JBUI.Borders.empty(4, 8)
+            )
+            items.forEachIndexed { index, (component, gapBefore) ->
+                val c = GridBagConstraints().apply {
+                    gridx = index
+                    gridy = 0
+                    anchor = GridBagConstraints.WEST
+                    insets = JBUI.insets(0, if (index == 0) 0 else gapBefore, 0, 0)
+                }
+                add(component, c)
+            }
+            add(JPanel().apply { isOpaque = false }, GridBagConstraints().apply {
+                gridx = items.size
+                gridy = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
             })
-            add(liveWatchCheck)
-            add(memStatusLabel)
         }
+
+    private fun buildStatusBar(label: JBLabel): JPanel =
+        JPanel(BorderLayout()).apply {
+            border = JBUI.Borders.compound(
+                JBUI.Borders.customLine(JBColor.border(), 1, 0, 0, 0),
+                JBUI.Borders.empty(3, 8)
+            )
+            add(label, BorderLayout.CENTER)
+        }
+
+    private fun buildMemoryTab(): JPanel {
+        val bar = buildToolbarRow(
+            JBLabel(message("mem.start")) to 0,
+            memAddrField to 6,
+            JBLabel(message("mem.length")) to 12,
+            memLengthCombo to 6,
+            JButton(message("mem.read")).apply {
+                addActionListener { refreshMemoryView(silentErrors = false) }
+            } to 10,
+            liveWatchCheck to 12
+        )
 
         liveWatchCheck.addActionListener {
             if (liveWatchCheck.isSelected) {
@@ -142,38 +215,49 @@ class MemoryAndDiagPanel(
 
         return JPanel(BorderLayout()).apply {
             add(bar, BorderLayout.NORTH)
-            add(JBScrollPane(memoryTable), BorderLayout.CENTER)
+            add(JBScrollPane(memoryTable).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
+            add(buildStatusBar(memStatusLabel), BorderLayout.SOUTH)
         }
     }
 
     private fun buildDisassemblyTab(): JPanel {
-        val bar = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
-            add(JBLabel(message("mem.pc")))
-            add(disasmAddrField)
-            add(JButton(message("mem.disasm.read")).apply {
-                addActionListener { refreshDisassembly(disasmAddrField.text.trim()) }
-            })
-            add(JButton(message("mem.step")).apply {
-                addActionListener {
-                    dapClient.stepIn(0, instructionGranularity = true)
-                }
-            })
+        val readButton = JButton(message("mem.disasm.read")).apply {
+            addActionListener {
+                currentFrameLabel = null
+                refreshDisassembly(disasmAddrField.text.trim())
+            }
         }
+        disasmAddrField.addActionListener {
+            currentFrameLabel = null
+            refreshDisassembly(disasmAddrField.text.trim())
+        }
+        val stepButton = JButton(message("mem.step")).apply {
+            addActionListener {
+                onStepInstruction?.invoke() ?: dapClient.stepIn(0, instructionGranularity = true)
+            }
+        }
+        val bar = buildToolbarRow(
+            JBLabel(message("mem.pc")) to 0,
+            disasmAddrField to 6,
+            readButton to 8,
+            stepButton to 6
+        )
         return JPanel(BorderLayout()).apply {
             add(bar, BorderLayout.NORTH)
-            add(JBScrollPane(disasmTable), BorderLayout.CENTER)
+            add(JBScrollPane(disasmTable).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
+            add(buildStatusBar(disasmStatusLabel), BorderLayout.SOUTH)
         }
     }
 
     private fun buildFaultAnalyzerTab(): JPanel {
-        val bar = JPanel(FlowLayout(FlowLayout.LEFT, 8, 4)).apply {
-            add(JButton(message("mem.diagnose")).apply {
+        val bar = buildToolbarRow(
+            JButton(message("mem.diagnose")).apply {
                 addActionListener { runHardwareFaultAnalysis() }
-            })
-        }
+            } to 0
+        )
         return JPanel(BorderLayout()).apply {
             add(bar, BorderLayout.NORTH)
-            add(JBScrollPane(faultOutputArea), BorderLayout.CENTER)
+            add(JBScrollPane(faultOutputArea).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
         }
     }
 
@@ -210,17 +294,49 @@ class MemoryAndDiagPanel(
     }
 
     private fun refreshDisassembly(addr: String) {
-        if (addr.isBlank() || !dapClient.capabilities.supportsDisassembleRequest) return
-        // Try showing a few instructions of context before PC; if PC is at a function start where Thumb-2 backwards
-        // disassembly is rejected by probe-rs, automatically fall back to instructionOffset = 0.
+        if (addr.isBlank()) return
+        if (!dapClient.capabilities.supportsDisassembleRequest) {
+            disasmStatusLabel.text = message("mem.disasm.unsupported")
+            return
+        }
+        val requestId = disasmRequestSeq.incrementAndGet()
+        val targetPc = PeripheralRegistersPanel.parseNumericLiteral(addr)
+        val frameLabel = currentFrameLabel
+        disasmStatusLabel.text = message("mem.disasm.loading", addr)
+        // Try showing a few instructions of context before PC; when PC sits at a function or Reset
+        // entry right after a vector table, backwards Thumb decoding may fail or miss targetPc,
+        // so fall back to instructionOffset = 0.
         dapClient.disassemble(addr, instructionCount = 32, instructionOffset = -4)
+            .thenCompose { insns ->
+                if (shouldRetryDisassemblyAtZeroOffset(insns, targetPc)) {
+                    dapClient.disassemble(addr, instructionCount = 32, instructionOffset = 0)
+                } else {
+                    CompletableFuture.completedFuture(insns)
+                }
+            }
             .exceptionallyCompose {
                 dapClient.disassemble(addr, instructionCount = 32, instructionOffset = 0)
             }
             .whenComplete { insns, err ->
                 ApplicationManager.getApplication().invokeLater {
-                    if (err == null && insns != null) {
-                        disasmModel.updateInstructions(insns, currentPcAddress)
+                    if (disposed.get() || requestId != disasmRequestSeq.get()) return@invokeLater
+                    if (err != null || insns == null) {
+                        disasmStatusLabel.text = message("mem.disasm.failed", addr, err?.cause?.message ?: err?.message.orEmpty())
+                        return@invokeLater
+                    }
+                    disasmModel.updateInstructions(insns, currentPcAddress)
+                    if (insns.isEmpty()) {
+                        disasmStatusLabel.text = message("mem.disasm.empty", addr)
+                        return@invokeLater
+                    }
+                    val pcRow = disasmModel.pcRowIndex()
+                    if (pcRow >= 0) {
+                        disasmTable.scrollRectToVisible(disasmTable.getCellRect(pcRow, 0, true))
+                    }
+                    disasmStatusLabel.text = if (!frameLabel.isNullOrBlank()) {
+                        message("mem.disasm.ready.frame", frameLabel, addr, insns.size)
+                    } else {
+                        message("mem.disasm.ready", insns.size, addr)
                     }
                 }
             }
@@ -368,16 +484,25 @@ class MemoryAndDiagPanel(
             fireTableDataChanged()
         }
 
+        fun isPcRow(rowIndex: Int): Boolean {
+            val pc = normalizedPc ?: return false
+            val insn = items.getOrNull(rowIndex) ?: return false
+            return PeripheralRegistersPanel.parseNumericLiteral(insn.address) == pc
+        }
+
+        fun pcRowIndex(): Int {
+            val pc = normalizedPc ?: return -1
+            return items.indexOfFirst { PeripheralRegistersPanel.parseNumericLiteral(it.address) == pc }
+        }
+
         override fun getRowCount(): Int = items.size
         override fun getColumnCount(): Int = cols.size
         override fun getColumnName(column: Int): String = cols[column]
 
         override fun getValueAt(rowIndex: Int, columnIndex: Int): Any {
             val insn = items[rowIndex]
-            val isPc = normalizedPc != null &&
-                PeripheralRegistersPanel.parseNumericLiteral(insn.address) == normalizedPc
             return when (columnIndex) {
-                0 -> if (isPc) "► PC" else ""
+                0 -> if (isPcRow(rowIndex)) "► PC" else ""
                 1 -> insn.address
                 2 -> insn.instructionBytes ?: ""
                 3 -> insn.instruction
@@ -389,6 +514,77 @@ class MemoryAndDiagPanel(
                     }
                 }
                 else -> ""
+            }
+        }
+    }
+
+    private class DisassemblyCellRenderer(
+        private val model: DisassemblyTableModel
+    ) : DefaultTableCellRenderer() {
+        private val pcRowBg = JBColor(0xE8F2FF, 0x2B3D54)
+        private val pcMarkerFg = JBColor(0x1D4ED8, 0x60A5FA)
+
+        override fun getTableCellRendererComponent(
+            table: JTable,
+            value: Any?,
+            isSelected: Boolean,
+            hasFocus: Boolean,
+            row: Int,
+            column: Int
+        ): Component {
+            val c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
+            val modelRow = table.convertRowIndexToModel(row)
+            val isPc = model.isPcRow(modelRow)
+            c.font = if (isPc) table.font.deriveFont(Font.BOLD) else table.font
+            if (!isSelected) {
+                c.background = if (isPc) pcRowBg else table.background
+                c.foreground = when {
+                    isPc && column == 0 -> pcMarkerFg
+                    column == 1 || column == 2 -> JBColor.GRAY
+                    else -> table.foreground
+                }
+            }
+            return c
+        }
+    }
+}
+
+internal fun shouldRetryDisassemblyAtZeroOffset(
+    instructions: List<DapDisassembledInstruction>,
+    targetPc: Long?
+): Boolean {
+    if (instructions.isEmpty()) return true
+    if (targetPc == null) return false
+    return instructions.none { PeripheralRegistersPanel.parseNumericLiteral(it.address) == targetPc }
+}
+
+internal fun extractPcFromCoreRegisters(registers: List<DapVariable>): String? {
+    val pcReg = registers.firstOrNull { reg ->
+        val n = reg.name.trim()
+        n.equals("PC", ignoreCase = true) ||
+            n.startsWith("PC ", ignoreCase = true) ||
+            n.startsWith("R15", ignoreCase = true) ||
+            n.contains("(PC)", ignoreCase = true) ||
+            n.equals("mepc", ignoreCase = true)
+    } ?: return null
+    val raw = pcReg.value.trim()
+    val hexMatch = Regex("""0[xX][0-9a-fA-F_]+""").find(raw)
+    if (hexMatch != null) return hexMatch.value.replace("_", "")
+    val parsed = PeripheralRegistersPanel.parseNumericLiteral(raw) ?: return null
+    return PeripheralRegistersPanel.formatHexAddress(parsed)
+}
+
+internal fun configureDisassemblyColumns(table: JTable) {
+    if (table.columnModel.columnCount < 5) return
+    val widths = intArrayOf(JBUI.scale(58), JBUI.scale(105), JBUI.scale(105), JBUI.scale(240), JBUI.scale(240))
+    for (i in widths.indices) {
+        table.columnModel.getColumn(i).apply {
+            preferredWidth = widths[i]
+            if (i == 0) {
+                minWidth = JBUI.scale(48)
+                maxWidth = JBUI.scale(72)
+            } else if (i == 1) {
+                minWidth = JBUI.scale(92)
             }
         }
     }

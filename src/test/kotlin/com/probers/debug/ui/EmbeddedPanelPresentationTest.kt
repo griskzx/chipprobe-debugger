@@ -1,5 +1,7 @@
 package com.probers.debug.ui
 
+import com.probers.debug.dap.DapDisassembledInstruction
+import com.probers.debug.dap.DapVariable
 import com.probers.debug.i18n.ChipProbeBundle.message
 import org.junit.Assert.*
 import org.junit.Rule
@@ -53,5 +55,46 @@ class EmbeddedPanelPresentationTest {
             table.doLayout()
             assertTrue(table.columnModel.getColumn(0).width > table.getFontMetrics(table.font).stringWidth(full))
         }
+    }
+
+    @Test fun disassemblyRetriesAtZeroOffsetWhenNegativeOffsetMissesResetVectorPc() {
+        assertTrue(shouldRetryDisassemblyAtZeroOffset(emptyList(), 0x0800_00bcL))
+
+        val misalignedFromVectorTable = listOf(
+            DapDisassembledInstruction("0x080000b4", "01 01", "lsls r1, r0, #4"),
+            DapDisassembledInstruction("0x080000b8", "08 48", "ldr r0, [pc, #0x20]")
+        )
+        assertTrue(shouldRetryDisassemblyAtZeroOffset(misalignedFromVectorTable, 0x0800_00bcL))
+
+        val aligned = listOf(
+            DapDisassembledInstruction("0x080000BC", "48 08", "ldr r0, [pc, #0x20]", symbol = "Reset"),
+            DapDisassembledInstruction("0x080000BE", "49 09", "ldr r1, [pc, #0x24]")
+        )
+        assertFalse(shouldRetryDisassemblyAtZeroOffset(aligned, 0x0800_00bcL))
+    }
+
+    @Test fun extractsPcFromCoreRegistersAsDisassemblyFallback() {
+        assertEquals(
+            "0x080000bc",
+            extractPcFromCoreRegisters(
+                listOf(
+                    DapVariable("R0", "0x00000000"),
+                    DapVariable("PC / R15", "0x080000bc (134217916)")
+                )
+            )
+        )
+        assertEquals(
+            "0x08000100",
+            extractPcFromCoreRegisters(listOf(DapVariable("R15 (PC)", "0x08000100")))
+        )
+        assertNull(extractPcFromCoreRegisters(listOf(DapVariable("SP", "0x20008000"))))
+    }
+
+    @Test fun disassemblyColumnsStayCompactForPcAndAddress() = SwingUtilities.invokeAndWait {
+        val table = JTable(1, 5)
+        configureDisassemblyColumns(table)
+        assertTrue(table.columnModel.getColumn(0).maxWidth <= 80)
+        assertTrue(table.columnModel.getColumn(1).minWidth >= 90)
+        assertTrue(table.columnModel.getColumn(3).preferredWidth > table.columnModel.getColumn(0).preferredWidth)
     }
 }

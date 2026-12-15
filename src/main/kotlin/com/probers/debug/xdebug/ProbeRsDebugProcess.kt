@@ -10,6 +10,7 @@ import com.intellij.execution.process.ProcessOutputTypes
 import com.intellij.execution.ui.ConsoleViewContentType
 import com.intellij.execution.ui.RunnerLayoutUi
 import com.intellij.icons.AllIcons
+import com.intellij.ui.content.Content
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.application.ApplicationManager
@@ -57,6 +58,7 @@ import com.probers.debug.model.ProbeRsLaunchSettings
 import com.probers.debug.ui.MemoryAndDiagPanel
 import com.probers.debug.ui.PeripheralRegistersPanel
 import com.probers.debug.ui.RttConsolePanel
+import com.probers.debug.ui.extractPcFromCoreRegisters
 import java.io.OutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -142,7 +144,11 @@ class ProbeRsDebugProcess(
     // Embedded visualization panels bound to this debug session
     val rttConsolePanel = RttConsolePanel(session.project, dapClient, settings.workingDirectory)
     val peripheralRegistersPanel = PeripheralRegistersPanel(session.project, dapClient, settings.svdFilePath, settings.chip)
-    val memoryAndDiagPanel = MemoryAndDiagPanel(session.project, dapClient)
+    val memoryAndDiagPanel = MemoryAndDiagPanel(session.project, dapClient, onStepInstruction = { startForceStepInto(null) })
+    @Volatile private var runnerLayoutUi: RunnerLayoutUi? = null
+    @Volatile private var memoryDiagContent: Content? = null
+    private val pendingFocusDisassembly = AtomicBoolean(false)
+    private val resetVectorHintShown = AtomicBoolean(false)
 
     private val allBreakpointHandlers: Array<XBreakpointHandler<*>> by lazy {
         val handlers = mutableListOf<XBreakpointHandler<*>>()
@@ -280,6 +286,12 @@ class ProbeRsDebugProcess(
                 null
             ).apply { isCloseable = false }
             ui.addContent(memContent)
+            runnerLayoutUi = ui
+            memoryDiagContent = memContent
+            if (pendingFocusDisassembly.compareAndSet(true, false)) {
+                memoryAndDiagPanel.selectDisassemblyTab()
+                ui.selectAndFocus(memContent, false, false)
+            }
         }
     }
 
@@ -428,6 +440,7 @@ class ProbeRsDebugProcess(
             if (sourceStepping.stopped(event, actualTop, sources.firstOrNull() != null,
                     actualTop?.let(::hasUserBreakpoint) == true)) return@whenCompleteAsync
             val ctx = ProbeRsSuspendContext(dapClient, threads, tid, trace, resolver)
+            val hasLocalSource = ctx.activeExecutionStack?.topFrame?.sourcePosition?.file?.isValid == true
             if (revision != targetRevision.get() || stoppedFlag.get()) return@whenCompleteAsync
             publishStop(ctx, event, stopSummary(event, trace.stackFrames, sources, resolver), revision)
             if (actualTop != null && RustStackPolicy.atExecutorWait(actualTop)) {
@@ -435,12 +448,13 @@ class ProbeRsDebugProcess(
                 session.consoleView?.print(message, ConsoleViewContentType.SYSTEM_OUTPUT)
                     ?: printConsole(message, ProcessOutputTypes.SYSTEM)
             }
-            refreshEmbeddedPanelsOnHalt(actualTop)
+            refreshEmbeddedPanelsOnHalt(actualTop, hasLocalSource)
         }
     }
 
     private fun publishStop(ctx: ProbeRsSuspendContext, event: DapStoppedEvent, summary: String, revision: Long) {
         val position = ctx.activeExecutionStack?.topFrame?.sourcePosition
+        val hasLocalSource = position != null && position.file.isValid
         ApplicationManager.getApplication().invokeLater {
             val project = session.project
             if (project.isDisposed || revision != targetRevision.get() || stoppedFlag.get()) return@invokeLater
@@ -451,7 +465,25 @@ class ProbeRsDebugProcess(
             if (position != null && position.file.isValid && event.reason.equals("step", true) &&
                 XDebuggerManager.getInstance(project).currentSession === session) {
                 OpenFileDescriptor(project, position.file, position.line, 0).navigate(true)
+            } else if (!hasLocalSource) {
+                focusDisassemblyView()
+                if (settings.haltAfterReset && resetVectorHintShown.compareAndSet(false, true)) {
+                    val hint = message("debug.halt.reset.vector")
+                    session.consoleView?.print(hint, ConsoleViewContentType.SYSTEM_OUTPUT)
+                        ?: printConsole(hint, ProcessOutputTypes.SYSTEM)
+                }
             }
+        }
+    }
+
+    private fun focusDisassemblyView() {
+        memoryAndDiagPanel.selectDisassemblyTab()
+        val ui = runnerLayoutUi
+        val content = memoryDiagContent
+        if (ui != null && content != null) {
+            ui.selectAndFocus(content, false, false)
+        } else {
+            pendingFocusDisassembly.set(true)
         }
     }
 
@@ -466,8 +498,13 @@ class ProbeRsDebugProcess(
         return frame.line in verifiedLines[path].orEmpty()
     }
 
-    private fun refreshEmbeddedPanelsOnHalt(topFrame: DapStackFrame?) {
+    private fun refreshEmbeddedPanelsOnHalt(topFrame: DapStackFrame?, hasLocalSource: Boolean) {
+        val showDisassembly = !hasLocalSource
         if (topFrame != null) {
+            val directPc = topFrame.instructionPointerReference?.takeIf { it.isNotBlank() }
+            if (directPc != null) {
+                memoryAndDiagPanel.onTargetHalted(directPc, topFrame.name, showDisassembly = showDisassembly)
+            }
             dapClient.scopes(topFrame.id).thenCompose { scopes ->
                 val regScope = scopes.firstOrNull {
                     it.presentationHint.equals("registers", ignoreCase = true) ||
@@ -481,10 +518,14 @@ class ProbeRsDebugProcess(
             }.whenComplete { pair, _ ->
                 if (pair != null) {
                     peripheralRegistersPanel.updateCoreRegisters(pair.first, pair.second)
+                    if (directPc == null) {
+                        val fallbackPc = extractPcFromCoreRegisters(pair.second)
+                        memoryAndDiagPanel.onTargetHalted(fallbackPc, topFrame.name, showDisassembly = showDisassembly)
+                    }
                 }
             }
-
-            memoryAndDiagPanel.onTargetHalted(topFrame.instructionPointerReference)
+        } else if (showDisassembly) {
+            memoryAndDiagPanel.onTargetHalted(null, null, showDisassembly = true)
         }
         peripheralRegistersPanel.onTargetHalted()
         peripheralRegistersPanel.refreshExpandedPeripherals()
