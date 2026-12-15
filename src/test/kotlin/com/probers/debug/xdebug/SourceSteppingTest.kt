@@ -183,4 +183,68 @@ class SourceSteppingTest {
         assertFalse(controller.stopped(step, stuckInline, stuckSources, userBreakpoint = false))
         assertEquals(listOf(SourceStep.OVER to SourceStepping.MAX_OVER_REQUESTS), limitHits)
     }
+
+    @Test
+    fun stepOverUsesFastInlineEscapeSkipsLineZeroAndFallsBackWhenHardwareSlotsFail() {
+        val sent = mutableListOf<SourceStep>()
+        var inlineEscapeCalls = 0
+        var pendingFallback: (() -> Unit)? = null
+        val controller = SourceStepping(
+            send = { kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            onFailure = { _, error -> throw AssertionError(error) },
+            onEscapeInlineCallee = { _, _, _, fallback ->
+                inlineEscapeCalls++
+                pendingFallback = fallback
+                true
+            }
+        )
+        val appFile = temporary.newFolder("fast_proj", "src", "bin").resolve("app.rs").apply { writeText("// app") }
+        val regFile = temporary.newFolder(".cargo", "registry", "src", "idx2", "cortex-m-0.7.10", "src")
+            .resolve("primask.rs").apply { writeText("// reg") }
+        val resolver = RustSourceResolver(temporary.root.resolve("fast_proj").path)
+
+        val primask = DapStackFrame(10, "primask::read #[inline]", DapSource(path = regFile.path), 48, instructionPointerReference = "0x0800012e")
+        val mainLine22 = DapStackFrame(11, "__cortex_m_rt_main", DapSource(path = appFile.path), 22, instructionPointerReference = "0x0800012e")
+        val mainLine0 = mainLine22.copy(id = 12, line = 0, instructionPointerReference = "0x08000634")
+        val trampoline = DapStackFrame(14, "__cortex_m_rt_main_trampoline", DapSource(path = appFile.path), 18, instructionPointerReference = "0x080007dc")
+        val mainLine27 = mainLine22.copy(id = 13, line = 27, instructionPointerReference = "0x08000490")
+
+        // 1. Starting Step Over inside an inlined external call invokes fast inline escape without sending `next`.
+        assertFalse(controller.isFiltering())
+        controller.start(
+            SourceStep.OVER,
+            1,
+            true,
+            StepOrigin(mainLine22, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 2),
+            initialFrames = listOf(primask, mainLine22, trampoline)
+        )
+        assertTrue(controller.isFiltering())
+        assertEquals(1, inlineEscapeCalls)
+        assertTrue(sent.isEmpty())
+
+        // 2. Landing at an intermediate DWARF line-0 bridge inside the same physical frame does NOT fall back
+        //    to the outer caller (trampoline:18); it advances automatically via 1 `next`.
+        val atLineZero = listOf(mainLine0, trampoline)
+        assertTrue(controller.stopped(step.copy(reason = "breakpoint"), atLineZero, atLineZero.map(resolver::source), userBreakpoint = false, fromCalleeEscape = true))
+        assertEquals(listOf(SourceStep.OVER), sent)
+
+        // 3. Next stop at app.rs:27 completes cleanly.
+        val atLine27 = listOf(mainLine27, trampoline)
+        assertFalse(controller.stopped(step, atLine27, atLine27.map(resolver::source), userBreakpoint = false))
+        assertFalse(controller.isFiltering())
+
+        // 4. If hardware breakpoint arming fails asynchronously, fallback issues a normal `SourceStep.OVER`.
+        sent.clear()
+        controller.start(
+            SourceStep.OVER,
+            1,
+            true,
+            StepOrigin(mainLine22, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 1),
+            initialFrames = listOf(primask, mainLine22)
+        )
+        assertEquals(2, inlineEscapeCalls)
+        assertTrue(sent.isEmpty())
+        requireNotNull(pendingFallback).invoke()
+        assertEquals(listOf(SourceStep.OVER), sent)
+    }
 }

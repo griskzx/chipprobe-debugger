@@ -25,7 +25,7 @@ internal class PhysicalStepOut(
     private var generation = 0L
     private var returnBreakpointOwned = false
     private var runningToReturn = false
-    private var armedReturnTarget: Long? = null
+    private var armedReturnTargets: Set<Long> = emptySet()
 
     @Synchronized
     fun start(tid: Int, frames: List<DapStackFrame>) {
@@ -36,6 +36,42 @@ internal class PhysicalStepOut(
     @Synchronized
     fun startCalleeEscape(tid: Int, frames: List<DapStackFrame>) {
         startWithPlan(tid, StepOutPlan.forPhysicalCallee(tid, frames))
+    }
+
+    /**
+     * Jumps past a large LTO-inlined external call by arming temporary hardware instruction
+     * breakpoints at every proven non-panic control-flow exit address. Falls back to [onFallback]
+     * if the adapter cannot verify every required slot.
+     */
+    @Synchronized
+    fun startInlineExit(tid: Int, targets: List<Long>, onFallback: () -> Unit) {
+        cancel()
+        val unique = targets.distinct().filter { it >= 2L && it % 2L == 0L }
+        if (unique.isEmpty() || !client.capabilities.supportsInstructionBreakpoints) {
+            onFallback()
+            return
+        }
+        val generationAtStart = generation
+        val toArm = unique.filterNot(hasBreakpointAt)
+        if (toArm.isEmpty()) {
+            continueToTargets(tid, unique.toSet())
+            return
+        }
+        returnBreakpointOwned = true
+        val refs = toArm.map { "0x" + it.toString(16) }
+        client.setInstructionBreakpoints(refs).whenComplete { results, _ ->
+            var shouldFallback = false
+            synchronized(this) {
+                if (generation != generationAtStart) return@whenComplete
+                if (results != null && results.size == toArm.size && results.all { it.verified }) {
+                    continueToTargets(tid, unique.toSet())
+                } else {
+                    removeOwnedBreakpoint()
+                    shouldFallback = true
+                }
+            }
+            if (shouldFallback) onFallback()
+        }
     }
 
     private fun startWithPlan(tid: Int, plan: StepOutPlan?) {
@@ -55,7 +91,7 @@ internal class PhysicalStepOut(
                 if (memory == null || !StepOutPlan.followsThumbCall(memory.data)) {
                     native(tid)
                 } else if (hasBreakpointAt(target)) {
-                    continueToReturn(tid, target)
+                    continueToTargets(tid, setOf(target))
                 } else {
                     arm(tid, target, generationAtStart)
                 }
@@ -69,7 +105,7 @@ internal class PhysicalStepOut(
             synchronized(this) {
                 if (generation != expectedGeneration) return@whenComplete
                 if (results?.singleOrNull()?.verified == true) {
-                    continueToReturn(tid, target)
+                    continueToTargets(tid, setOf(target))
                 } else {
                     removeOwnedBreakpoint()
                     native(tid)
@@ -78,9 +114,9 @@ internal class PhysicalStepOut(
         }
     }
 
-    private fun continueToReturn(tid: Int, target: Long) {
+    private fun continueToTargets(tid: Int, targets: Set<Long>) {
         runningToReturn = true
-        armedReturnTarget = target
+        armedReturnTargets = targets
         val expected = generation
         client.continueExecution(tid).whenComplete { _, error -> if (error != null) failed(tid, expected, error) }
     }
@@ -104,15 +140,15 @@ internal class PhysicalStepOut(
 
     @Synchronized
     fun handleStop(event: DapStoppedEvent, frames: List<DapStackFrame>): StopOutcome {
-        val plan = active ?: return StopOutcome.NOT_HANDLED
         if (runningToReturn) {
             val top = frames.firstOrNull()
             val pc = StepOutPlan.codeAddress(top?.instructionPointerReference)
-            val hitArmedReturn = armedReturnTarget != null && pc == armedReturnTarget &&
+            val hitArmedReturn = pc != null && pc in armedReturnTargets &&
                 top != null && !mayBeUserStop(top)
             cancel()
             return if (hitArmedReturn) StopOutcome.RETURNED_TO_CALLER else StopOutcome.NOT_HANDLED
         }
+        val plan = active ?: return StopOutcome.NOT_HANDLED
         val next = plan.retry(event, frames)
         if (next != null && frames.isNotEmpty() && !mayBeUserStop(frames.first())) {
             active = next
@@ -137,7 +173,7 @@ internal class PhysicalStepOut(
         generation++
         active = null
         runningToReturn = false
-        armedReturnTarget = null
+        armedReturnTargets = emptySet()
         removeOwnedBreakpoint()
     }
 }

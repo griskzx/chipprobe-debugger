@@ -19,6 +19,7 @@ internal class SourceStepping(
     private val send: (SourceStep, Int) -> CompletableFuture<*>,
     private val onFailure: (Int, Throwable) -> Unit,
     private val onEscapePhysicalCallee: ((Int, List<DapStackFrame>) -> Unit)? = null,
+    private val onEscapeInlineCallee: ((Int, List<DapStackFrame>, StepOrigin, () -> Unit) -> Boolean)? = null,
     private val onFilterLimitReached: ((SourceStep, Int) -> Unit)? = null
 ) {
     private data class Active(
@@ -28,6 +29,7 @@ internal class SourceStepping(
         val origin: StepOrigin,
         val maxRequests: Int,
         var sent: Int = 0,
+        var inlineEscapes: Int = 0,
         var awaitingCalleeEscape: Boolean = false
     )
     private var active: Active? = null
@@ -47,13 +49,29 @@ internal class SourceStepping(
     }
 
     @Synchronized
-    fun start(step: SourceStep, thread: Int, filtering: Boolean, origin: StepOrigin) {
+    fun start(
+        step: SourceStep,
+        thread: Int,
+        filtering: Boolean,
+        origin: StepOrigin,
+        initialFrames: List<DapStackFrame> = emptyList()
+    ) {
         val budget = if (step == SourceStep.OVER) MAX_OVER_REQUESTS else MAX_REQUESTS
         val plan = Active(step, thread, filtering && step != SourceStep.INSTRUCTION, origin, budget)
         active = plan
         lastCompletedStep = null
+        val top = initialFrames.firstOrNull()
+        if (step == SourceStep.OVER && plan.filter && origin.isUser &&
+            top != null && RustStackPolicy.isInline(top) && top != origin.visibleFrame &&
+            tryInlineEscape(plan, initialFrames)
+        ) {
+            return
+        }
         issue(plan, step)
     }
+
+    @Synchronized
+    fun isFiltering(): Boolean = active?.filter == true
 
     @Synchronized
     fun cancel() {
@@ -141,27 +159,32 @@ internal class SourceStepping(
         val inlinedCalleeOfOrigin = originFrame != null && !RustStackPolicy.isInline(originFrame) &&
             visible != null && RustStackPolicy.isInline(visible) &&
             frames.drop(1).any { it.name == originFrame.name && it.line == originFrame.line }
+        val unmappedInSamePhysical = !RustStackPolicy.isInline(top) &&
+            topSource == null &&
+            plan.origin.physicalFrameName != null &&
+            top.name == plan.origin.physicalFrameName
 
         val shouldStopHere = when (plan.step) {
             SourceStep.OVER -> {
                 if (plan.origin.isUser) {
-                    if (enteredPhysicalCallee && topSource?.user != true) {
+                    if (unmappedInSamePhysical || (enteredPhysicalCallee && topSource?.user != true)) {
                         false
                     } else {
-                        visibleSource?.user == true && !sameVisibleLine && !inlinedCalleeOfOrigin
+                        visibleSource?.user == true && visible != null && visible.line > 0 &&
+                            !sameVisibleLine && !inlinedCalleeOfOrigin
                     }
                 } else {
                     val originPath = originFrame?.source?.path
                     if (originPath != null && !RustStackPolicy.isToolchain(originPath)) {
                         // Started explicitly inside a mapped external crate: step cleanly within it.
-                        topSource != null && !topIsToolchain && !sameVisibleLine
+                        topSource != null && top.line > 0 && !topIsToolchain && !sameVisibleLine
                     } else {
-                        (visibleSource?.user == true && !sameVisibleLine) ||
-                            (topSource != null && !topIsExternal && !sameVisibleLine)
+                        (visibleSource?.user == true && visible != null && visible.line > 0 && !sameVisibleLine) ||
+                            (topSource != null && top.line > 0 && !topIsExternal && !sameVisibleLine)
                     }
                 }
             }
-            SourceStep.INTO -> topSource != null && !topIsToolchain
+            SourceStep.INTO -> topSource != null && top.line > 0 && !topIsToolchain
             else -> true
         }
 
@@ -180,19 +203,49 @@ internal class SourceStepping(
         }
 
         // Escape an accidentally entered non-inline callee (physical frame) via safe return breakpoint
-        // when possible; over an inline expansion, continue with statement Step Over.
+        // when possible; over an inline expansion, jump past large inlined calls via DWARF CFG exits.
         if (!RustStackPolicy.isInline(top) && (enteredPhysicalCallee || plan.step == SourceStep.INTO)) {
             if (onEscapePhysicalCallee != null && StepOutPlan.forPhysicalCallee(plan.thread, frames) != null) {
                 plan.sent++
                 plan.awaitingCalleeEscape = true
+                lastStepNotice = null
                 onEscapePhysicalCallee.invoke(plan.thread, frames)
                 return true
             }
             issue(plan, SourceStep.OUT)
             return true
         }
+        if (plan.step == SourceStep.OVER && plan.origin.isUser &&
+            RustStackPolicy.isInline(top) && topSource?.user != true &&
+            sameVisibleLine && tryInlineEscape(plan, frames)
+        ) {
+            return true
+        }
         issue(plan, SourceStep.OVER)
         return true
+    }
+
+    private fun tryInlineEscape(plan: Active, frames: List<DapStackFrame>): Boolean {
+        val escape = onEscapeInlineCallee ?: return false
+        if (plan.inlineEscapes >= MAX_INLINE_ESCAPES) return false
+        val fallback: () -> Unit = {
+            synchronized(this) {
+                if (active === plan) {
+                    plan.awaitingCalleeEscape = false
+                    issue(plan, SourceStep.OVER)
+                }
+            }
+        }
+        plan.awaitingCalleeEscape = true
+        lastStepNotice = null
+        val started = escape(plan.thread, frames, plan.origin, fallback)
+        if (started) {
+            plan.sent++
+            plan.inlineEscapes++
+            return true
+        }
+        plan.awaitingCalleeEscape = false
+        return false
     }
 
     private fun issue(plan: Active, step: SourceStep) {
@@ -210,6 +263,7 @@ internal class SourceStepping(
     companion object {
         const val MAX_REQUESTS = 8
         const val MAX_OVER_REQUESTS = 32
+        const val MAX_INLINE_ESCAPES = 4
         private val fault = Regex("hard.?fault|memmanage|bus.?fault|usage.?fault|default.?handler|panic|exception",
             RegexOption.IGNORE_CASE)
         private val stopPc = Regex("0x[0-9a-f]+", RegexOption.IGNORE_CASE)

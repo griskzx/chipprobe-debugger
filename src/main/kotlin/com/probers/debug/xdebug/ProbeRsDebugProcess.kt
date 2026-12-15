@@ -128,6 +128,8 @@ class ProbeRsDebugProcess(
         }
     }, onEscapePhysicalCallee = { tid, frames ->
         physicalStepOut.startCalleeEscape(tid, frames)
+    }, onEscapeInlineCallee = { tid, frames, _, onFallback ->
+        tryStartInlineEscape(tid, frames, onFallback)
     }, onFilterLimitReached = { step, count ->
         if (step == SourceStep.OVER && !stoppedFlag.get()) {
             val hint = message("tier3.step.limit", count)
@@ -342,14 +344,63 @@ class ProbeRsDebugProcess(
         )
     }
 
+    private fun tryStartInlineEscape(
+        tid: Int,
+        frames: List<DapStackFrame>,
+        onFallback: () -> Unit
+    ): Boolean {
+        if (!dapClient.capabilities.supportsInstructionBreakpoints) return false
+        val elfPath = settings.programBinary.takeIf { it.isNotBlank() } ?: return false
+        val top = frames.firstOrNull() ?: return false
+        if (!RustStackPolicy.isInline(top)) return false
+        val sources = frames.map(resolver::source)
+        if (sources.firstOrNull()?.user == true) return false
+        val visibleIdx = RustStackPolicy.preferredFrame(frames, sources, preferUserOverInlineExternal = true)
+        if (visibleIdx <= 0) return false
+        val visible = frames.getOrNull(visibleIdx) ?: return false
+        if (sources.getOrNull(visibleIdx)?.user != true || visible.line < 1) return false
+
+        val physicalIdx = (visibleIdx until frames.size).firstOrNull { !RustStackPolicy.isInline(frames[it]) }
+            ?: return false
+        val inlineDepthOfVisible = (visibleIdx until physicalIdx).count { RustStackPolicy.isInline(frames[it]) }
+        val targetInlineDepth = inlineDepthOfVisible + 1
+
+        val triple = settings.cargoTargetTriple
+        val allowThumbCaller = triple.isBlank() || triple.startsWith("thumb", ignoreCase = true) ||
+            triple.startsWith("arm", ignoreCase = true)
+        val physicalCaller = if (allowThumbCaller) {
+            frames.drop(physicalIdx + 1).firstOrNull { !RustStackPolicy.isInline(it) }
+        } else {
+            null
+        }
+        val callerReturnCandidate = physicalCaller?.instructionPointerReference
+            ?.let(StepOutPlan::codeAddress)
+            ?.takeIf { it in 2L..0xffff_fffcL && it % 2L == 0L }
+            ?.let { it + 2L }
+
+        val pc = StepOutPlan.codeAddress(top.instructionPointerReference) ?: return false
+        val plan = DwarfInlineExitLocator.findExitPlan(
+            elfFile = File(elfPath),
+            pc = pc,
+            callLine = visible.line,
+            targetInlineDepth = targetInlineDepth,
+            callerReturnCandidate = callerReturnCandidate
+        ) ?: return false
+        physicalStepOut.startInlineExit(tid, plan.targets, onFallback)
+        return true
+    }
+
     override fun startStepOver(context: XSuspendContext?) {
         physicalStepOut.cancel()
-        val origin = captureStepOrigin(context)
+        val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
+        val frames = suspendCtx?.preloadedTopTrace?.stackFrames.orEmpty()
+        val origin = captureStepOrigin(suspendCtx)
         sourceStepping.start(
             SourceStep.OVER,
             activeThreadId.get(),
             ChipProbeSteppingSettings.get().skipLibraryFrames,
-            origin
+            origin,
+            frames
         )
     }
 
@@ -646,6 +697,12 @@ class ProbeRsDebugProcess(
     }
 
     override fun onShowMessage(severity: String, message: String) {
+        if (sourceStepping.isFiltering() &&
+            message.startsWith("Step error @", ignoreCase = true) &&
+            message.contains("Unable to determine target address", ignoreCase = true)
+        ) {
+            return
+        }
         val key = if (severity.contains("error", ignoreCase = true)) {
             ProcessOutputTypes.STDERR
         } else {
