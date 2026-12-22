@@ -58,6 +58,60 @@ Visual embedded Rust hardware debugger plugin for **RustRover** (and JetBrains I
 
 ---
 
+## 调试编译配置建议 (Cargo Profile & Optimization Guide)
+
+在嵌入式 Rust 中，固件的编译优化等级（`Cargo.toml` 中的 `[profile.*]`）会直接决定 **Flash 体积、单步调试体验（步过/步入/步出）、断点命中率以及变量可见性**。如果连 `dev` 调试模式都开启了高优化（例如 `opt-level = "z"` + `lto = true`），编译器会像 C/C++ 的 `-Os -flto` 一样进行跨 crate 内联与指令重排，导致单步光标跳跃或局部变量显示 `<optimized out>`。
+
+### 推荐 `Cargo.toml` 配置
+
+兼顾 **小容量 MCU Flash（如 64–128 KiB）** 与 **流畅单步调试** 的实用写法：第三方依赖按体积压缩，自己的业务 crate 保持不优化并关闭 `dev` 阶段 LTO：
+
+```toml
+[profile.dev]
+debug = 2            # 保留完整 DWARF 调试符号（仅存放在电脑端 ELF 中，不占芯片 Flash/RAM）
+opt-level = 0        # 自己代码不优化，逐行单步最线性；若 Flash 实在放不下可改为 1
+lto = false          # 调试期关闭 LTO，保持增量编译速度并减少跨 crate 内联
+
+[profile.dev.package."*"]
+opt-level = "z"      # 所有第三方依赖（HAL / Embassy / cortex-m 等）按最小体积优化
+
+[profile.release]
+debug = 2            # 同样保留符号以便 probe-rs / defmt 解析崩溃栈与日志，不增加烧录体积
+opt-level = "z"      # 优先压缩 Flash 体积（若更看重算力/实时性可改用 2 或 3）
+lto = true           # 开启全程序链接时优化（Fat LTO），进一步缩小固件体积
+codegen-units = 1    # 单代码生成单元，最大化优化效果（编译稍慢，仅建议用于 release）
+```
+
+> **关于 `lto = true` 的注意**：请尽量不要在 `[profile.dev]` 中开启 `lto = true`。Fat LTO 会关闭 Cargo 增量编译、显著拖慢每次改代码后的重编速度，并把 `opt-level = "z"` 的依赖与你的业务代码跨 crate 深度内联在一起。
+
+### 常见 Profile 参数说明与影响
+
+| 参数 / 配置节 | 常见取值 | 作用说明 | 对固件体积与调试的实际影响 |
+| :--- | :--- | :--- | :--- |
+| **`opt-level`** | `0`（默认 dev）<br>`1`<br>`2` / `3`<br>`"s"` / `"z"` | 控制 LLVM 优化强度：<br>`0` 不优化；`1` 基础优化；`2`/`3` 面向速度优化；`"s"`/`"z"` 面向代码体积优化（`"z"` 更激进） | • `0`：单步最线性、变量完整，但 Flash 占用最大。<br>• `1`：折中档，减小明显体积的同时仍较易单步。<br>• `2`/`3`/`"s"`/`"z"`：大量函数内联与指令重排，单步可能跳跃、断点可能漂移、部分变量被优化掉。 |
+| **`debug`** | `false` (`0`)<br>`"line-tables-only"`<br>`1` (`"limited"`)<br>`2` (`true` / `"full"`) | 控制写入 ELF 文件的 DWARF 调试信息详尽程度 | **DWARF 信息只保存在宿主机 `.elf` 中，不会烧录进芯片 Flash/RAM**。<br>嵌入式项目建议 `dev` 与 `release` 都保持 `debug = 2`，否则无法源码断点和查看变量，`defmt`/回溯也会受限。 |
+| **`lto`** | `false`<br>`"thin"`<br>`true` (`"fat"`)<br>`"off"` | 链接时优化（Link-Time Optimization），跨 crate 合并优化与死代码消除 | • `false`：编译最快、跨 crate 调用边界清晰，适合 `dev`。<br>• `"thin"`：并行 LTO，体积与编译耗时折中。<br>• `true`（Fat LTO）：体积最小，但链接慢、内联重、禁用增量编译，适合 `release`。 |
+| **`[profile.dev.package."*"]`** | `opt-level = "z"` 等 | Cargo **Profile Override** 语法：仅对所有外部依赖 crate 生效，不影响当前工作区成员自身代码 | 解决嵌入式最常见的“不开优化 Flash 装不下，开了优化自己代码没法单步”的矛盾；依赖体积小、业务代码依然逐行可调。 |
+| **`codegen-units`** | `1` ~ `256` | 每个 crate 拆分并行代码生成的单元数 | 设为 `1` 可释放更多跨模块优化并进一步减小 Flash，但编译更慢；推荐仅在 `[profile.release]` 使用。 |
+| **`incremental`** | `true` / `false` | 增量编译缓存 | `dev` 默认为 `true` 可加快二次编译；开启 `lto = true` 时 Cargo 会自动禁用增量编译。 |
+| **`strip`** | `"none"`（默认）<br>`"debuginfo"` / `"symbols"` | 从编译产物中剥离调试信息或符号表 | **嵌入式调试切勿开启 `strip`**（不要设为 `true` / `"symbols"`），否则会清除 DWARF 与 RTT/`defmt` 符号表导致无法调试或解析日志。 |
+
+### Embassy / 异步固件调试小贴士
+
+- **入口断点位置**：`#[embassy_executor::main]` 宏本身只展开为一个 `noreturn` 包装函数去启动执行器，真正的业务代码在独立的异步状态机里。请直接把断点打在 `async fn main` **函数体内的业务语句**上并按 `F9` 运行到达。
+- **跨 `.await` 单步**：遇到未就绪的 `.await` 时，异步任务会返回 `Poll::Pending` 将控制权交回执行器（进入 `wfe` 休眠）。跨 `.await` 调试请在 **`.await` 之后的下一行打断点按 `F9`**，或使用 **运行到光标处（`Alt+F9`）**。
+- **硬件断点数量**：例如 Cortex-M0+（如 STM32G0）硬件仅有 4 个 FPB 断点槽位，步过/步出过程也会临时借用槽位；日常调试尽量只保留 1～2 个活动断点。
+
+### 官方文档参考
+
+更多完整参数（如 `panic`、`overflow-checks`、`split-debuginfo`、自定义 profile 继承 `inherits` 等），请参阅 Rust / Cargo 官方文档：
+
+- Cargo Book — Profiles（完整参数手册）：<https://doc.rust-lang.org/cargo/reference/profiles.html>
+- Cargo Book — Profile Overrides（按依赖覆写优化等级）：<https://doc.rust-lang.org/cargo/reference/profiles.html#overrides>
+- The Embedded Rust Book：<https://docs.rust-embedded.org/book/>
+
+---
+
 ## Prerequisites & Local Build
 
 For hardware sessions, use `probe-rs >= 0.30`. If it is on your system `PATH`, check it with `probe-rs --version`. Alternatively, open `Settings | Tools | ChipProbe Debugger` to download an IDE-managed copy in one click or select a custom local executable.
