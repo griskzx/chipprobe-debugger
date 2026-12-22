@@ -21,6 +21,7 @@ import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.model.WireProtocol
+import com.probers.debug.ui.ChipSearchField
 import com.probers.debug.ui.ProbeRsEraseAndDumpDialog
 import org.jdom.Element
 import java.io.File
@@ -114,6 +115,59 @@ class ProbeRsCargoPreviewTest : BasePlatformTestCase() {
         copy.cargoCommand = ""
         assertEquals("", copy.cargoBinaryName)
         assertEquals("", copy.cargoExtraArgs)
+    }
+
+    fun testInlineChipFilteringAndCatalogRefreshPreserveEditing() {
+        val field = ChipSearchField()
+        val stm = ProbeChipTarget("STM32G071GB", "STM32G0")
+        val nrf = ProbeChipTarget("nRF52840_xxAA", "Nordic")
+        val all = listOf(stm, nrf)
+        field.setCatalog(all)
+        assertEquals(all, field.matches())
+        field.replaceSelection("g01")
+        field.caretPosition = 2
+        field.setCatalog(all.reversed())
+        assertEquals(2, field.caretPosition)
+        assertNull(field.selectedText)
+        field.replaceSelection("7")
+        assertEquals("g071", field.text)
+        assertEquals(listOf(stm), field.matches())
+        field.selectAll()
+        field.replaceSelection("nord")
+        assertEquals(listOf(nrf), field.matches())
+        field.choose(field.matches().single())
+        assertEquals(nrf.name, field.text)
+        assertNull(field.selectedText)
+        field.replaceSelection("x")
+        assertTrue(field.matches().isEmpty())
+        field.text = ""
+        assertEquals(all.reversed(), field.matches())
+    }
+
+    fun testApplyAndResetDoNotSelectOrRewindEditableFields() {
+        val config = ProbeRsRunConfiguration(project, factory, "editing").apply {
+            cargoCommand = "build --bin fw"
+            programBinary = "fw.elf"
+            svdFilePath = "fw.svd"
+        }
+        val editor = ProbeRsSettingsEditor(project)
+        Disposer.register(testRootDisposable, editor)
+        val fields = UIUtil.uiTraverser(editor.component).filter(JTextField::class.java).toList()
+        editor.resetFrom(config)
+        editor.applyTo(config)
+        for (initial in listOf(config.cargoCommand, config.programBinary, config.svdFilePath)) {
+            val field = fields.single { it.text == initial }
+            val pos = initial.indexOf("fw")
+            field.caretPosition = pos
+            for (c in "adb") {
+                field.replaceSelection(c.toString())
+                editor.applyTo(config)
+                editor.resetFrom(config)
+                assertNull(field.selectedText)
+            }
+            assertEquals(initial.replace("fw", "adbfw"), field.text)
+            assertEquals(pos + 3, field.caretPosition)
+        }
     }
 
     fun testCatalogChecksExactChipAndRejectsUnlistedChipInRunConfiguration() {

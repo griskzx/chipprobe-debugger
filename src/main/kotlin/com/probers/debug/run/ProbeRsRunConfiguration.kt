@@ -37,10 +37,7 @@ import com.probers.debug.project.CargoEmbeddedDetector
 import org.jdom.Element
 import java.io.File
 import java.nio.charset.StandardCharsets
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.util.ThrowableComputable
 import javax.swing.SwingUtilities
-import com.probers.debug.model.ProbeChipTarget
 
 class ProbeRsConfigurationType : ConfigurationTypeBase(
     ID,
@@ -518,11 +515,11 @@ class ProbeRsRunConfiguration(
         if (chip.isBlank()) throw RuntimeConfigurationError(message("chip.required"))
         val executable = ProbeRsCliService.resolveExecutable(probeRsExecutable, env, envData.isPassParentEnvs, effectiveWorkingDirectory())
         if (!File(executable).isFile) return chip.trim()
-        val catalog = ProbeRsCliService.cachedChips(executable) ?: if (SwingUtilities.isEventDispatchThread()) {
-            ProgressManager.getInstance().runProcessWithProgressSynchronously(
-                ThrowableComputable<List<ProbeChipTarget>, RuntimeException> { ProbeRsCliService.listChips(executable, env, envData.isPassParentEnvs) },
-                message("chip.loading"), true, project)
-        } else ProbeRsCliService.listChips(executable, env, envData.isPassParentEnvs)
+        // Editor snapshots run on the EDT. The editor loads missing catalogs asynchronously,
+        // and the program runner performs full validation on its background thread.
+        val catalog = ProbeRsCliService.cachedChips(executable)
+            ?: if (SwingUtilities.isEventDispatchThread()) return chip.trim()
+            else ProbeRsCliService.listChips(executable, env, envData.isPassParentEnvs)
         return ProbeRsCliService.canonicalChip(chip, catalog)
             ?: throw RuntimeConfigurationError(message("chip.unsupported", chip))
     }

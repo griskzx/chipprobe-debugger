@@ -22,7 +22,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.ColoredListCellRenderer
-import com.intellij.ui.ComboboxSpeedSearch
+import com.probers.debug.ui.ChipSearchField
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.TitledSeparator
@@ -68,7 +68,6 @@ import javax.swing.JSpinner
 import javax.swing.SpinnerNumberModel
 import javax.swing.Timer
 import javax.swing.event.DocumentEvent
-import javax.swing.plaf.basic.BasicComboBoxEditor
 
 internal fun cargoBuildFields(command: ExpandableTextField, profile: JBLabel): JPanel =
     JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
@@ -130,7 +129,6 @@ internal fun probeSelectionRow(
 
 internal fun chipSelectionRow(
     chipCombo: JComponent,
-    searchButton: JComponent,
     sniffButton: JComponent,
     autoFillLink: JComponent,
     errorLabel: JComponent
@@ -138,8 +136,7 @@ internal fun chipSelectionRow(
     val minHeight = chipCombo.minimumSize?.height ?: chipCombo.preferredSize?.height ?: JBUI.scale(28)
     chipCombo.minimumSize = Dimension(JBUI.scale(150), minHeight)
     val actions = rightAlignedActionStrip(
-        searchButton to 0,
-        sniffButton to 6,
+        sniffButton to 0,
         autoFillLink to 10
     )
     return JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
@@ -325,42 +322,12 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         envData = EnvironmentVariablesData.DEFAULT
     }
 
-    private val chipEditorField = JBTextField().apply {
-        emptyText.text = message("cmd.chip.placeholder")
-    }
-    private val chipComboModel = DefaultComboBoxModel<String>()
-    private val chipSeriesMap = LinkedHashMap<String, String>()
+    private val chipEditorField = ChipSearchField { loadChipCatalogAsync() }
     private var cachedChipTargets: List<ProbeChipTarget> = emptyList()
     private var currentCatalog = false
     private val chipErrorLabel = JBLabel().apply {
         foreground = com.intellij.ui.JBColor.namedColor("Label.errorForeground", com.intellij.ui.JBColor.RED)
         isVisible = false
-    }
-
-    private val chipCombo = ComboBox(chipComboModel).apply {
-        isEditable = true
-        prototypeDisplayValue = "STM32H743ZITx_CM7_EXAMPLE"
-        editor = object : BasicComboBoxEditor() {
-            override fun createEditorComponent(): javax.swing.JTextField = chipEditorField
-        }
-        renderer = object : ColoredListCellRenderer<String>() {
-            override fun customizeCellRenderer(
-                list: JList<out String>,
-                value: String?,
-                index: Int,
-                selected: Boolean,
-                hasFocus: Boolean
-            ) {
-                val chipName = value.orEmpty()
-                if (chipName.isEmpty()) return
-                icon = ProbeIcons.Mcu
-                append(chipName, SimpleTextAttributes.REGULAR_ATTRIBUTES)
-                chipSeriesMap[chipName]?.let { series ->
-                    append("  $series", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
-                }
-            }
-        }
-        ComboboxSpeedSearch.installSpeedSearch(this) { it }
     }
 
     private val projectProbe = ChipProbeProjectProbeService.get(project)
@@ -455,11 +422,6 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         addActionListener { refreshProbeListAsync(userInitiated = true) }
     }
 
-    private val chipSearchButton = JButton(message("cmd.chip.search"), AllIcons.Actions.Find).apply {
-        toolTipText = message("cmd.chip.search.tip")
-        addActionListener { openChipSearchPopup(this) }
-    }
-
     private val sniffMcuButton = JButton(message("cmd.chip.connection"), ProbeIcons.UsbProbe).apply {
         toolTipText = message("cmd.chip.connection.tip")
         addActionListener { triggerMcuSniffInEditor() }
@@ -550,7 +512,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             toolTipText = message("cmd.autofill.tip")
         }
 
-        val chipRow = chipSelectionRow(chipCombo, chipSearchButton, sniffMcuButton, autoFillLink, chipErrorLabel)
+        val chipRow = chipSelectionRow(chipEditorField, sniffMcuButton, autoFillLink, chipErrorLabel)
 
         val wireRow = wireOptionsRow(
             modeCombo = modeCombo,
@@ -577,7 +539,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         chipEditorField.addFocusListener(object : java.awt.event.FocusAdapter() {
             override fun focusLost(e: java.awt.event.FocusEvent) {
                 val name = ProbeRsCliService.canonicalChip(chipEditorField.text, cachedChipTargets)
-                if (currentCatalog && name != null && name != chipEditorField.text) chipEditorField.text = name
+                if (currentCatalog && name != null && name != chipEditorField.text) chipEditorField.setChip(name)
             }
         })
         commandField.document.addDocumentListener(object : DocumentAdapter() {
@@ -659,6 +621,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
     override fun disposeEditor() {
         disposed.set(true)
+        chipEditorField.dismiss()
         catalogTimer.stop()
         super.disposeEditor()
     }
@@ -903,7 +866,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         }, threadName).apply { isDaemon = true; start() }
     }
 
-    private fun loadChipCatalogAsync(onLoaded: ((List<ProbeChipTarget>) -> Unit)? = null) {
+    private fun loadChipCatalogAsync() {
         catalogTimer.stop()
         val seq = chipLoadSeq.incrementAndGet()
         withEditorEnvironment("chipprobe-chip-catalog-loader") { exe, effectiveEnv, passParent ->
@@ -915,88 +878,11 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             runOnEdtModalSafe {
                 if (seq != chipLoadSeq.get()) return@runOnEdtModalSafe
                 currentCatalog = true
-                chipSearchButton.isEnabled = true
-                if (chips !== cachedChipTargets) {
-                    cachedChipTargets = chips
-                    val savedText = chipEditorField.text
-                    chipSeriesMap.clear()
-                    chipComboModel.removeAllElements()
-                    for (c in chips) {
-                        chipSeriesMap[c.name] = c.series
-                        chipComboModel.addElement(c.name)
-                    }
-                    chipEditorField.text = savedText
-                }
+                cachedChipTargets = chips
+                chipEditorField.setCatalog(chips)
                 updateChipError()
-                onLoaded?.invoke(chips)
             }
         }
-    }
-
-    private fun openChipSearchPopup(anchor: Component) {
-        val exe = currentProbeRsExecutable()
-        chipSearchButton.isEnabled = false
-        loadChipCatalogAsync { chips ->
-            chipSearchButton.isEnabled = true
-            if (!anchor.isShowing) return@loadChipCatalogAsync
-            if (chips.isEmpty()) {
-                Messages.showWarningDialog(
-                    project,
-                    message("cmd.chip.list.failure", exe),
-                    message("cmd.chip.list.title")
-                )
-            } else {
-                showChipChooserPopup(anchor, chips)
-            }
-        }
-    }
-
-    private fun showChipChooserPopup(anchor: Component, allChips: List<ProbeChipTarget>) {
-        if (!anchor.isShowing) return
-        val currentChip = chipEditorField.text.trim()
-        val orderedChips = if (currentChip.isNotEmpty()) {
-            val prioritized = ProbeRsCliService.searchChipTargets(currentChip, allChips, limit = 0)
-            if (prioritized.isNotEmpty()) {
-                (prioritized + allChips).distinctBy { it.name }
-            } else {
-                allChips
-            }
-        } else {
-            allChips
-        }
-
-        val renderer = object : ColoredListCellRenderer<ProbeChipTarget>() {
-            override fun customizeCellRenderer(
-                list: JList<out ProbeChipTarget>,
-                value: ProbeChipTarget?,
-                index: Int,
-                selected: Boolean,
-                hasFocus: Boolean
-            ) {
-                val item = value ?: return
-                icon = ProbeIcons.Mcu
-                append(item.name, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
-                if (item.series.isNotBlank()) {
-                    append("   ${item.series}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                }
-            }
-        }
-
-        val builder = JBPopupFactory.getInstance()
-            .createPopupChooserBuilder(orderedChips)
-            .setTitle(message("cmd.chip.list.choose", allChips.size))
-            .setRenderer(renderer)
-            .setFilterAlwaysVisible(true)
-            .setNamerForFiltering { "${it.name} ${it.series}" }
-            .setItemChosenCallback { chosen ->
-                chipEditorField.text = chosen.name
-            }
-
-        orderedChips.firstOrNull { it.name.equals(currentChip, ignoreCase = true) }?.let {
-            builder.setSelectedValue(it, true)
-        }
-
-        builder.createPopup().showUnderneathOf(anchor)
     }
 
     private fun autoDetectFromWorkspace(anchor: Component) {
@@ -1091,7 +977,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private fun applyAutoFillCandidate(candidate: AutoFillCandidate) {
         val chosen = candidate.cargoProject
         workDirField.text = chosen.projectDir
-        chipEditorField.text = chosen.chip.orEmpty()
+        chipEditorField.setChip(chosen.chip.orEmpty())
         commandField.text = FirmwareCargoCommand.discovered(chosen.name, candidate.binaryName, chosen.targetTriple,
             chosen.binaryRequiredFeatures[candidate.binaryName].orEmpty())
         commandField.caretPosition = 0
@@ -1156,26 +1042,26 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         when {
             rawExe.isEmpty() || rawExe.equals("probe-rs", ignoreCase = true) || rawExe.equals("probe-rs.exe", ignoreCase = true) -> {
                 probeToolchainSourceCombo.selectedItem = EditorToolchainSource.FOLLOW_OR_AUTO
-                probeExeField.text = ""
+                if (probeExeField.text != "") probeExeField.text = ""
             }
             rawExe.equals(ProbeRsToolchainManager.MANAGED_SENTINEL, ignoreCase = true) -> {
                 probeToolchainSourceCombo.selectedItem = EditorToolchainSource.IDE_MANAGED
-                probeExeField.text = ""
+                if (probeExeField.text != "") probeExeField.text = ""
             }
             else -> {
                 probeToolchainSourceCombo.selectedItem = EditorToolchainSource.CUSTOM_BINARY
-                probeExeField.text = rawExe
+                if (probeExeField.text != rawExe) probeExeField.text = rawExe
             }
         }
         updateProbeToolchainRowState()
         resetCargoFieldsFrom(s)
-        chipEditorField.text = s.chip
+        chipEditorField.setChip(s.chip)
         selectProbe(s.probeSelector)
         protocolCombo.selectedItem = s.wireProtocol
         speedSpinner.value = s.speedKhz
         coreSpinner.value = s.coreIndex
-        elfPathField.text = s.programBinary
-        svdPathField.text = s.svdFilePath
+        if (elfPathField.text != s.programBinary) elfPathField.text = s.programBinary
+        if (svdPathField.text != s.svdFilePath) svdPathField.text = s.svdFilePath
         connectUnderResetCheck.isSelected = s.connectUnderReset
         flashCheck.isSelected = s.flashingEnabled
         flashEraseModeCombo.selectedItem = s.flashEraseMode
@@ -1191,7 +1077,6 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         updateRttControls()
 
         refreshProbeListAsync(userInitiated = false)
-        chipSearchButton.isEnabled = true
         loadChipCatalogAsync()
     }
 
@@ -1221,14 +1106,8 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         chipError()?.let { throw ConfigurationException(it) }
         s.chip = chipEditorField.text.trim()
         s.programBinary = elfPathField.text.trim()
-        if (s.chip.isNotEmpty()) {
-            try {
-                s.chip = if (currentCatalog) ProbeRsCliService.canonicalChip(s.chip, cachedChipTargets) ?: s.chip
-                    else s.validatedChip()
-            } catch (_: com.intellij.execution.configurations.RuntimeConfigurationError) {
-                throw ConfigurationException(message("chip.unsupported", s.chip))
-            }
-        }
+        // The IDE also applies snapshots while typing. Never start a modal chip lookup here.
+        if (currentCatalog) s.chip = ProbeRsCliService.canonicalChip(s.chip, cachedChipTargets) ?: s.chip
         s.probeSelector = probeSelection()
         s.wireProtocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
         s.speedKhz = (speedSpinner.value as? Int) ?: 4000
@@ -1249,13 +1128,15 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
     internal fun resetCargoFieldsFrom(s: ProbeRsRunConfiguration) {
         editedConfiguration = s
-        workDirField.text = s.workingDirectory
-        envComponent.envData = s.envData
-        envComponent.envFilePaths = s.envFilePaths
+        if (workDirField.text != s.workingDirectory) workDirField.text = s.workingDirectory
+        if (envComponent.envData != s.envData) envComponent.envData = s.envData
+        if (envComponent.envFilePaths != s.envFilePaths) envComponent.envFilePaths = s.envFilePaths
         // Installing the IDE's env-file chooser also replaces its field's empty text.
         (envComponent.component.textField as? JBTextField)?.emptyText?.text = message("cmd.env.placeholder")
-        commandField.text = s.cargoCommand
-        commandField.caretPosition = 0
+        if (commandField.text != s.cargoCommand) {
+            commandField.text = s.cargoCommand
+            commandField.caretPosition = 0
+        }
         updatePreviewProfile(ExecutionTargetManager.getActiveTarget(project))
     }
 

@@ -367,7 +367,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
         skipLibraryFrames.isSelected = ChipProbeSteppingSettings.get().skipLibraryFrames
         languageCombo.selectedItem = languageSettings.language
         val envSvc = project.getService(ChipProbeProjectEnvService::class.java)
-        dotEnvFileField.text = envSvc.dotEnvFilePath
+        if (dotEnvFileField.text != envSvc.dotEnvFilePath) dotEnvFileField.text = envSvc.dotEnvFilePath
         terminalGuideCheck.isSelected = envSvc.showTerminalGuideNotice
 
         stopTableEditing()
@@ -378,7 +378,8 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
 
         val tcSvc = ProbeRsToolchainSettings.getInstanceOrNull()
         toolchainModeCombo.selectedItem = tcSvc?.toolchainMode ?: ProbeRsToolchainMode.AUTO_OR_MANAGED
-        customProbePathField.text = tcSvc?.customExecutablePath.orEmpty()
+        val path = tcSvc?.customExecutablePath.orEmpty()
+        if (customProbePathField.text != path) customProbePathField.text = path
         updateToolchainComponentStates()
         refreshToolchainStatusAsync()
     }

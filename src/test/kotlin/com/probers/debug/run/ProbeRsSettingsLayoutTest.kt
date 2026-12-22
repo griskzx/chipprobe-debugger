@@ -68,10 +68,9 @@ class ProbeRsSettingsLayoutTest {
             fun msg(key: String) = bundle.getString(key)
 
             val chipCombo = ComboBox(arrayOf("STM32G071GB")).apply { prototypeDisplayValue = "STM32H743ZITx_CM7_EXAMPLE" }
-            val searchBtn = JButton(msg("cmd.chip.search"))
             val sniffBtn = JButton(msg("cmd.chip.connection"))
             val autoFill = ActionLink(msg("cmd.autofill")) {}
-            val chipRow = chipSelectionRow(chipCombo, searchBtn, sniffBtn, autoFill, JBLabel())
+            val chipRow = chipSelectionRow(chipCombo, sniffBtn, autoFill, JBLabel())
 
             val modeCombo = ComboBox(arrayOf(msg("cmd.mode.launch"), msg("cmd.mode.attach")))
             val protocolCombo = ComboBox(WireProtocol.entries.toTypedArray())
