@@ -57,6 +57,19 @@ internal object RustStackPolicy {
         return 0
     }
 
+    /**
+     * Checks whether the active execution frame chain (top inline frames through the first
+     * physical frame) is inside Embassy's idle/polling loop rather than a user task activation.
+     */
+    fun isAtExecutorWait(frames: List<DapStackFrame>): Boolean {
+        if (frames.isEmpty()) return false
+        val firstPhysical = frames.indexOfFirst { !isInline(it) }.let { if (it < 0) frames.lastIndex else it }
+        for (index in 0..firstPhysical) {
+            if (atExecutorWait(frames[index])) return true
+        }
+        return false
+    }
+
     fun atExecutorWait(frame: DapStackFrame): Boolean {
         val path = frame.source?.path?.replace('\\', '/') ?: return false
         if (!executorPath.containsMatchIn(path)) return false
@@ -119,17 +132,21 @@ internal data class StepOutPlan(
     private val origin: DapStackFrame,
     private val caller: DapStackFrame,
     private val activationsAtThisCallSite: Int,
-    val requestsSent: Int = 1
+    val requestsSent: Int = 1,
+    private val lastPc: Long? = codeAddress(origin.instructionPointerReference)
 ) {
     fun retry(event: DapStoppedEvent, frames: List<DapStackFrame>): StepOutPlan? {
         if (requestsSent >= 8 || event.threadId != threadId || !event.reason.equals("step", true) ||
             event.hitBreakpointIds.isNotEmpty()) return null
         val top = frames.firstOrNull() ?: return null
+        val currentPc = codeAddress(top.instructionPointerReference)
+        // Abort retrying if probe-rs failed to advance PC (for instance on a noreturn function).
+        if (currentPc != null && lastPc != null && currentPc == lastPc) return null
         val physical = frames.filterNot(RustStackPolicy::isInline)
         if (countActivations(physical, origin, caller) != activationsAtThisCallSite) return null
         val insideLibrary = RustStackPolicy.isExternalLibrary(top.source?.path)
         if (!sameFunction(top, origin) && !(insideLibrary && (requestsSent > 1 || RustStackPolicy.isInline(top)))) return null
-        return copy(requestsSent = requestsSent + 1)
+        return copy(requestsSent = requestsSent + 1, lastPc = currentPc ?: lastPc)
     }
 
     /**

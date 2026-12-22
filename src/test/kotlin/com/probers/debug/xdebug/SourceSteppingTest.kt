@@ -196,14 +196,25 @@ class SourceSteppingTest {
         val nextDepLine = listOf(defmtCallee.copy(id = 6, line = 41), mainBody21, trampoline)
         assertFalse(controller.stopped(step, nextDepLine, nextDepLine.map(resolver::source), userBreakpoint = false))
 
-        // 4. Hitting the Step Over filter limit reports the diagnostic callback cleanly.
+        // 4. Hitting the Step Over filter limit while PC keeps advancing through inlined code reports the diagnostic callback.
         controller.start(SourceStep.OVER, 1, true, StepOrigin(mainBody22, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 2))
-        val stuckInline = listOf(defmtCallee.copy(name = "init #[inline]"), mainBody22, trampoline)
-        val stuckSources = stuckInline.map(resolver::source)
-        repeat(SourceStepping.MAX_OVER_REQUESTS - 1) {
-            assertTrue(controller.stopped(step, stuckInline, stuckSources, userBreakpoint = false))
+        repeat(SourceStepping.MAX_OVER_REQUESTS - 1) { index ->
+            val advancingInline = listOf(
+                defmtCallee.copy(
+                    name = "init #[inline]",
+                    instructionPointerReference = "0x" + (0x08001312L + index * 2L).toString(16)
+                ),
+                mainBody22,
+                trampoline
+            )
+            assertTrue(controller.stopped(step, advancingInline, advancingInline.map(resolver::source), userBreakpoint = false))
         }
-        assertFalse(controller.stopped(step, stuckInline, stuckSources, userBreakpoint = false))
+        val finalInline = listOf(
+            defmtCallee.copy(name = "init #[inline]", instructionPointerReference = "0x08001390"),
+            mainBody22,
+            trampoline
+        )
+        assertFalse(controller.stopped(step, finalInline, finalInline.map(resolver::source), userBreakpoint = false))
         assertEquals(listOf(SourceStep.OVER to SourceStepping.MAX_OVER_REQUESTS), limitHits)
     }
 
@@ -302,5 +313,75 @@ class SourceSteppingTest {
         assertEquals(0, SourceStepping.virtualInlineStepIntoIndex(afterStepInto, sources, selectedFrameId = 11, skipLibraries = true))
         // Once already at raw row 0 (id=10), virtual step-in returns null so real DAP stepIn runs.
         assertNull(SourceStepping.virtualInlineStepIntoIndex(afterStepInto, sources, selectedFrameId = 10, skipLibraries = true))
+    }
+
+    @Test
+    fun stepOverStopsImmediatelyWhenPcStallsOnNoreturnEntryWrapper() {
+        val sent = mutableListOf<SourceStep>()
+        val stalled = mutableListOf<Pair<SourceStep, String?>>()
+        val limitHits = mutableListOf<Pair<SourceStep, Int>>()
+        val controller = SourceStepping(
+            send = { kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            onFailure = { _, error -> throw AssertionError(error) },
+            onFilterLimitReached = { s, n -> limitHits.add(s to n) },
+            onStalled = { s, frame -> stalled.add(s to frame?.instructionPointerReference) }
+        )
+        val mainFile = temporary.newFolder("embassy_proj", "src").resolve("main.rs").apply { writeText("#[embassy_executor::main]\n") }
+        val resolver = RustSourceResolver(temporary.root.resolve("embassy_proj").path)
+        val entryMain = DapStackFrame(1, "__cortex_m_rt_main", DapSource(path = mainFile.path), 12, instructionPointerReference = "0x08000174")
+        val trampoline = DapStackFrame(2, "__cortex_m_rt_main_trampoline", DapSource(path = mainFile.path), 12, instructionPointerReference = "0x0800016c")
+        val frames = listOf(entryMain, trampoline)
+
+        // Stepping over a noreturn #[embassy_executor::main] wrapper fails in probe-rs without
+        // advancing PC; SourceStepping must stop after the first request instead of retrying 32x.
+        controller.start(
+            SourceStep.OVER,
+            1,
+            true,
+            StepOrigin(entryMain, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 2),
+            initialFrames = frames
+        )
+        assertFalse(controller.stopped(step, frames, frames.map(resolver::source), userBreakpoint = false))
+        assertEquals(listOf(SourceStep.OVER), sent)
+        assertEquals(listOf(SourceStep.OVER to "0x08000174"), stalled)
+        assertTrue(limitHits.isEmpty())
+        assertFalse(controller.isFiltering())
+    }
+
+    @Test
+    fun stepOverStopsWhenEmbassyTaskYieldsToExecutorPollOrWfe() {
+        val sent = mutableListOf<SourceStep>()
+        val controller = SourceStepping(
+            send = { kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            onFailure = { _, error -> throw AssertionError(error) }
+        )
+        val proj = temporary.newFolder("embassy_await_proj")
+        val mainFile = proj.resolve("src/main.rs").apply { parentFile.mkdirs(); writeText("// main\n") }
+        val execDir = temporary.newFolder(".cargo", "registry", "src", "idx", "embassy-executor-0.10.0", "src")
+        val cortexMFile = execDir.resolve("platform/cortex_m.rs").apply {
+            parentFile.mkdirs()
+            writeText("init(self.inner.spawner());\nasm!(\"wfe\");\n")
+        }
+        val rawModFile = execDir.resolve("raw/mod.rs").apply { parentFile.mkdirs(); writeText("// poll\n") }
+        val runQueueFile = execDir.resolve("raw/run_queue.rs").apply { parentFile.mkdirs(); writeText("// queue\n") }
+        val resolver = RustSourceResolver(proj.path)
+
+        val asyncBody = DapStackFrame(1, "____embassy_main_task_inner_function::{closure#0} #[inline]", DapSource(path = mainFile.path), 49, instructionPointerReference = "0x08001c00")
+        val taskPoll = DapStackFrame(2, "TaskStorage::poll", DapSource(path = rawModFile.path), 251, instructionPointerReference = "0x08001c00")
+        val queueHelper = DapStackFrame(3, "RunQueue::dequeue_all #[inline]", DapSource(path = runQueueFile.path), 89, instructionPointerReference = "0x080029fc")
+        val syncPoll = DapStackFrame(4, "SyncExecutor::poll #[inline]", DapSource(path = rawModFile.path), 479, instructionPointerReference = "0x080029fc")
+        val execRun = DapStackFrame(5, "Executor::run<task>", DapSource(path = cortexMFile.path), 2, instructionPointerReference = "0x080029fe")
+
+        // When `.await` returns Poll::Pending, TaskStorage::poll unwinds into SyncExecutor::poll / Executor::run.
+        controller.start(
+            SourceStep.OVER,
+            1,
+            true,
+            StepOrigin(asyncBody, isUser = true, physicalFrameName = "TaskStorage::poll", physicalDepth = 2),
+            initialFrames = listOf(asyncBody, taskPoll, execRun)
+        )
+        val yieldedFrames = listOf(queueHelper, syncPoll, execRun)
+        assertFalse(controller.stopped(step, yieldedFrames, yieldedFrames.map(resolver::source), userBreakpoint = false))
+        assertEquals(listOf(SourceStep.OVER), sent)
     }
 }

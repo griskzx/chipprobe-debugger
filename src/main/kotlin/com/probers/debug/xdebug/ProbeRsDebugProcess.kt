@@ -137,6 +137,21 @@ class ProbeRsDebugProcess(
             session.consoleView?.print(hint + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
                 ?: printConsole(hint + "\n", ProcessOutputTypes.SYSTEM)
         }
+    }, onStalled = { _, frame ->
+        if (!stoppedFlag.get()) {
+            val rawName = frame?.name.orEmpty()
+            val pc = frame?.instructionPointerReference ?: "?"
+            val isNoreturnEntry = rawName.contains("__cortex_m_rt_main") ||
+                rawName.contains("Executor::run") ||
+                rawName == "main"
+            val hint = if (isNoreturnEntry) {
+                message("tier3.step.stalled.entry", RustStackPolicy.frameLabel(rawName), pc)
+            } else {
+                message("tier3.step.stalled", pc)
+            }
+            session.consoleView?.print(hint + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
+                ?: printConsole(hint + "\n", ProcessOutputTypes.SYSTEM)
+        }
     })
     @Volatile
     private var reportedExitCode: Int = 0
@@ -445,6 +460,7 @@ class ProbeRsDebugProcess(
     override fun startStepInto(context: XSuspendContext?) {
         physicalStepOut.cancel()
         val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
+        val frames = suspendCtx?.preloadedTopTrace?.stackFrames.orEmpty()
         val selected = selectedBeforeResume.consume(suspendCtx)
         val skipLibraries = ChipProbeSteppingSettings.get().skipLibraryFrames
         if (tryVirtualInlineStepInto(suspendCtx, selected, skipLibraries)) return
@@ -453,16 +469,18 @@ class ProbeRsDebugProcess(
             SourceStep.INTO,
             activeThreadId.get(),
             skipLibraries,
-            origin
+            origin,
+            frames
         )
     }
 
     override fun startForceStepInto(context: XSuspendContext?) {
         physicalStepOut.cancel()
         val suspendCtx = (context as? ProbeRsSuspendContext) ?: lastStoppedTrace.get()
+        val frames = suspendCtx?.preloadedTopTrace?.stackFrames.orEmpty()
         val selected = selectedBeforeResume.consume(suspendCtx)
         if (tryVirtualInlineStepInto(suspendCtx, selected, skipLibraries = false)) return
-        sourceStepping.start(SourceStep.FORCE_INTO, activeThreadId.get(), false, captureStepOrigin(suspendCtx, selected))
+        sourceStepping.start(SourceStep.FORCE_INTO, activeThreadId.get(), false, captureStepOrigin(suspendCtx, selected), frames)
     }
 
     private fun startStepInstruction() {
@@ -631,7 +649,7 @@ class ProbeRsDebugProcess(
                 stopSummary(event, trace.stackFrames, sources, resolver),
                 revision
             )
-            if (actualTop != null && RustStackPolicy.atExecutorWait(actualTop)) {
+            if (RustStackPolicy.isAtExecutorWait(trace.stackFrames)) {
                 val message = message("debug.await")
                 session.consoleView?.print(message, ConsoleViewContentType.SYSTEM_OUTPUT)
                     ?: printConsole(message, ProcessOutputTypes.SYSTEM)

@@ -25,7 +25,8 @@ internal class SourceStepping(
     private val onFailure: (Int, Throwable) -> Unit,
     private val onEscapePhysicalCallee: ((Int, List<DapStackFrame>) -> Unit)? = null,
     private val onEscapeInlineCallee: ((Int, List<DapStackFrame>, StepOrigin, () -> Unit) -> Boolean)? = null,
-    private val onFilterLimitReached: ((SourceStep, Int) -> Unit)? = null
+    private val onFilterLimitReached: ((SourceStep, Int) -> Unit)? = null,
+    private val onStalled: ((SourceStep, DapStackFrame?) -> Unit)? = null
 ) {
     private data class Active(
         val step: SourceStep,
@@ -33,6 +34,7 @@ internal class SourceStepping(
         val filter: Boolean,
         val origin: StepOrigin,
         val maxRequests: Int,
+        var lastPc: Long? = null,
         var sent: Int = 0,
         var inlineEscapes: Int = 0,
         var awaitingCalleeEscape: Boolean = false
@@ -62,7 +64,18 @@ internal class SourceStepping(
         initialFrames: List<DapStackFrame> = emptyList()
     ) {
         val budget = if (step == SourceStep.OVER) MAX_OVER_REQUESTS else MAX_REQUESTS
-        val plan = Active(step, thread, filtering && step != SourceStep.INSTRUCTION && step != SourceStep.FORCE_INTO, origin, budget)
+        val initialPc = StepOutPlan.codeAddress(
+            initialFrames.firstOrNull()?.instructionPointerReference
+                ?: origin.visibleFrame?.instructionPointerReference
+        )
+        val plan = Active(
+            step = step,
+            thread = thread,
+            filter = filtering && step != SourceStep.INSTRUCTION && step != SourceStep.FORCE_INTO,
+            origin = origin,
+            maxRequests = budget,
+            lastPc = initialPc
+        )
         active = plan
         lastCompleted = null
         val top = initialFrames.firstOrNull()
@@ -174,7 +187,12 @@ internal class SourceStepping(
         val shouldStopHere = when (plan.step) {
             SourceStep.OVER -> {
                 if (plan.origin.isUser) {
-                    if (unmappedInSamePhysical || (enteredPhysicalCallee && topSource?.user != true)) {
+                    if (RustStackPolicy.isAtExecutorWait(frames)) {
+                        // The async task yielded at `.await` and returned to Embassy's executor
+                        // poll/WFE loop; stop here so the user gets the executor-wait hint instead
+                        // of letting the step filter spin inside the executor.
+                        true
+                    } else if (unmappedInSamePhysical || (enteredPhysicalCallee && topSource?.user != true)) {
                         false
                     } else {
                         visibleSource?.user == true && visible != null && visible.line > 0 &&
@@ -200,6 +218,17 @@ internal class SourceStepping(
             active = null
             return false
         }
+        val currentPc = StepOutPlan.codeAddress(top.instructionPointerReference)
+        if (currentPc != null && plan.lastPc != null && currentPc == plan.lastPc) {
+            // Stop immediately when the adapter halts at the exact same PC (e.g. probe-rs refusing
+            // OverStatement on a DW_AT_noreturn entry wrapper such as __cortex_m_rt_main, or a
+            // single-PC spin loop) instead of re-sending identical steps up to maxRequests.
+            val stalledStep = plan.step
+            lastCompleted = CompletedStep(stalledStep, plan.origin)
+            active = null
+            onStalled?.invoke(stalledStep, top)
+            return false
+        }
         if (plan.sent >= plan.maxRequests) {
             val limitedStep = plan.step
             val limitedCount = plan.sent
@@ -207,6 +236,9 @@ internal class SourceStepping(
             active = null
             onFilterLimitReached?.invoke(limitedStep, limitedCount)
             return false
+        }
+        if (currentPc != null) {
+            plan.lastPc = currentPc
         }
 
         // Escape an accidentally entered non-inline callee (physical frame) via safe return breakpoint

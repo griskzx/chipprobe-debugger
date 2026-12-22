@@ -84,9 +84,20 @@ class RustStackPolicyTest {
         }
         assertNull(plan.retry(step.copy(hitBreakpointIds = listOf(4)), stack))
         assertNull(plan.retry(step.copy(threadId = 3), stack))
-        repeat(7) { plan = plan.retry(step, stack)!! }
+        repeat(7) { index ->
+            val advancingStack = listOf(
+                library.copy(instructionPointerReference = "0x" + (0x08004430L + index * 2L).toString(16)),
+                mean,
+                caller
+            )
+            plan = plan.retry(step, advancingStack)!!
+        }
         assertEquals(8, plan.requestsSent)
-        assertNull(plan.retry(step, stack))
+        assertNull(plan.retry(step, listOf(library.copy(instructionPointerReference = "0x08004490"), mean, caller)))
+
+        // Stalling at the exact same PC (e.g. noreturn stepOut failure) terminates retries immediately.
+        val stalledPlan = StepOutPlan.start(2, listOf(mean, caller), temporary.root.path)!!
+        assertNull(stalledPlan.retry(step, listOf(mean, caller)))
     }
 
     @Test
@@ -107,6 +118,9 @@ class RustStackPolicyTest {
         assertFalse(RustStackPolicy.atExecutorWait(executor.copy(line = 1)))
         assertTrue(RustStackPolicy.atExecutorWait(executor.copy(name = "SyncExecutor::poll")))
         assertFalse(RustStackPolicy.atExecutorWait(mean.copy(name = "SyncExecutor::poll")))
+        val taskPoll = frame("TaskStorage::poll", src.parentFile.parentFile.resolve("raw/mod.rs").path, "0x08001bbc")
+        assertFalse(RustStackPolicy.isAtExecutorWait(listOf(mean.copy(name = "main #[inline]"), taskPoll, executor.copy(line = 2))))
+        assertTrue(RustStackPolicy.isAtExecutorWait(listOf(library, executor.copy(line = 2))))
     }
 
     @Test
