@@ -185,6 +185,19 @@ class ProbeRsExplorerRunManagerTest : BasePlatformTestCase() {
         }
         val rendered = panel.tree.cellRenderer.getTreeCellRendererComponent(panel.tree, row(ota), false, false, true, 0, false)
         assertTrue((rendered as ColoredTreeCellRenderer).toolTipText.contains("custom/board.elf"))
+        val toolbarTitles = panel.toolbarActions().getChildren(null).mapNotNull { it.templatePresentation.text }
+        assertTrue(message("explorer.debug") in toolbarTitles)
+        assertFalse(message("explorer.attach") in toolbarTitles)
+        assertTrue(message("explorer.attach.logs") in toolbarTitles)
+
+        // Right-clicking past the end of a short configuration label must still hit that visual row.
+        panel.tree.setSize(600, 400)
+        panel.tree.doLayout()
+        val otaPath = javax.swing.tree.TreePath(row(ota).path)
+        val otaBounds = panel.tree.getPathBounds(otaPath)
+        assertNotNull(otaBounds)
+        assertEquals(otaPath, panel.rowPathAt(otaBounds!!.x + otaBounds.width + 150, otaBounds.y + otaBounds.height / 2))
+
         val actions = mapOf(
             "explorer.build" to ProbeRsExplorerAction.BUILD, "explorer.run" to ProbeRsExplorerAction.RUN,
             "explorer.debug" to ProbeRsExplorerAction.DEBUG, "explorer.attach" to ProbeRsExplorerAction.ATTACH,

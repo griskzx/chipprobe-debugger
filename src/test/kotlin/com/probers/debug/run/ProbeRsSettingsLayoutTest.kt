@@ -132,6 +132,12 @@ class ProbeRsSettingsLayoutTest {
                 catchCheck.x + catchCheck.width <= dialogControlWidth)
             assertTrue("rttRow fits ($locale): ${tsCheck.x + tsCheck.width} <= $dialogControlWidth",
                 tsCheck.x + tsCheck.width <= dialogControlWidth)
+
+            // Column-counted text fields wrapped by fullWidthTextFieldRow stretch to full FormBuilder row width
+            val extraField = ExpandableTextField().apply { columns = 20 }
+            val extraRow = fullWidthTextFieldRow(extraField)
+            layoutRecursively(extraRow, dialogControlWidth)
+            assertEquals("extraArgs field fills full row width ($locale)", dialogControlWidth, extraField.width)
         }
     }
 

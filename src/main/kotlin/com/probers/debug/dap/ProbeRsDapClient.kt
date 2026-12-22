@@ -191,6 +191,11 @@ class ProbeRsDapClient private constructor(
                 addProperty("cwd", normalizeSourcePathForDap(settings.workingDirectory))
             }
             addProperty("chip", settings.chip.trim())
+            // `probe-rs dap-server` accepts `chipDescriptionPath` in SessionConfig JSON, whereas
+            // free-form CLI flags in `probeRsExtraArgs` apply strictly to CLI subcommands.
+            if (settings.chipDescriptionPath.isNotBlank()) {
+                addProperty("chipDescriptionPath", normalizeSourcePathForDap(settings.chipDescriptionPath))
+            }
             if (settings.probeSelector.isNotBlank()) {
                 addProperty("probe", settings.probeSelector.trim())
             }

@@ -26,6 +26,7 @@ import com.probers.debug.model.reflashesOnStart
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
+import com.probers.debug.model.CargoProbeRsRunnerConfig
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.EmbeddedCargoProject
 import com.probers.debug.model.FlashEraseMode
@@ -88,7 +89,9 @@ class ProbeRsRunConfigurationOptions : LocatableRunConfigurationOptions() {
     var connectUnderReset by property(false)
     var flashingEnabled by property(true)
     var flashEraseMode by string("SECTOR_ERASE")
-    var preverifyBeforeFlashing by property(false)
+    // Default on so Debug/Run compares on-chip Flash against the compiled ELF via probe-rs preverify,
+    // skipping flash writes whenever the firmware is unchanged while still resetting from entry.
+    var preverifyBeforeFlashing by property(true)
     var allowEraseAll by property(false)
     var resetAfterFlashing by property(true)
     var haltAfterReset by property(false)
@@ -100,6 +103,9 @@ class ProbeRsRunConfigurationOptions : LocatableRunConfigurationOptions() {
     var rttEnabled by property(true)
     var rttDataFormat by string("Defmt")
     var rttShowTimestamps by property(true)
+    var chipDescriptionPath by string("")
+    var probeRsExtraArgs by string("")
+    var syncedCargoRunner by string("")
 }
 
 class ProbeRsRunConfiguration(
@@ -353,6 +359,58 @@ class ProbeRsRunConfiguration(
         get() = options.rttShowTimestamps
         set(value) { options.rttShowTimestamps = value }
 
+    var chipDescriptionPath: String
+        get() = options.chipDescriptionPath ?: ""
+        set(value) { options.chipDescriptionPath = value }
+
+    var probeRsExtraArgs: String
+        get() = options.probeRsExtraArgs ?: ""
+        set(value) { options.probeRsExtraArgs = value }
+
+    var syncedCargoRunner: String
+        get() = options.syncedCargoRunner ?: ""
+        set(value) { options.syncedCargoRunner = value }
+
+    /**
+     * Resolves [chipDescriptionPath] against [effectiveWorkingDirectory] when relative, returning
+     * an empty string if no custom chip YAML is configured.
+     */
+    fun resolvedChipDescriptionPath(): String =
+        chipDescriptionPath.trim().takeIf(String::isNotEmpty)
+            ?.let { effectiveWorkingDirectory().resolve(it).normalize().path }
+            .orEmpty()
+
+    /**
+     * Reads the active `[target.<...>] runner` from `.cargo/config.toml` for this configuration's
+     * package/working directory and target triple. Strictly read-only.
+     */
+    fun detectCargoRunnerConfig(): CargoProbeRsRunnerConfig? {
+        val workDir = effectiveWorkingDirectory()
+        if (!workDir.isDirectory) return null
+        val args = runCatching { FirmwareCargoCommand.arguments(cargoCommand) }.getOrDefault(emptyList())
+        val selection = CargoBuildSelection(workDir, args)
+        val packageDir = selection.selectedPackageDir(cargoBinaryName) ?: selection.manifestDir
+        val triple = selection.targets.singleOrNull() ?: cargoTargetTriple.takeIf(String::isNotBlank)
+        return runCatching { CargoEmbeddedDetector.detectProbeRsRunner(packageDir, triple) }.getOrNull()
+    }
+
+    /**
+     * Synchronizes unoverridden GUI fields one-way from `.cargo/config.toml` (`runner`).
+     * Never writes back to `.cargo/config.toml`. Pass `force = true` to overwrite manual GUI edits.
+     */
+    fun syncFromCargoRunner(
+        force: Boolean = false,
+        detected: CargoProbeRsRunnerConfig? = null
+    ): CargoProbeRsRunnerConfig? {
+        val runner = detected ?: detectCargoRunnerConfig()
+        ProbeRsRunnerSync.applySync(this, runner, force = force)
+        return runner
+    }
+
+    /**
+     * Populates this run configuration from a discovered Cargo embedded firmware target and forces
+     * initial one-way synchronization of any `.cargo/config.toml` `probe-rs` runner options.
+     */
     fun applyDetectedProject(detected: EmbeddedCargoProject, selectedBin: String? = null) {
         workingDirectory = detected.projectDir
         chip = detected.chip.orEmpty()
@@ -363,6 +421,7 @@ class ProbeRsRunConfiguration(
         programBinary = ""
         rttDataFormat = if (detected.usesDefmt) RttDataFormat.DEFMT else RttDataFormat.STRING
         svdFilePath = detected.svdCandidatePath.orEmpty()
+        syncFromCargoRunner(force = true, detected = detected.runnerConfig)
     }
 
     fun resolveEffectiveEnvironment(): Map<String, String> = resolveEffectiveEnvironment(forCargoBuild = programBinary.isBlank())
@@ -441,6 +500,7 @@ class ProbeRsRunConfiguration(
     }
 
     fun toLaunchSettings(builtExecutableOverride: String? = null): ProbeRsLaunchSettings {
+        syncFromCargoRunner(force = false)
         val effectiveEnv = resolveEffectiveEnvironment(forCargoBuild = programBinary.isBlank() || builtExecutableOverride != null)
         val workDir = effectiveWorkingDirectory()
         val effectiveTargetTriple = cargoTargetTriple.ifBlank {
@@ -488,7 +548,9 @@ class ProbeRsRunConfiguration(
                 )
             ),
             envVars = effectiveEnv,
-            passParentEnvs = envData.isPassParentEnvs
+            passParentEnvs = envData.isPassParentEnvs,
+            chipDescriptionPath = resolvedChipDescriptionPath(),
+            probeRsExtraArgs = probeRsExtraArgs.trim()
         )
     }
 
@@ -513,6 +575,14 @@ class ProbeRsRunConfiguration(
 
     internal fun validatedChip(env: Map<String, String> = resolveEffectiveEnvironment()): String {
         if (chip.isBlank()) throw RuntimeConfigurationError(message("chip.required"))
+        val customYaml = resolvedChipDescriptionPath()
+        if (customYaml.isNotEmpty()) {
+            if (!File(customYaml).isFile) {
+                throw RuntimeConfigurationError(message("chip.yaml.missing", customYaml))
+            }
+            // Built-in `probe-rs chip list` does not accept --chip-description-path, so custom targets bypass it.
+            return chip.trim()
+        }
         val executable = ProbeRsCliService.resolveExecutable(probeRsExecutable, env, envData.isPassParentEnvs, effectiveWorkingDirectory())
         if (!File(executable).isFile) return chip.trim()
         // Editor snapshots run on the EDT. The editor loads missing catalogs asynchronously,
@@ -577,6 +647,10 @@ class ProbeRsRunConfiguration(
                 add(subcommand)
                 add("--chip")
                 add(settings.chip)
+                if (settings.chipDescriptionPath.isNotBlank()) {
+                    add("--chip-description-path")
+                    add(settings.chipDescriptionPath)
+                }
                 if (settings.probeSelector.isNotBlank()) {
                     add("--probe")
                     add(settings.probeSelector)
@@ -593,11 +667,13 @@ class ProbeRsRunConfiguration(
                 if (settings.reflashesOnStart && settings.allowEraseAll) {
                     add("--allow-erase-all")
                 }
-                if (settings.reflashesOnStart && settings.catchHardfault) {
-                    add("--catch-hardfault")
+                // probe-rs >= 0.28 enables hardfault and reset catch by default on both `run` and `attach`;
+                // pass `--no-catch-*` explicitly to disable them instead of emitting deprecated `--catch-*` flags.
+                if (!settings.catchHardfault) {
+                    add("--no-catch-hardfault")
                 }
-                if (settings.reflashesOnStart && settings.catchReset) {
-                    add("--catch-reset")
+                if (!settings.catchReset) {
+                    add("--no-catch-reset")
                 }
                 if (subcommand == "run") {
                     when (settings.flashEraseMode) {
@@ -612,7 +688,16 @@ class ProbeRsRunConfiguration(
                         add("--verify")
                     }
                 }
+                val trailingArgs = ProbeRsRunnerSync.appendFilteredExtraArgs(
+                    dest = this,
+                    subcommand = subcommand,
+                    rawExtraArgs = settings.probeRsExtraArgs,
+                    hasChipDescriptionPath = settings.chipDescriptionPath.isNotBlank(),
+                    emittedNoCatchHardfault = !settings.catchHardfault,
+                    emittedNoCatchReset = !settings.catchReset
+                )
                 add(settings.programBinary)
+                addAll(trailingArgs)
             }
         }
     }

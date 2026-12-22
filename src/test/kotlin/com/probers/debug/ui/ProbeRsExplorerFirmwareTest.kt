@@ -84,7 +84,7 @@ class ProbeRsExplorerFirmwareTest : BasePlatformTestCase() {
             assertEquals("-p fw --features trace", firmware.cargoExtraArgs)
             assertEquals("alternate", firmware.envVars["LAYOUT"])
             assertEquals(listOf("download", "--chip", "STM32F439ZI", "--protocol", "jtag", "--speed", "780",
-                "--probe", "0483:374b:variant", "--restore-unwritten", "--verify", elf.path),
+                "--probe", "0483:374b:variant", "--restore-unwritten", "--preverify", "--verify", elf.path),
                 ProbeRsExplorerOperations.flashDownloadArguments(firmware))
 
             order.clear()

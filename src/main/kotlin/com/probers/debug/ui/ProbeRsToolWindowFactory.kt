@@ -19,6 +19,9 @@ import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.SimpleToolWindowPanel
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.openapi.vfs.newvfs.BulkFileListener
+import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.ColoredTreeCellRenderer
@@ -38,6 +41,7 @@ import com.probers.debug.icons.ProbeIcons
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.ProbeInfo
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.run.ProbeRsCargoBuildRunner
 import com.probers.debug.run.ProbeRsConfigurationType
 import com.probers.debug.run.ProbeRsRunConfiguration
 import java.awt.Component
@@ -120,6 +124,48 @@ internal class ProbeRsTargetExplorerPanel(
             override fun runConfigurationChanged(settings: RunnerAndConfigurationSettings) = scheduleSync()
             override fun stateLoaded(manager: RunManager, isFirstLoad: Boolean) = scheduleSync()
         })
+        subscription.subscribe(VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
+            override fun after(events: List<VFileEvent>) {
+                if (events.any(::isCargoConfigEvent)) syncRunnersFromCargoConfigAsync()
+            }
+        })
+    }
+
+    private fun isCargoConfigEvent(event: VFileEvent): Boolean {
+        val normalized = event.path.replace('\\', '/')
+        return normalized.endsWith("/.cargo/config.toml") || normalized.endsWith("/.cargo/config")
+    }
+
+    /**
+     * Reads updated `.cargo/config.toml` runners on a pooled thread and applies one-way sync onto
+     * saved IDE configurations on a write-safe EDT turn, refreshing the sidebar if any summary changed.
+     */
+    private fun syncRunnersFromCargoConfigAsync() {
+        val app = ApplicationManager.getApplication()
+        val configs = manager.getConfigurationSettingsList(type)
+            .mapNotNull { it.configuration as? ProbeRsRunConfiguration }
+        if (configs.isEmpty()) return
+        app.executeOnPooledThread {
+            if (project.isDisposed || disposed) return@executeOnPooledThread
+            val detected = configs.map { it to it.detectCargoRunnerConfig() }
+            app.invokeLater({
+                if (project.isDisposed || disposed) return@invokeLater
+                var updated = false
+                for ((cfg, runner) in detected) {
+                    val beforeChip = cfg.chip
+                    val beforeExtra = cfg.probeRsExtraArgs
+                    val beforeYaml = cfg.chipDescriptionPath
+                    val beforeSpeed = cfg.speedKhz
+                    cfg.syncFromCargoRunner(force = false, detected = runner)
+                    if (beforeChip != cfg.chip || beforeExtra != cfg.probeRsExtraArgs ||
+                        beforeYaml != cfg.chipDescriptionPath || beforeSpeed != cfg.speedKhz
+                    ) {
+                        updated = true
+                    }
+                }
+                if (updated) scheduleSync()
+            }, ProbeRsCargoBuildRunner.writeSafeModality())
+        }
     }
 
     override fun dispose() {
@@ -293,18 +339,35 @@ internal class ProbeRsTargetExplorerPanel(
         }
         tree.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
-                if (e.clickCount != 2 || !SwingUtilities.isLeftMouseButton(e) || tree.getPathForLocation(e.x, e.y) == null) return
-                when (val item = selection()) {
+                val path = rowPathAt(e.x, e.y) ?: return
+                if (e.clickCount != 2 || !SwingUtilities.isLeftMouseButton(e)) return
+                tree.selectionPath = path
+                when (selection()) {
                     is RunnerAndConfigurationSettings -> dispatch(ProbeRsExplorerAction.DEBUG)
                 }
             }
         })
         tree.addMouseListener(object : PopupHandler() {
             override fun invokePopup(comp: Component, x: Int, y: Int) {
-                tree.selectionPath = tree.getPathForLocation(x, y)
+                // Match the full visual row width, not just the text bounds returned by getPathForLocation.
+                val path = rowPathAt(x, y)
+                if (path != null) {
+                    tree.selectionPath = path
+                }
                 ActionManager.getInstance().createActionPopupMenu("ProbeRsExplorerPopup", contextActions()).component.show(comp, x, y)
             }
         })
+    }
+
+    /**
+     * Resolves the tree path whose visual row covers vertical coordinate `y` across the full panel
+     * width, avoiding `getPathForLocation` returning `null` when right-clicking past a short label.
+     */
+    internal fun rowPathAt(x: Int, y: Int): TreePath? {
+        tree.getPathForLocation(x, y)?.let { return it }
+        val closest = tree.getClosestPathForLocation(x, y) ?: return null
+        val bounds = tree.getPathBounds(closest) ?: return null
+        return closest.takeIf { y in bounds.y until (bounds.y + bounds.height) }
     }
 
     private fun selection() = (tree.lastSelectedPathComponent as? DefaultMutableTreeNode)?.userObject
@@ -320,11 +383,18 @@ internal class ProbeRsTargetExplorerPanel(
         !importing && project.basePath != null
     )
 
-    private fun action(key: String, icon: Icon, enabled: (ActionState) -> Boolean = { true }, handler: () -> Unit): AnAction =
-        object : DumbAwareAction(message(key), null, icon) {
+    private fun action(
+        key: String,
+        icon: Icon,
+        enabled: (ActionState) -> Boolean = { true },
+        tipKey: String? = null,
+        handler: () -> Unit
+    ): AnAction =
+        object : DumbAwareAction(message(key), tipKey?.let(::message), icon) {
             override fun getActionUpdateThread() = ActionUpdateThread.BGT
             override fun update(e: AnActionEvent) {
                 e.presentation.text = message(key)
+                if (tipKey != null) e.presentation.description = message(tipKey)
                 e.presentation.isEnabled = enabled(actionState)
             }
             override fun actionPerformed(e: AnActionEvent) {
@@ -348,12 +418,13 @@ internal class ProbeRsTargetExplorerPanel(
         })
     }
 
-    private fun toolbarActions() = DefaultActionGroup().apply {
+    internal fun toolbarActions() = DefaultActionGroup().apply {
         add(action("explorer.refresh", AllIcons.Actions.Refresh, handler = ::refreshAll))
         addConfigurationActions()
         addImportAction()
         addSeparator()
-        addFirmwareActions()
+        // Keep a single smart Debug button on the toolbar; live non-resetting attach remains in the context menu.
+        addFirmwareActions(includeAttachDebug = false)
         add(object : DefaultActionGroup(message("explorer.hardware"), true) {
             override fun getActionUpdateThread() = ActionUpdateThread.BGT
             override fun update(e: AnActionEvent) {
@@ -376,7 +447,7 @@ internal class ProbeRsTargetExplorerPanel(
         }
         if (selected is RunnerAndConfigurationSettings) {
             addSeparator()
-            addFirmwareActions()
+            addFirmwareActions(includeAttachDebug = true)
         }
         if (selected is ProbeInfo) {
             add(action(if (selected.probeSelector == pinnedProbe) "explorer.unpin" else "explorer.pin", ProbeIcons.UsbProbe) {
@@ -389,7 +460,7 @@ internal class ProbeRsTargetExplorerPanel(
     }
 
     private fun DefaultActionGroup.addImportAction() {
-        add(action("explorer.import", AllIcons.Actions.Download, ActionState::canImport, ::importTargets))
+        add(action("explorer.import", AllIcons.Actions.Download, ActionState::canImport, handler = ::importTargets))
     }
 
     private fun DefaultActionGroup.addSettings() {
@@ -398,12 +469,14 @@ internal class ProbeRsTargetExplorerPanel(
         })
     }
 
-    private fun DefaultActionGroup.addFirmwareActions() {
+    private fun DefaultActionGroup.addFirmwareActions(includeAttachDebug: Boolean) {
         add(operation("explorer.build", AllIcons.Toolwindows.ToolWindowBuild, ProbeRsExplorerAction.BUILD))
         add(operation("explorer.run", AllIcons.Actions.Execute, ProbeRsExplorerAction.RUN))
-        add(operation("explorer.debug", AllIcons.Actions.StartDebugger, ProbeRsExplorerAction.DEBUG))
-        add(operation("explorer.attach", AllIcons.Debugger.AttachToProcess, ProbeRsExplorerAction.ATTACH))
-        add(operation("explorer.attach.logs", ProbeIcons.RttTerminal, ProbeRsExplorerAction.ATTACH_LOGS))
+        add(operation("explorer.debug", AllIcons.Actions.StartDebugger, ProbeRsExplorerAction.DEBUG, tipKey = "explorer.debug.tip"))
+        if (includeAttachDebug) {
+            add(operation("explorer.attach", AllIcons.Debugger.AttachToProcess, ProbeRsExplorerAction.ATTACH, tipKey = "explorer.attach.tip"))
+        }
+        add(operation("explorer.attach.logs", ProbeIcons.RttTerminal, ProbeRsExplorerAction.ATTACH_LOGS, tipKey = "explorer.attach.logs.tip"))
         add(operation("explorer.flash", ProbeIcons.Flash, ProbeRsExplorerAction.FLASH))
         add(operation("explorer.size", ProbeIcons.MemoryMatrix, ProbeRsExplorerAction.SIZE))
     }
@@ -415,8 +488,13 @@ internal class ProbeRsTargetExplorerPanel(
         add(operation("explorer.probeInfo", AllIcons.General.Information, ProbeRsExplorerAction.INFO, hardware = true))
     }
 
-    private fun operation(title: String, icon: Icon, kind: ProbeRsExplorerAction, hardware: Boolean = false) =
-        action(title, icon, { state -> hardware || state.hasConfiguration }) { dispatch(kind) }
+    private fun operation(
+        title: String,
+        icon: Icon,
+        kind: ProbeRsExplorerAction,
+        hardware: Boolean = false,
+        tipKey: String? = null
+    ) = action(title, icon, { state -> hardware || state.hasConfiguration }, tipKey) { dispatch(kind) }
 
     private fun dispatch(kind: ProbeRsExplorerAction) {
         when (val item = selection()) {

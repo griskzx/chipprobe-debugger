@@ -222,11 +222,15 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
 
     private fun hardwareSettings(config: ProbeRsRunConfiguration?, selectedProbe: String?): ProbeRsLaunchSettings {
         if (config != null) {
+            config.syncFromCargoRunner(force = false)
             return ProbeRsLaunchSettings(chip = config.chip, probeSelector = config.probeSelector,
                 workingDirectory = config.effectiveWorkingDirectory().path,
                 probeRsExecutable = config.probeRsExecutable, wireProtocol = config.wireProtocol,
                 speedKhz = config.speedKhz, connectUnderReset = config.connectUnderReset,
-                envVars = config.resolveEffectiveEnvironment(), passParentEnvs = config.envData.isPassParentEnvs)
+                programBinary = config.resolveEffectiveBinaryPath(),
+                envVars = config.resolveEffectiveEnvironment(), passParentEnvs = config.envData.isPassParentEnvs,
+                chipDescriptionPath = config.resolvedChipDescriptionPath(),
+                probeRsExtraArgs = config.probeRsExtraArgs.trim())
         }
         val root = project.basePath?.let(::File)
         val service = project.getService(ChipProbeProjectEnvService::class.java)
@@ -240,15 +244,20 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
         when (action) {
             ProbeRsExplorerAction.SNIFF -> ProbeRsHardwareDialogs.runMcuConnectionSnifferModal(project,
                 board.chip, board.probeSelector, board.wireProtocol, board.speedKhz, board.connectUnderReset,
-                board.probeRsExecutable, board.envVars, board.passParentEnvs, dir)
+                board.probeRsExecutable, board.envVars, board.passParentEnvs, dir,
+                chipDescriptionPath = board.chipDescriptionPath.takeIf(String::isNotBlank))
             ProbeRsExplorerAction.FLASH_MANAGER -> {
                 val dialog = ProbeRsEraseAndDumpDialog(project, board.chip, board.probeSelector, board.wireProtocol,
-                    board.speedKhz, board.connectUnderReset, board.probeRsExecutable, board.envVars, board.passParentEnvs, dir)
+                    board.speedKhz, board.connectUnderReset, board.probeRsExecutable, board.envVars, board.passParentEnvs, dir,
+                    chipDescriptionPath = board.chipDescriptionPath.takeIf(String::isNotBlank),
+                    initialVerifyFirmware = board.programBinary.takeIf(String::isNotBlank),
+                    extraCliArgs = board.probeRsExtraArgs)
                 if (!dialog.showAndGet()) return
                 when (val result = dialog.selectedActionResult) {
                     is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase ->
                         showCommand(result.plan.title, board, result.plan.commandArgs, result.plan.tempPayloadFile)
                     is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback -> showCommand(result.title, board, result.commandArgs)
+                    is ProbeRsEraseAndDumpDialog.DialogActionResult.Verify -> showCommand(result.title, board, result.commandArgs)
                     null -> Unit
                 }
             }
@@ -258,6 +267,7 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                     add(if (reset) "reset" else "info")
                     if (!reset) add("--verbose")
                     if (board.chip.isNotBlank()) { add("--chip"); add(board.chip) }
+                    if (board.chipDescriptionPath.isNotBlank()) { add("--chip-description-path"); add(board.chipDescriptionPath) }
                     if (board.probeSelector.isNotBlank()) { add("--probe"); add(board.probeSelector) }
                     add("--protocol"); add(board.wireProtocol.dapValue.lowercase())
                     if (board.speedKhz > 0) { add("--speed"); add(board.speedKhz.toString()) }
@@ -315,6 +325,7 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
 
         internal fun flashDownloadArguments(s: ProbeRsLaunchSettings) = ProbeRsHardwareOps.buildFlashDownloadArgs(
             s.chip, s.programBinary, s.probeSelector, s.wireProtocol, s.speedKhz, s.connectUnderReset,
-            s.flashEraseMode, s.preverifyBeforeFlashing, s.verifyAfterFlashing, s.allowEraseAll)
+            s.flashEraseMode, s.preverifyBeforeFlashing, s.verifyAfterFlashing, s.allowEraseAll,
+            s.chipDescriptionPath.takeIf(String::isNotBlank), s.probeRsExtraArgs)
     }
 }

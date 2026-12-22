@@ -235,7 +235,31 @@ data class ProbeRsLaunchSettings(
     val rttChannels: List<RttChannelConfig> = listOf(RttChannelConfig(0, "defmt", RttDataFormat.DEFMT, true)),
     val consoleLogLevel: String = "Info",
     val envVars: Map<String, String> = emptyMap(),
-    val passParentEnvs: Boolean = true
+    val passParentEnvs: Boolean = true,
+    val chipDescriptionPath: String = "",
+    val probeRsExtraArgs: String = ""
+)
+
+/**
+ * Parsed `probe-rs` runner options extracted from `.cargo/config.toml` (`[target.<triple>] runner = ...`).
+ * Structured fields drive both CLI and DAP defaults, while unrecognized flags are preserved in `extraArgs`.
+ */
+data class CargoProbeRsRunnerConfig(
+    val sourceFile: String = "",
+    val rawCommand: String = "",
+    val chip: String? = null,
+    val probeSelector: String? = null,
+    val wireProtocol: WireProtocol? = null,
+    val speedKhz: Int? = null,
+    val connectUnderReset: Boolean? = null,
+    val allowEraseAll: Boolean? = null,
+    val flashEraseMode: FlashEraseMode? = null,
+    val preverifyBeforeFlashing: Boolean? = null,
+    val verifyAfterFlashing: Boolean? = null,
+    val catchHardfault: Boolean? = null,
+    val catchReset: Boolean? = null,
+    val chipDescriptionPath: String? = null,
+    val extraArgs: String = ""
 )
 
 data class EmbeddedCargoProject(
@@ -252,7 +276,8 @@ data class EmbeddedCargoProject(
     val targetDirectory: String? = null,
     val workspaceRoot: String? = null,
     val cargoEnv: Map<String, String> = emptyMap(),
-    val binaryRequiredFeatures: Map<String, List<String>> = emptyMap()
+    val binaryRequiredFeatures: Map<String, List<String>> = emptyMap(),
+    val runnerConfig: CargoProbeRsRunnerConfig? = null
 )
 
 enum class DefmtLogLevel {

@@ -128,7 +128,8 @@ object ProbeRsHardwareDialogs {
         probeRsExecutable: String,
         customEnv: Map<String, String>,
         passParentEnvs: Boolean,
-        workDir: File?
+        workDir: File?,
+        chipDescriptionPath: String? = null
     ) {
         var sniffResult: ProbeTargetSniffResult? = null
         ProgressManager.getInstance().run(object : Task.Modal(project, message("hw.detect"), true) {
@@ -144,7 +145,8 @@ object ProbeRsHardwareDialogs {
                     probeRsExecutable = probeRsExecutable,
                     customEnv = customEnv,
                     passParentEnvs = passParentEnvs,
-                    baseDir = workDir
+                    baseDir = workDir,
+                    chipDescriptionPath = chipDescriptionPath
                 )
             }
         })
@@ -225,7 +227,10 @@ class ProbeRsSniffResultDialog(
 }
 
 /**
- * Interactive Keil / CLion Embedded style Flash Erase & Firmware Readback Manager.
+ * Interactive Keil / CLion Embedded style Flash Erase, Firmware Readback, and Flash Verify dialog.
+ *
+ * When a custom `--chip-description-path` YAML is supplied, chip validation verifies YAML file
+ * existence instead of rejecting custom targets absent from `probe-rs chip list`.
  */
 class ProbeRsEraseAndDumpDialog(
     private val project: Project,
@@ -237,7 +242,10 @@ class ProbeRsEraseAndDumpDialog(
     private val probeRsExecutable: String,
     private val customEnv: Map<String, String>,
     private val passParentEnvs: Boolean,
-    private val workDir: File?
+    private val workDir: File?,
+    private val chipDescriptionPath: String? = null,
+    initialVerifyFirmware: String? = null,
+    private val extraCliArgs: String = ""
 ) : DialogWrapper(project, true) {
 
     sealed class DialogActionResult {
@@ -249,6 +257,12 @@ class ProbeRsEraseAndDumpDialog(
             val title: String,
             val commandArgs: List<String>,
             val outputFile: File
+        ) : DialogActionResult()
+
+        data class Verify(
+            val title: String,
+            val commandArgs: List<String>,
+            val firmwareFile: File
         ) : DialogActionResult()
     }
 
@@ -298,6 +312,19 @@ class ProbeRsEraseAndDumpDialog(
         val defaultDir = workDir?.absolutePath ?: project.basePath.orEmpty()
         val defaultName = if (initialChip.isNotBlank()) "${initialChip.lowercase()}-dump.bin" else "firmware-dump.bin"
         text = if (defaultDir.isNotBlank()) File(defaultDir, defaultName).absolutePath else defaultName
+    }
+
+    // Verify tab controls
+    private val verifyFirmwareField = TextFieldWithBrowseButton().apply {
+        addBrowseFolderListener(
+            project,
+            FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor()
+                .withTitle(message("hw.verify.browse"))
+        )
+        (textField as? JBTextField)?.emptyText?.text = message("hw.verify.placeholder")
+        if (!initialVerifyFirmware.isNullOrBlank()) {
+            text = initialVerifyFirmware
+        }
     }
 
     @Volatile
@@ -464,8 +491,19 @@ class ProbeRsEraseAndDumpDialog(
             )
             .panel.apply { border = JBUI.Borders.empty(8) }
 
+        val verifyPanel = FormBuilder.createFormBuilder()
+            .addComponent(TitledSeparator(message("hw.verify.section")))
+            .addLabeledComponent(message("hw.verify.file"), verifyFirmwareField)
+            .addComponent(
+                JBLabel(message("hw.verify.hint")).apply {
+                    foreground = UIUtil.getContextHelpForeground()
+                }
+            )
+            .panel.apply { border = JBUI.Borders.empty(8) }
+
         tabs.addTab(message("hw.erase.tab"), AllIcons.Actions.GC, erasePanel)
         tabs.addTab(message("hw.read.tab"), AllIcons.Actions.MenuSaveall, dumpPanel)
+        tabs.addTab(message("hw.verify.tab"), AllIcons.General.InspectionsOK, verifyPanel)
 
         return JPanel(BorderLayout(0, 8)).apply {
             border = JBUI.Borders.empty(4)
@@ -480,39 +518,64 @@ class ProbeRsEraseAndDumpDialog(
         if (chip.isEmpty()) {
             return ValidationInfo(message("hw.enter.chip"), chipField)
         }
-        val catalog = supportedChips
-            ?: return ValidationInfo(message("chip.loading"), chipField)
-        if (ProbeRsCliService.canonicalChip(chip, catalog) == null)
-            return ValidationInfo(message("chip.unsupported", chip), chipField)
-        if (tabs.selectedIndex == 0) {
-            if ((firstHalfRadio.isSelected || secondHalfRadio.isSelected) &&
-                (currentMemoryInfo?.primaryFlashRegion == null || layoutChip != chip)) {
-                return ValidationInfo(message("hw.read.layout.first"))
-            }
-            if (customRangeRadio.isSelected) {
-                val start = ProbeRsHardwareOps.parseHexOrSizeNumber(customStartField.text)
-                    ?: return ValidationInfo(message("hw.invalid.erase.start"), customStartField)
-                if (start < 0) return ValidationInfo(message("hw.negative.start"), customStartField)
-                val size = ProbeRsHardwareOps.parseHexOrSizeNumber(customSizeField.text)
-                    ?: return ValidationInfo(message("hw.invalid.erase.length"), customSizeField)
-                if (size !in 1L..(64L * 1024L * 1024L)) {
-                    return ValidationInfo(message("hw.erase.bounds"), customSizeField)
-                }
+        val customYaml = chipDescriptionPath?.trim().orEmpty()
+        if (customYaml.isNotEmpty()) {
+            if (!File(customYaml).isFile) {
+                return ValidationInfo(message("chip.yaml.missing", customYaml), chipField)
             }
         } else {
-            val start = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpStartField.text)
-                ?: return ValidationInfo(message("hw.invalid.read.start"), dumpStartField)
-            if (start < 0) return ValidationInfo(message("hw.negative.start"), dumpStartField)
-            val size = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpSizeField.text)
-                ?: return ValidationInfo(message("hw.invalid.read.length"), dumpSizeField)
-            if (size !in 1L..(64L * 1024L * 1024L)) {
-                return ValidationInfo(message("hw.read.bounds"), dumpSizeField)
+            val catalog = supportedChips
+                ?: return ValidationInfo(message("chip.loading"), chipField)
+            if (ProbeRsCliService.canonicalChip(chip, catalog) == null)
+                return ValidationInfo(message("chip.unsupported", chip), chipField)
+        }
+        when (tabs.selectedIndex) {
+            0 -> {
+                if ((firstHalfRadio.isSelected || secondHalfRadio.isSelected) &&
+                    (currentMemoryInfo?.primaryFlashRegion == null || layoutChip != chip)) {
+                    return ValidationInfo(message("hw.read.layout.first"))
+                }
+                if (customRangeRadio.isSelected) {
+                    val start = ProbeRsHardwareOps.parseHexOrSizeNumber(customStartField.text)
+                        ?: return ValidationInfo(message("hw.invalid.erase.start"), customStartField)
+                    if (start < 0) return ValidationInfo(message("hw.negative.start"), customStartField)
+                    val size = ProbeRsHardwareOps.parseHexOrSizeNumber(customSizeField.text)
+                        ?: return ValidationInfo(message("hw.invalid.erase.length"), customSizeField)
+                    if (size !in 1L..(64L * 1024L * 1024L)) {
+                        return ValidationInfo(message("hw.erase.bounds"), customSizeField)
+                    }
+                }
             }
-            if (dumpOutputField.text.trim().isEmpty()) {
-                return ValidationInfo(message("hw.choose.output"), dumpOutputField)
+            1 -> {
+                val start = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpStartField.text)
+                    ?: return ValidationInfo(message("hw.invalid.read.start"), dumpStartField)
+                if (start < 0) return ValidationInfo(message("hw.negative.start"), dumpStartField)
+                val size = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpSizeField.text)
+                    ?: return ValidationInfo(message("hw.invalid.read.length"), dumpSizeField)
+                if (size !in 1L..(64L * 1024L * 1024L)) {
+                    return ValidationInfo(message("hw.read.bounds"), dumpSizeField)
+                }
+                if (dumpOutputField.text.trim().isEmpty()) {
+                    return ValidationInfo(message("hw.choose.output"), dumpOutputField)
+                }
+            }
+            else -> {
+                val rawFw = verifyFirmwareField.text.trim()
+                if (rawFw.isEmpty()) {
+                    return ValidationInfo(message("hw.verify.choose"), verifyFirmwareField)
+                }
+                val fwFile = resolveDialogFile(rawFw)
+                if (!fwFile.isFile) {
+                    return ValidationInfo(message("hw.verify.missing", fwFile.path), verifyFirmwareField)
+                }
             }
         }
         return null
+    }
+
+    private fun resolveDialogFile(rawPath: String): File {
+        val candidate = File(rawPath)
+        return if (candidate.isAbsolute || workDir == null) candidate else File(workDir, rawPath).normalize()
     }
 
     override fun doOKAction() {
@@ -521,65 +584,89 @@ class ProbeRsEraseAndDumpDialog(
             startTrackingValidation()
             return
         }
-        val chip = ProbeRsCliService.canonicalChip(chipField.text, supportedChips.orEmpty()) ?: return
+        val chip = if (!chipDescriptionPath.isNullOrBlank()) chipField.text.trim()
+            else ProbeRsCliService.canonicalChip(chipField.text, supportedChips.orEmpty()) ?: return
         try {
-            if (tabs.selectedIndex == 0) {
-                val kind = when {
-                    fullEraseRadio.isSelected -> ProbeRsHardwareOps.StandaloneEraseKind.FULL_CHIP
-                    firstHalfRadio.isSelected -> ProbeRsHardwareOps.StandaloneEraseKind.FIRST_HALF
-                    secondHalfRadio.isSelected -> ProbeRsHardwareOps.StandaloneEraseKind.SECOND_HALF
-                    else -> ProbeRsHardwareOps.StandaloneEraseKind.CUSTOM_RANGE
-                }
-                val confirmMsg = when (kind) {
-                    ProbeRsHardwareOps.StandaloneEraseKind.FULL_CHIP ->
-                        message("hw.confirm.full", chip)
-                    else ->
-                        message("hw.confirm.range", chip, kind.displayName)
-                }
-                val ok = Messages.showYesNoDialog(project, confirmMsg, message("hw.confirm.title"), Messages.getWarningIcon())
-                if (ok != Messages.YES) return
+            when (tabs.selectedIndex) {
+                0 -> {
+                    val kind = when {
+                        fullEraseRadio.isSelected -> ProbeRsHardwareOps.StandaloneEraseKind.FULL_CHIP
+                        firstHalfRadio.isSelected -> ProbeRsHardwareOps.StandaloneEraseKind.FIRST_HALF
+                        secondHalfRadio.isSelected -> ProbeRsHardwareOps.StandaloneEraseKind.SECOND_HALF
+                        else -> ProbeRsHardwareOps.StandaloneEraseKind.CUSTOM_RANGE
+                    }
+                    val confirmMsg = when (kind) {
+                        ProbeRsHardwareOps.StandaloneEraseKind.FULL_CHIP ->
+                            message("hw.confirm.full", chip)
+                        else ->
+                            message("hw.confirm.range", chip, kind.displayName)
+                    }
+                    val ok = Messages.showYesNoDialog(project, confirmMsg, message("hw.confirm.title"), Messages.getWarningIcon())
+                    if (ok != Messages.YES) return
 
-                val plan = ProbeRsHardwareOps.createStandaloneErasePlan(
-                    chip = chip,
-                    kind = kind,
-                    memoryInfo = currentMemoryInfo,
-                    customStartAddress = if (kind == ProbeRsHardwareOps.StandaloneEraseKind.CUSTOM_RANGE) {
-                        ProbeRsHardwareOps.parseHexOrSizeNumber(customStartField.text)
-                    } else null,
-                    customSizeBytes = if (kind == ProbeRsHardwareOps.StandaloneEraseKind.CUSTOM_RANGE) {
-                        ProbeRsHardwareOps.parseHexOrSizeNumber(customSizeField.text)
-                    } else null,
-                    probeSelector = probeSelector,
-                    protocol = protocol,
-                    speedKhz = speedKhz,
-                    connectUnderReset = connectUnderResetCheck.isSelected,
-                    allowEraseAll = allowEraseAllCheck.isSelected,
-                    verifyAfterErase = verifyEraseCheck.isSelected
-                )
-                selectedActionResult = DialogActionResult.Erase(plan)
-            } else {
-                val start = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpStartField.text)!!
-                val size = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpSizeField.text)!!
-                val fmt = dumpFormatCombo.selectedItem as? ProbeRsHardwareOps.ReadbackDumpFormat
-                    ?: ProbeRsHardwareOps.ReadbackDumpFormat.BINARY
-                val outFile = File(dumpOutputField.text.trim())
-                outFile.parentFile?.mkdirs()
-                val args = ProbeRsHardwareOps.buildFlashReadbackArgs(
-                    chip = chip,
-                    startAddress = start,
-                    sizeBytes = size,
-                    outputFile = outFile,
-                    format = fmt,
-                    probeSelector = probeSelector,
-                    protocol = protocol,
-                    speedKhz = speedKhz,
-                    connectUnderReset = connectUnderResetCheck.isSelected
-                )
-                selectedActionResult = DialogActionResult.Readback(
-                    title = message("hw.readback.title", chip, outFile.name),
-                    commandArgs = args,
-                    outputFile = outFile
-                )
+                    val plan = ProbeRsHardwareOps.createStandaloneErasePlan(
+                        chip = chip,
+                        kind = kind,
+                        memoryInfo = currentMemoryInfo,
+                        customStartAddress = if (kind == ProbeRsHardwareOps.StandaloneEraseKind.CUSTOM_RANGE) {
+                            ProbeRsHardwareOps.parseHexOrSizeNumber(customStartField.text)
+                        } else null,
+                        customSizeBytes = if (kind == ProbeRsHardwareOps.StandaloneEraseKind.CUSTOM_RANGE) {
+                            ProbeRsHardwareOps.parseHexOrSizeNumber(customSizeField.text)
+                        } else null,
+                        probeSelector = probeSelector,
+                        protocol = protocol,
+                        speedKhz = speedKhz,
+                        connectUnderReset = connectUnderResetCheck.isSelected,
+                        allowEraseAll = allowEraseAllCheck.isSelected,
+                        verifyAfterErase = verifyEraseCheck.isSelected,
+                        chipDescriptionPath = chipDescriptionPath
+                    )
+                    selectedActionResult = DialogActionResult.Erase(plan)
+                }
+                1 -> {
+                    val start = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpStartField.text)!!
+                    val size = ProbeRsHardwareOps.parseHexOrSizeNumber(dumpSizeField.text)!!
+                    val fmt = dumpFormatCombo.selectedItem as? ProbeRsHardwareOps.ReadbackDumpFormat
+                        ?: ProbeRsHardwareOps.ReadbackDumpFormat.BINARY
+                    val outFile = File(dumpOutputField.text.trim())
+                    outFile.parentFile?.mkdirs()
+                    val args = ProbeRsHardwareOps.buildFlashReadbackArgs(
+                        chip = chip,
+                        startAddress = start,
+                        sizeBytes = size,
+                        outputFile = outFile,
+                        format = fmt,
+                        probeSelector = probeSelector,
+                        protocol = protocol,
+                        speedKhz = speedKhz,
+                        connectUnderReset = connectUnderResetCheck.isSelected,
+                        chipDescriptionPath = chipDescriptionPath
+                    )
+                    selectedActionResult = DialogActionResult.Readback(
+                        title = message("hw.readback.title", chip, outFile.name),
+                        commandArgs = args,
+                        outputFile = outFile
+                    )
+                }
+                else -> {
+                    val fwFile = resolveDialogFile(verifyFirmwareField.text.trim())
+                    val args = ProbeRsHardwareOps.buildFlashVerifyArgs(
+                        chip = chip,
+                        firmwarePath = fwFile.absolutePath,
+                        probeSelector = probeSelector,
+                        protocol = protocol,
+                        speedKhz = speedKhz,
+                        connectUnderReset = connectUnderResetCheck.isSelected,
+                        chipDescriptionPath = chipDescriptionPath,
+                        extraArgs = extraCliArgs
+                    )
+                    selectedActionResult = DialogActionResult.Verify(
+                        title = message("hw.verify.title", chip, fwFile.name),
+                        commandArgs = args,
+                        firmwareFile = fwFile
+                    )
+                }
             }
             super.doOKAction()
         } catch (t: Throwable) {

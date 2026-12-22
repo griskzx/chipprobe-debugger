@@ -37,6 +37,7 @@ import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.cli.ProbeRsToolchainManager
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
+import com.probers.debug.model.CargoProbeRsRunnerConfig
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.EmbeddedCargoProject
 import com.probers.debug.model.FlashEraseMode
@@ -241,6 +242,17 @@ internal fun probeToolchainRow(
     }
 }
 
+/**
+ * Wraps a `JTextField` with an explicit column count so `FormBuilder` stretches it across the full
+ * row width instead of clamping it to its column preferred width.
+ */
+internal fun fullWidthTextFieldRow(field: JComponent): JPanel =
+    JPanel(BorderLayout()).apply {
+        isOpaque = false
+        border = JBUI.Borders.empty()
+        add(field, BorderLayout.CENTER)
+    }
+
 internal fun formatCompactToolchainSummary(
     versionText: String?,
     resolvedPath: String,
@@ -262,6 +274,13 @@ private fun <T> ComboBox<T>.formatItems(format: (T) -> String) {
     }
 }
 
+/**
+ * Swing Run/Debug Configuration editor for ChipProbe (`probe-rs`) targets.
+ *
+ * Keeps target, bus, flashing, exception, and custom chip YAML controls bidirectionally bound to
+ * the editable `probe-rs` arguments field inside the collapsible Advanced panel, while consuming
+ * `.cargo/config.toml` `runner` definitions strictly one-way (never writing back to Cargo config).
+ */
 class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<ProbeRsRunConfiguration>() {
 
     private data class AutoFillCandidate(
@@ -479,7 +498,9 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         toolTipText = message("tier2.flash.tip")
     }
     private val flashEraseModeCombo = ComboBox(FlashEraseMode.entries.toTypedArray())
-    private val preverifyCheck = JBCheckBox(message("cmd.flash.preverify"), false)
+    private val preverifyCheck = JBCheckBox(message("cmd.flash.preverify"), ProbeRsRunnerSync.DEFAULT_PREVERIFY).apply {
+        toolTipText = message("cmd.flash.preverify.tip")
+    }
     private val verifyCheck = JBCheckBox(message("cmd.flash.verify"), false)
     private val openEraseDialogButton = JButton(message("cmd.flash.manage"), ProbeIcons.ChipErase).apply {
         toolTipText = message("cmd.flash.manage.tip")
@@ -499,6 +520,36 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private val rttEnableCheck = JBCheckBox(message("cmd.rtt.enable"), true)
     private val rttFormatCombo = ComboBox(RttDataFormat.entries.toTypedArray()).apply { formatItems { it.displayName } }
     private val rttTimestampCheck = JBCheckBox(message("cmd.rtt.timestamp"), true)
+
+    private val chipYamlField = TextFieldWithBrowseButton().apply {
+        addBrowseFolderListener(
+            project,
+            FileChooserDescriptorFactory.singleFile()
+                .withTitle(message("cmd.advanced.yaml.browse"))
+        )
+        (textField as? JBTextField)?.emptyText?.text = message("cmd.advanced.yaml.placeholder")
+    }
+    private val probeRsArgsField = ExpandableTextField().apply {
+        name = "chipprobe.probers.args"
+        columns = 20
+        setMonospaced(true)
+        toolTipText = message("cmd.advanced.extra.tip")
+        emptyText.text = message("cmd.advanced.extra.placeholder")
+        accessibleContext.accessibleName = message("cmd.advanced.extra.label")
+    }
+    private val runnerSyncStatusLabel = JBLabel(message("cmd.runner.sync.none")).apply {
+        foreground = UIUtil.getContextHelpForeground()
+    }
+    private lateinit var runnerSyncActionLink: ActionLink
+    private var detectedRunnerConfig: CargoProbeRsRunnerConfig? = null
+    private var currentExtraArgs: String = ""
+    private var currentAllowEraseAll: Boolean = false
+    private var syncingFromGui = false
+    private var syncingFromArgs = false
+    private var resettingEditor = false
+    private var advancedExpanded = false
+    private lateinit var advancedToggleLink: ActionLink
+    private lateinit var advancedContentPanel: JPanel
 
     override fun createEditor(): JComponent {
         projectProbe.subscribe(this) { probeCombo.repaint() }
@@ -581,8 +632,14 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             refreshProbeListAsync(userInitiated = false)
             loadChipCatalogAsync()
         }
-        flashCheck.addActionListener { updateFlashControls() }
-        modeCombo.addActionListener { updateFlashControls() }
+        flashCheck.addActionListener {
+            updateFlashControls()
+            onGuiOptionChanged()
+        }
+        modeCombo.addActionListener {
+            updateFlashControls()
+            onGuiOptionChanged()
+        }
         rttEnableCheck.addActionListener { updateRttControls() }
         updateFlashControls()
         updateRttControls()
@@ -590,6 +647,56 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         val probeToolchainRow = probeToolchainRow(probeToolchainSourceCombo, probeExeField, downloadProbeRsButton)
 
         val rttRow = rttOptionsRow(rttEnableCheck, JBLabel(message("cmd.rtt.format")), rttFormatCombo, rttTimestampCheck)
+
+        runnerSyncActionLink = ActionLink(message("cmd.runner.sync.action")) {
+            val runner = detectedRunnerConfig ?: return@ActionLink
+            applyRunnerConfigToEditor(runner)
+        }.apply {
+            toolTipText = message("cmd.runner.sync.action.tip")
+            isVisible = false
+        }
+        val runnerSyncRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+            border = JBUI.Borders.empty()
+            add(runnerSyncStatusLabel, BorderLayout.CENTER)
+            add(runnerSyncActionLink, BorderLayout.EAST)
+        }
+        advancedContentPanel = FormBuilder.createFormBuilder()
+            .addLabeledComponent(message("cmd.advanced.yaml.label"), chipYamlField)
+            .addLabeledComponent(message("cmd.advanced.extra.label"), fullWidthTextFieldRow(probeRsArgsField))
+            .addComponent(runnerSyncRow)
+            .panel.apply {
+                border = JBUI.Borders.empty(4, 16, 2, 0)
+                isVisible = false
+            }
+        advancedToggleLink = ActionLink(message("cmd.advanced.toggle")) {
+            setAdvancedExpanded(!advancedExpanded)
+        }.apply {
+            icon = AllIcons.General.ArrowRight
+            iconTextGap = JBUI.scale(4)
+        }
+        val advancedHeaderRow = horizontalInlineRow(advancedToggleLink to 0)
+
+        chipYamlField.textField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                updateChipError()
+                onGuiOptionChanged()
+            }
+        })
+        probeRsArgsField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) = syncArgsFieldToGui()
+        })
+        chipEditorField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) = onGuiOptionChanged()
+        })
+        probeCombo.addActionListener { onGuiOptionChanged() }
+        protocolCombo.addActionListener { onGuiOptionChanged() }
+        speedSpinner.addChangeListener { onGuiOptionChanged() }
+        connectUnderResetCheck.addActionListener { onGuiOptionChanged() }
+        flashEraseModeCombo.addActionListener { onGuiOptionChanged() }
+        preverifyCheck.addActionListener { onGuiOptionChanged() }
+        verifyCheck.addActionListener { onGuiOptionChanged() }
+        catchHardfaultCheck.addActionListener { onGuiOptionChanged() }
+        catchResetCheck.addActionListener { onGuiOptionChanged() }
 
         val form = FormBuilder.createFormBuilder()
             .addComponent(TitledSeparator(message("cmd.target.section")))
@@ -611,6 +718,9 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             .addLabeledComponent(message("cmd.rtt.label"), rttRow)
             .addLabeledComponent(message("cmd.svd.label"), svdPathField)
             .addLabeledComponent(message("cmd.toolchain.label"), probeToolchainRow)
+            .addVerticalGap(6)
+            .addComponent(advancedHeaderRow)
+            .addComponent(advancedContentPanel)
             .panel
 
         form.border = JBUI.Borders.empty(4, 8)
@@ -652,7 +762,208 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         catalogTimer.restart()
     }
 
+    private fun setAdvancedExpanded(expanded: Boolean) {
+        advancedExpanded = expanded
+        if (::advancedContentPanel.isInitialized) {
+            advancedContentPanel.isVisible = expanded
+            advancedToggleLink.icon = if (expanded) AllIcons.General.ArrowDown else AllIcons.General.ArrowRight
+            advancedContentPanel.parent?.revalidate()
+            advancedContentPanel.parent?.repaint()
+        }
+    }
+
+    private fun resolvedEditorChipYamlPath(): String {
+        val raw = chipYamlField.text.trim()
+        if (raw.isEmpty()) return ""
+        val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
+            .takeIf { it.isNotEmpty() }?.let(::File) ?: return raw
+        return workDir.resolve(raw).normalize().path
+    }
+
+    private fun onGuiOptionChanged() {
+        if (syncingFromArgs || resettingEditor) return
+        syncGuiToArgsField(preserveFocusText = false)
+        updateRunnerSyncStatus()
+    }
+
+    private fun formatCurrentProbeRsArgs(): String = ProbeRsRunnerSync.formatEditorArguments(
+        chip = chipEditorField.text,
+        chipDescriptionPath = chipYamlField.text,
+        probeSelector = probeSelection(),
+        wireProtocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD,
+        speedKhz = (speedSpinner.value as? Int) ?: ProbeRsRunnerSync.DEFAULT_SPEED_KHZ,
+        isLaunch = modeCombo.selectedItem == DebugSessionMode.LAUNCH,
+        flashingEnabled = flashCheck.isSelected,
+        connectUnderReset = connectUnderResetCheck.isSelected,
+        allowEraseAll = currentAllowEraseAll,
+        flashEraseMode = (flashEraseModeCombo.selectedItem as? FlashEraseMode) ?: FlashEraseMode.SECTOR_ERASE,
+        preverifyBeforeFlashing = preverifyCheck.isSelected,
+        verifyAfterFlashing = verifyCheck.isSelected,
+        catchHardfault = catchHardfaultCheck.isSelected,
+        catchReset = catchResetCheck.isSelected,
+        extraArgs = currentExtraArgs
+    )
+
+    /**
+     * Projects the current GUI controls plus unmapped residual flags (`currentExtraArgs`) into
+     * `probeRsArgsField`. Skips rewriting when the arguments box is actively focused during an
+     * IDE Apply/reset cycle so user typing and caret position are never disrupted.
+     */
+    private fun syncGuiToArgsField(preserveFocusText: Boolean = false) {
+        if (syncingFromArgs || resettingEditor) return
+        if (preserveFocusText && probeRsArgsField.hasFocus()) return
+        val formatted = formatCurrentProbeRsArgs()
+        if (probeRsArgsField.text == formatted) return
+        syncingFromGui = true
+        try {
+            probeRsArgsField.text = formatted
+            probeRsArgsField.caretPosition = 0
+        } finally {
+            syncingFromGui = false
+        }
+    }
+
+    /**
+     * Parses live edits in `probeRsArgsField` and pushes recognized `probe-rs` flags back into
+     * their corresponding GUI widgets while retaining unrecognized flags in `currentExtraArgs`.
+     */
+    private fun syncArgsFieldToGui() {
+        if (syncingFromGui || resettingEditor) return
+        val workPath = workDirField.text.trim().takeIf(String::isNotEmpty)?.let { Paths.get(it) }
+        val parsed = ProbeRsRunnerSync.parseEditorArguments(probeRsArgsField.text, workPath)
+        syncingFromArgs = true
+        try {
+            currentExtraArgs = parsed.extraArgs
+            currentAllowEraseAll = parsed.allowEraseAll
+            if (!parsed.hasChipFlag) {
+                if (chipEditorField.text.isNotEmpty()) chipEditorField.setChip("")
+            } else if (parsed.chip != null && chipEditorField.text != parsed.chip) {
+                chipEditorField.setChip(parsed.chip)
+            }
+            if (!parsed.hasChipDescriptionFlag) {
+                if (chipYamlField.text.isNotEmpty()) chipYamlField.text = ""
+            } else if (parsed.chipDescriptionPath != null && chipYamlField.text != parsed.chipDescriptionPath) {
+                chipYamlField.text = parsed.chipDescriptionPath
+            }
+            if (!parsed.hasProbeFlag) {
+                if (probeSelection().isNotEmpty()) selectProbe("")
+            } else if (parsed.probeSelector != null && probeSelection() != parsed.probeSelector) {
+                selectProbe(parsed.probeSelector)
+            }
+            if (parsed.hasProtocolFlag && parsed.wireProtocol != null && protocolCombo.selectedItem != parsed.wireProtocol) {
+                protocolCombo.selectedItem = parsed.wireProtocol
+            }
+            // Clamp to the spinner's model bounds so partial digits (e.g. `--speed 8` on the way to `8000`) do not throw.
+            if (parsed.hasSpeedFlag && parsed.speedKhz != null && parsed.speedKhz in 50..50000 &&
+                speedSpinner.value != parsed.speedKhz
+            ) {
+                speedSpinner.value = parsed.speedKhz
+            }
+            if (modeCombo.selectedItem == DebugSessionMode.LAUNCH && flashCheck.isSelected) {
+                if (connectUnderResetCheck.isSelected != parsed.connectUnderReset) {
+                    connectUnderResetCheck.isSelected = parsed.connectUnderReset
+                }
+                if (flashEraseModeCombo.selectedItem != parsed.flashEraseMode) {
+                    flashEraseModeCombo.selectedItem = parsed.flashEraseMode
+                }
+                if (preverifyCheck.isSelected != parsed.preverifyBeforeFlashing) {
+                    preverifyCheck.isSelected = parsed.preverifyBeforeFlashing
+                }
+                if (verifyCheck.isSelected != parsed.verifyAfterFlashing) {
+                    verifyCheck.isSelected = parsed.verifyAfterFlashing
+                }
+            }
+            if (catchHardfaultCheck.isSelected != parsed.catchHardfault) {
+                catchHardfaultCheck.isSelected = parsed.catchHardfault
+            }
+            if (catchResetCheck.isSelected != parsed.catchReset) {
+                catchResetCheck.isSelected = parsed.catchReset
+            }
+        } finally {
+            syncingFromArgs = false
+        }
+        updateChipError()
+        updateRunnerSyncStatus()
+    }
+
+    private fun updateRunnerSyncStatus() {
+        if (!::runnerSyncActionLink.isInitialized) return
+        val runner = detectedRunnerConfig
+        val status = ProbeRsRunnerSync.classifyStatus(
+            runner = runner,
+            chip = chipEditorField.text,
+            probeSelector = probeSelection(),
+            wireProtocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD,
+            speedKhz = (speedSpinner.value as? Int) ?: ProbeRsRunnerSync.DEFAULT_SPEED_KHZ,
+            connectUnderReset = connectUnderResetCheck.isSelected,
+            allowEraseAll = currentAllowEraseAll,
+            flashEraseMode = (flashEraseModeCombo.selectedItem as? FlashEraseMode) ?: FlashEraseMode.SECTOR_ERASE,
+            preverifyBeforeFlashing = preverifyCheck.isSelected,
+            verifyAfterFlashing = verifyCheck.isSelected,
+            catchHardfault = catchHardfaultCheck.isSelected,
+            catchReset = catchResetCheck.isSelected,
+            chipDescriptionPath = chipYamlField.text,
+            probeRsExtraArgs = currentExtraArgs
+        )
+        when (status) {
+            ProbeRsRunnerSync.SyncStatus.NONE -> {
+                runnerSyncStatusLabel.text = message("cmd.runner.sync.none")
+                runnerSyncStatusLabel.toolTipText = null
+                runnerSyncActionLink.isVisible = false
+            }
+            ProbeRsRunnerSync.SyncStatus.SYNCED -> {
+                runnerSyncStatusLabel.text = message("cmd.runner.sync.synced")
+                runnerSyncStatusLabel.toolTipText = runner?.rawCommand
+                runnerSyncActionLink.isVisible = false
+            }
+            ProbeRsRunnerSync.SyncStatus.OVERRIDDEN -> {
+                runnerSyncStatusLabel.text = message("cmd.runner.sync.overridden")
+                runnerSyncStatusLabel.toolTipText = runner?.rawCommand
+                runnerSyncActionLink.isVisible = true
+            }
+        }
+    }
+
+    /** Applies a `.cargo/config.toml` `probe-rs` runner snapshot to all GUI widgets and the arguments box. */
+    private fun applyRunnerConfigToEditor(runner: CargoProbeRsRunnerConfig?) {
+        detectedRunnerConfig = runner
+        resettingEditor = true
+        try {
+            if (runner != null) {
+                runner.chip?.let { chipEditorField.setChip(it) }
+                selectProbe(runner.probeSelector.orEmpty())
+                protocolCombo.selectedItem = runner.wireProtocol ?: WireProtocol.SWD
+                speedSpinner.value = runner.speedKhz ?: ProbeRsRunnerSync.DEFAULT_SPEED_KHZ
+                connectUnderResetCheck.isSelected = runner.connectUnderReset ?: false
+                currentAllowEraseAll = runner.allowEraseAll ?: false
+                flashEraseModeCombo.selectedItem = runner.flashEraseMode ?: FlashEraseMode.SECTOR_ERASE
+                preverifyCheck.isSelected = runner.preverifyBeforeFlashing ?: ProbeRsRunnerSync.DEFAULT_PREVERIFY
+                verifyCheck.isSelected = runner.verifyAfterFlashing ?: false
+                catchHardfaultCheck.isSelected = runner.catchHardfault ?: true
+                catchResetCheck.isSelected = runner.catchReset ?: false
+                chipYamlField.text = runner.chipDescriptionPath.orEmpty()
+                currentExtraArgs = runner.extraArgs
+                if (!runner.chipDescriptionPath.isNullOrBlank() || runner.extraArgs.isNotBlank()) {
+                    setAdvancedExpanded(true)
+                }
+            } else {
+                currentAllowEraseAll = false
+                currentExtraArgs = ""
+                chipYamlField.text = ""
+            }
+        } finally {
+            resettingEditor = false
+        }
+        syncGuiToArgsField(preserveFocusText = false)
+        updateChipError()
+        updateRunnerSyncStatus()
+    }
+
     private fun chipError(): String? {
+        val customYaml = resolvedEditorChipYamlPath()
+        if (customYaml.isNotEmpty()) {
+            return if (!File(customYaml).isFile) message("chip.yaml.missing", customYaml) else null
+        }
         val input = chipEditorField.text.trim()
         return if (currentCatalog && input.isNotEmpty() && ProbeRsCliService.canonicalChip(input, cachedChipTargets) == null)
             message("chip.unsupported", input) else null
@@ -770,6 +1081,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
             globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, pkgDir).orEmpty()
         )
+        val customYaml = resolvedEditorChipYamlPath().takeIf(String::isNotEmpty)
         val selected = selectEditorProbe(probe, exeToken, env, passParent, workDir) ?: return
         ProbeRsHardwareDialogs.runMcuConnectionSnifferModal(
             project = project,
@@ -781,7 +1093,8 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             probeRsExecutable = exeToken,
             customEnv = env,
             passParentEnvs = passParent,
-            workDir = workDir
+            workDir = workDir,
+            chipDescriptionPath = customYaml
         )
     }
 
@@ -811,6 +1124,11 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
             globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, pkgDir).orEmpty()
         )
+        val customYaml = resolvedEditorChipYamlPath().takeIf(String::isNotEmpty)
+        val extraCliArgs = currentExtraArgs.trim()
+        val verifyElf = elfPathField.text.trim().ifEmpty {
+            editedConfiguration?.resolveEffectiveBinaryPath().orEmpty()
+        }.takeIf(String::isNotBlank)
         val resolvedExe = ProbeRsCliService.resolveExecutable(exeToken, env, passParent, workDir)
         val selected = selectEditorProbe(probe, resolvedExe, env, passParent, workDir) ?: return
         val dialog = ProbeRsEraseAndDumpDialog(
@@ -823,7 +1141,10 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             probeRsExecutable = resolvedExe,
             customEnv = env,
             passParentEnvs = passParent,
-            workDir = workDir
+            workDir = workDir,
+            chipDescriptionPath = customYaml,
+            initialVerifyFirmware = verifyElf,
+            extraCliArgs = extraCliArgs
         )
         if (!dialog.showAndGet()) return
         val action = dialog.selectedActionResult ?: return
@@ -831,6 +1152,8 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase ->
                 Triple(action.plan.title, action.plan.commandArgs, action.plan.tempPayloadFile)
             is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback ->
+                Triple(action.title, action.commandArgs, null)
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Verify ->
                 Triple(action.title, action.commandArgs, null)
         }
         try {
@@ -984,6 +1307,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         elfPathField.text = ""
         rttFormatCombo.selectedItem = if (chosen.usesDefmt) RttDataFormat.DEFMT else RttDataFormat.STRING
         svdPathField.text = chosen.svdCandidatePath.orEmpty()
+        applyRunnerConfigToEditor(chosen.runnerConfig)
         if (chosen.chip.isNullOrBlank()) {
             Messages.showInfoMessage(
                 project,
@@ -1036,45 +1360,64 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     }
 
     override fun resetEditorFrom(s: ProbeRsRunConfiguration) {
+        val switchingConfig = editedConfiguration !== s
         s.ensureLegacyBeforeRunTaskMigrated()
-        modeCombo.selectedItem = s.sessionMode
-        val rawExe = s.probeRsExecutable.trim()
-        when {
-            rawExe.isEmpty() || rawExe.equals("probe-rs", ignoreCase = true) || rawExe.equals("probe-rs.exe", ignoreCase = true) -> {
-                probeToolchainSourceCombo.selectedItem = EditorToolchainSource.FOLLOW_OR_AUTO
-                if (probeExeField.text != "") probeExeField.text = ""
+        detectedRunnerConfig = s.syncFromCargoRunner(force = false)
+        resettingEditor = true
+        try {
+            modeCombo.selectedItem = s.sessionMode
+            val rawExe = s.probeRsExecutable.trim()
+            when {
+                rawExe.isEmpty() || rawExe.equals("probe-rs", ignoreCase = true) || rawExe.equals("probe-rs.exe", ignoreCase = true) -> {
+                    probeToolchainSourceCombo.selectedItem = EditorToolchainSource.FOLLOW_OR_AUTO
+                    if (probeExeField.text != "") probeExeField.text = ""
+                }
+                rawExe.equals(ProbeRsToolchainManager.MANAGED_SENTINEL, ignoreCase = true) -> {
+                    probeToolchainSourceCombo.selectedItem = EditorToolchainSource.IDE_MANAGED
+                    if (probeExeField.text != "") probeExeField.text = ""
+                }
+                else -> {
+                    probeToolchainSourceCombo.selectedItem = EditorToolchainSource.CUSTOM_BINARY
+                    if (probeExeField.text != rawExe) probeExeField.text = rawExe
+                }
             }
-            rawExe.equals(ProbeRsToolchainManager.MANAGED_SENTINEL, ignoreCase = true) -> {
-                probeToolchainSourceCombo.selectedItem = EditorToolchainSource.IDE_MANAGED
-                if (probeExeField.text != "") probeExeField.text = ""
+            updateProbeToolchainRowState()
+            resetCargoFieldsFrom(s)
+            chipEditorField.setChip(s.chip)
+            selectProbe(s.probeSelector)
+            protocolCombo.selectedItem = s.wireProtocol
+            speedSpinner.value = s.speedKhz
+            coreSpinner.value = s.coreIndex
+            if (elfPathField.text != s.programBinary) elfPathField.text = s.programBinary
+            if (svdPathField.text != s.svdFilePath) svdPathField.text = s.svdFilePath
+            connectUnderResetCheck.isSelected = s.connectUnderReset
+            currentAllowEraseAll = s.allowEraseAll
+            flashCheck.isSelected = s.flashingEnabled
+            flashEraseModeCombo.selectedItem = s.flashEraseMode
+            preverifyCheck.isSelected = s.preverifyBeforeFlashing
+            haltAfterResetCheck.isSelected = s.haltAfterReset
+            verifyCheck.isSelected = s.verifyAfterFlashing
+            catchHardfaultCheck.isSelected = s.catchHardfault
+            catchResetCheck.isSelected = s.catchReset
+            updateFlashControls()
+            rttEnableCheck.isSelected = s.rttEnabled
+            rttFormatCombo.selectedItem = s.rttDataFormat
+            rttTimestampCheck.isSelected = s.rttShowTimestamps
+            if (chipYamlField.text != s.chipDescriptionPath) chipYamlField.text = s.chipDescriptionPath
+            currentExtraArgs = s.probeRsExtraArgs
+            val hasAdvanced = s.chipDescriptionPath.isNotBlank() || s.probeRsExtraArgs.isNotBlank()
+            if (hasAdvanced) {
+                setAdvancedExpanded(true)
+            } else if (switchingConfig) {
+                setAdvancedExpanded(false)
             }
-            else -> {
-                probeToolchainSourceCombo.selectedItem = EditorToolchainSource.CUSTOM_BINARY
-                if (probeExeField.text != rawExe) probeExeField.text = rawExe
-            }
+            updateRttControls()
+        } finally {
+            resettingEditor = false
         }
-        updateProbeToolchainRowState()
-        resetCargoFieldsFrom(s)
-        chipEditorField.setChip(s.chip)
-        selectProbe(s.probeSelector)
-        protocolCombo.selectedItem = s.wireProtocol
-        speedSpinner.value = s.speedKhz
-        coreSpinner.value = s.coreIndex
-        if (elfPathField.text != s.programBinary) elfPathField.text = s.programBinary
-        if (svdPathField.text != s.svdFilePath) svdPathField.text = s.svdFilePath
-        connectUnderResetCheck.isSelected = s.connectUnderReset
-        flashCheck.isSelected = s.flashingEnabled
-        flashEraseModeCombo.selectedItem = s.flashEraseMode
-        preverifyCheck.isSelected = s.preverifyBeforeFlashing
-        haltAfterResetCheck.isSelected = s.haltAfterReset
-        verifyCheck.isSelected = s.verifyAfterFlashing
-        catchHardfaultCheck.isSelected = s.catchHardfault
-        catchResetCheck.isSelected = s.catchReset
-        updateFlashControls()
-        rttEnableCheck.isSelected = s.rttEnabled
-        rttFormatCombo.selectedItem = s.rttDataFormat
-        rttTimestampCheck.isSelected = s.rttShowTimestamps
-        updateRttControls()
+        syncGuiToArgsField(preserveFocusText = true)
+        updateChipError()
+        updateRunnerSyncStatus()
 
         refreshProbeListAsync(userInitiated = false)
         loadChipCatalogAsync()
@@ -1107,12 +1450,17 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         s.chip = chipEditorField.text.trim()
         s.programBinary = elfPathField.text.trim()
         // The IDE also applies snapshots while typing. Never start a modal chip lookup here.
-        if (currentCatalog) s.chip = ProbeRsCliService.canonicalChip(s.chip, cachedChipTargets) ?: s.chip
+        if (currentCatalog && chipYamlField.text.trim().isEmpty()) {
+            s.chip = ProbeRsCliService.canonicalChip(s.chip, cachedChipTargets) ?: s.chip
+        }
         s.probeSelector = probeSelection()
         s.wireProtocol = (protocolCombo.selectedItem as? WireProtocol) ?: WireProtocol.SWD
         s.speedKhz = (speedSpinner.value as? Int) ?: 4000
         s.coreIndex = (coreSpinner.value as? Int) ?: 0
         s.svdFilePath = svdPathField.text.trim()
+        s.chipDescriptionPath = chipYamlField.text.trim()
+        s.probeRsExtraArgs = currentExtraArgs.trim()
+        s.allowEraseAll = currentAllowEraseAll
         s.connectUnderReset = connectUnderResetCheck.isSelected
         s.flashingEnabled = flashCheck.isSelected
         s.flashEraseMode = (flashEraseModeCombo.selectedItem as? FlashEraseMode) ?: FlashEraseMode.SECTOR_ERASE

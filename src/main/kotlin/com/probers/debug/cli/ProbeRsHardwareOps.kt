@@ -6,6 +6,7 @@ import com.probers.debug.model.ChipTargetMemoryInfo
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeTargetSniffResult
 import com.probers.debug.model.WireProtocol
+import com.probers.debug.run.ProbeRsRunnerSync
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -190,7 +191,8 @@ object ProbeRsHardwareOps {
         probeRsExecutable: String = "probe-rs",
         customEnv: Map<String, String> = emptyMap(),
         passParentEnvs: Boolean = true,
-        baseDir: File? = null
+        baseDir: File? = null,
+        chipDescriptionPath: String? = null
     ): ProbeTargetSniffResult {
         val scan = ProbeRsCliService.scanProbes(
             probeRsExecutable = probeRsExecutable,
@@ -256,6 +258,10 @@ object ProbeRsHardwareOps {
         } else null
 
         val commonProbeFlags = buildList {
+            if (!chipDescriptionPath.isNullOrBlank()) {
+                add("--chip-description-path")
+                add(chipDescriptionPath.trim())
+            }
             add("--protocol")
             add(protocol.dapValue.lowercase(Locale.ROOT))
             if (speedKhz > 0) {
@@ -420,11 +426,17 @@ object ProbeRsHardwareOps {
         eraseMode: FlashEraseMode = FlashEraseMode.SECTOR_ERASE,
         preverify: Boolean = false,
         verify: Boolean = true,
-        allowEraseAll: Boolean = false
+        allowEraseAll: Boolean = false,
+        chipDescriptionPath: String? = null,
+        extraArgs: String = ""
     ): List<String> = buildList {
         add("download")
         add("--chip")
         add(chip)
+        if (!chipDescriptionPath.isNullOrBlank()) {
+            add("--chip-description-path")
+            add(chipDescriptionPath.trim())
+        }
         add("--protocol")
         add(protocol.dapValue.lowercase(Locale.ROOT))
         if (speedKhz > 0) {
@@ -452,7 +464,62 @@ object ProbeRsHardwareOps {
         if (verify) {
             add("--verify")
         }
+        ProbeRsRunnerSync.appendFilteredExtraArgs(
+            dest = this,
+            subcommand = "download",
+            rawExtraArgs = extraArgs,
+            hasChipDescriptionPath = !chipDescriptionPath.isNullOrBlank()
+        )
         add(elfPath)
+    }
+
+    /**
+     * Builds CLI arguments for `probe-rs verify` to compare a firmware image against on-chip Flash
+     * without erasing or writing target memory. Incompatible flash-write and run-only flags in
+     * `extraArgs` are filtered out automatically.
+     */
+    fun buildFlashVerifyArgs(
+        chip: String,
+        firmwarePath: String,
+        probeSelector: String? = null,
+        protocol: WireProtocol = WireProtocol.SWD,
+        speedKhz: Int = 4000,
+        connectUnderReset: Boolean = false,
+        chipDescriptionPath: String? = null,
+        extraArgs: String = ""
+    ): List<String> {
+        val trimmedChip = chip.trim()
+        require(trimmedChip.isNotEmpty()) { message("chip.required") }
+        require(firmwarePath.isNotBlank()) { message("hw.verify.choose") }
+        return buildList {
+            add("verify")
+            add("--chip")
+            add(trimmedChip)
+            if (!chipDescriptionPath.isNullOrBlank()) {
+                add("--chip-description-path")
+                add(chipDescriptionPath.trim())
+            }
+            add("--protocol")
+            add(protocol.dapValue.lowercase(Locale.ROOT))
+            if (speedKhz > 0) {
+                add("--speed")
+                add(speedKhz.toString())
+            }
+            if (!probeSelector.isNullOrBlank()) {
+                add("--probe")
+                add(probeSelector.trim())
+            }
+            if (connectUnderReset) {
+                add("--connect-under-reset")
+            }
+            ProbeRsRunnerSync.appendFilteredExtraArgs(
+                dest = this,
+                subcommand = "verify",
+                rawExtraArgs = extraArgs,
+                hasChipDescriptionPath = !chipDescriptionPath.isNullOrBlank()
+            )
+            add(firmwarePath.trim())
+        }
     }
 
     /**
@@ -473,7 +540,8 @@ object ProbeRsHardwareOps {
         connectUnderReset: Boolean = false,
         allowEraseAll: Boolean = false,
         verifyAfterErase: Boolean = false,
-        memoryInfo: ChipTargetMemoryInfo? = null
+        memoryInfo: ChipTargetMemoryInfo? = null,
+        chipDescriptionPath: String? = null
     ): EraseExecutionPlan {
         val trimmedChip = chip.trim()
         require(trimmedChip.isNotEmpty()) { message("chip.required") }
@@ -481,6 +549,10 @@ object ProbeRsHardwareOps {
         val commonFlags = buildList {
             add("--chip")
             add(trimmedChip)
+            if (!chipDescriptionPath.isNullOrBlank()) {
+                add("--chip-description-path")
+                add(chipDescriptionPath.trim())
+            }
             add("--protocol")
             add(protocol.dapValue.lowercase(Locale.ROOT))
             if (speedKhz > 0) {
@@ -597,7 +669,8 @@ object ProbeRsHardwareOps {
         probeSelector: String? = null,
         protocol: WireProtocol = WireProtocol.SWD,
         speedKhz: Int = 4000,
-        connectUnderReset: Boolean = false
+        connectUnderReset: Boolean = false,
+        chipDescriptionPath: String? = null
     ): List<String> {
         require(chip.isNotBlank()) { message("chip.required") }
         require(sizeBytes in 1L..(64L * 1024L * 1024L)) { message("readback.size.limit") }
@@ -605,6 +678,10 @@ object ProbeRsHardwareOps {
             add("read")
             add("--chip")
             add(chip.trim())
+            if (!chipDescriptionPath.isNullOrBlank()) {
+                add("--chip-description-path")
+                add(chipDescriptionPath.trim())
+            }
             add("--protocol")
             add(protocol.dapValue.lowercase(Locale.ROOT))
             if (speedKhz > 0) {

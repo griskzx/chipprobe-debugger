@@ -1,7 +1,12 @@
 package com.probers.debug.project
 
+import com.intellij.util.execution.ParametersListUtil
+import com.probers.debug.model.CargoProbeRsRunnerConfig
 import com.probers.debug.model.EmbeddedCargoProject
+import com.probers.debug.model.FlashEraseMode
+import com.probers.debug.model.WireProtocol
 import com.probers.debug.project.CargoMetadata.Dependency
+import java.io.File
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
@@ -10,6 +15,16 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.util.regex.PatternSyntaxException
 
+/**
+ * Discovers embedded Rust firmware targets and inherited Cargo settings across single-crate and
+ * multi-member workspaces.
+ *
+ * Discovery combines `cargo metadata` (when available) with lightweight TOML inspection of
+ * `Cargo.toml`, `.cargo/config.toml` (or legacy `.cargo/config`), and `Embed.toml`. Any workspace
+ * or package that declares a bare-metal target triple, a `probe-rs`/`probe-run` runner, `Embed.toml`,
+ * `defmt`, or `#![no_std]` firmware runtime dependencies is recognized as an embedded target.
+ * All workspace config files are treated strictly read-only.
+ */
 object CargoEmbeddedDetector {
     private val ignoredDirectories = setOf("target", ".git", ".gradle", ".intellijPlatform", "build")
     private val quoted = Regex(""""(?:\\.|[^"\\])*"|'[^']*'""")
@@ -20,6 +35,10 @@ object CargoEmbeddedDetector {
     private val espChips = setOf("esp32", "esp32c3", "esp32s3", "esp32c6", "esp32h2")
     private val builtInProfiles = setOf("dev", "release", "test", "bench")
 
+    /**
+     * Scans `workspaceRoot` (up to depth 3) for embedded Rust firmware packages using `cargo metadata`
+     * with a TOML fallback when metadata cannot run.
+     */
     fun detectProjects(workspaceRoot: Path): List<EmbeddedCargoProject> =
         detectProjects(workspaceRoot, CargoMetadata::read)
 
@@ -62,6 +81,10 @@ object CargoEmbeddedDetector {
         return readProject(dir, tables(dir.resolve("Cargo.toml")), owningWorkspace(dir))
     }
 
+    /**
+     * Resolves the effective Cargo `target` directory for `projectOrWorkspaceDir`, honoring
+     * `[build] target-dir` inherited from `.cargo/config.toml` before falling back to `<root>/target`.
+     */
     fun resolveTargetDirectory(projectOrWorkspaceDir: Path): Path {
         val dir = projectOrWorkspaceDir.toAbsolutePath().normalize()
         val workspace = owningWorkspace(dir)
@@ -129,6 +152,21 @@ object CargoEmbeddedDetector {
         cargoConfig(configDirectories(dir, owningWorkspace(dir)))
             .firstOrNull { it.table == "build" && it.key == "target" }?.raw?.let(::string)
 
+    /**
+     * Resolves the effective `[target.<...>] runner` configured for `dir` (walking up Cargo config
+     * directories) and parses `probe-rs` CLI flags into structured defaults plus extra CLI arguments.
+     */
+    fun detectProbeRsRunner(dir: Path, targetTriple: String? = null): CargoProbeRsRunnerConfig? {
+        val base = dir.toAbsolutePath().normalize()
+        val workspace = owningWorkspace(base)
+        val config = cargoConfig(configDirectories(base, workspace))
+        val effectiveTriple = targetTriple?.takeIf { it.isNotBlank() }
+            ?: config.firstOrNull { it.table == "build" && it.key == "target" }?.raw?.let(::string)
+            ?: tables(base.resolve("Cargo.toml")).value("build", "target")
+        val runners = config.filter { it.key == "runner" && it.table.startsWith("target.") }
+        return selectProbeRsRunner(runners, effectiveTriple)
+    }
+
     internal fun workspaceRootFor(dir: Path): Path? =
         owningWorkspace(dir.toAbsolutePath().normalize())?.root
 
@@ -186,7 +224,13 @@ object CargoEmbeddedDetector {
         return if (root != null && dir.startsWith(root)) ancestors.toList() else ancestors.take(5).toList()
     }
 
-    private data class Setting(val table: String, val key: String, val raw: String, val baseDir: Path)
+    private data class Setting(
+        val table: String,
+        val key: String,
+        val raw: String,
+        val baseDir: Path,
+        val sourceFile: Path? = null
+    )
 
     private fun cargoConfig(dirs: List<Path>): List<Setting> = dirs.flatMap { dir ->
         val file = listOf(".cargo/config.toml", ".cargo/config").map(dir::resolve).firstOrNull(Files::isRegularFile)
@@ -195,7 +239,7 @@ object CargoEmbeddedDetector {
 
     private fun settings(dir: Path, file: Path?): List<Setting> =
         file?.let(::tables).orEmpty().flatMap { table ->
-            table.fields.map { (key, raw) -> Setting(table.name, key, raw, dir) }
+            table.fields.map { (key, raw) -> Setting(table.name, key, raw, dir, file) }
         }
 
     private fun targetDirectory(dir: Path, workspace: Workspace?, config: List<Setting>): Path {
@@ -220,14 +264,9 @@ object CargoEmbeddedDetector {
             ?: manifest.value("build", "target")
         val runners = config.filter { it.key == "runner" && it.table.startsWith("target.") }
         val deps = metadata?.dependencies ?: dependencies(manifest, workspace)
-        val chip = runners.sortedBy {
-            val selector = it.table.removePrefix("target.")
-            when {
-                selector == triple -> 0
-                selector.startsWith("cfg(") -> 1
-                else -> 2
-            }
-        }.firstNotNullOfOrNull { runnerChip(it.raw) }
+        val parsedRunner = selectProbeRsRunner(runners, triple)
+        val chip = parsedRunner?.chip
+            ?: runners.sortedBy { runnerSelectorRank(it.table, triple) }.firstNotNullOfOrNull { runnerChip(it.raw) }
             ?: embed.firstOrNull { it.table == "default.general" && it.key == "chip" }?.raw?.let(::string)
             ?: embed.firstNotNullOfOrNull { if (it.key == "chip") string(it.raw) else null }
             ?: deps.firstNotNullOfOrNull(::featureChip)
@@ -270,7 +309,8 @@ object CargoEmbeddedDetector {
                 ?: manifest.filter { it.name == "[bin]" }.mapNotNull {
                     val bin = it.fields["name"]?.let(::string)?.takeIf { it in bins } ?: return@mapNotNull null
                     strings(it.fields["required-features"]).takeIf(List<String>::isNotEmpty)?.let { features -> bin to features }
-                }.toMap()
+                }.toMap(),
+            runnerConfig = parsedRunner
         )
     }
 
@@ -352,9 +392,140 @@ object CargoEmbeddedDetector {
     private fun defaultBinary(manifest: List<Table>, bins: Collection<String>): String? =
         manifest.value("package", "default-run")?.takeIf { it in bins } ?: bins.firstOrNull()
 
+    private fun runnerSelectorRank(table: String, triple: String?): Int {
+        val selector = table.removePrefix("target.")
+        return when {
+            triple != null && selector == triple -> 0
+            selector.startsWith("cfg(") -> 1
+            else -> 2
+        }
+    }
+
+    private fun tokenizeRunner(raw: String): List<String>? =
+        if (raw.startsWith("[")) strings(raw)
+        else string(raw)?.let { text -> runnerWord.findAll(text).map { unquote(it.value) }.toList() }
+
+    private fun selectProbeRsRunner(runners: List<Setting>, triple: String?): CargoProbeRsRunnerConfig? =
+        runners.sortedBy { runnerSelectorRank(it.table, triple) }
+            .firstNotNullOfOrNull { parseProbeRsRunnerSetting(it) }
+
+    private fun parseProbeRsRunnerSetting(setting: Setting): CargoProbeRsRunnerConfig? {
+        val words = tokenizeRunner(setting.raw)?.filter { it.isNotEmpty() } ?: return null
+        return parseProbeRsRunnerTokens(words, setting.baseDir, setting.sourceFile?.toString().orEmpty())
+    }
+
+    /**
+     * Parses `[target.<...>] runner` tokens for `probe-rs` (`run`/`attach`/`download`) into structured
+     * defaults plus residual CLI flags. Returns `null` for unrelated runners (e.g. `elf2uf2-rs`,
+     * `espflash`, `qemu`, or `probe-rs gdb`) so incompatible flags are never forwarded to `probe-rs`.
+     */
+    internal fun parseProbeRsRunnerTokens(
+        words: List<String>,
+        baseDir: Path? = null,
+        sourceFile: String = ""
+    ): CargoProbeRsRunnerConfig? {
+        if (words.isEmpty()) return null
+        val exeName = File(words[0]).name.lowercase()
+        val isProbeRs = exeName == "probe-rs" || exeName == "probe-rs.exe" ||
+            exeName == "probe-rs-cli" || exeName == "probe-rs-cli.exe"
+        if (!isProbeRs) return null
+
+        var idx = 1
+        // Skip the standard probe-rs execution subcommand if present; reject unrelated subcommands (e.g. gdb/trace).
+        if (idx < words.size && !words[idx].startsWith("-")) {
+            val sub = words[idx].lowercase()
+            if (sub !in setOf("run", "attach", "download")) return null
+            idx++
+        }
+
+        // Track explicit presence of each flag so unspecified options stay null (allowing IDE defaults
+        // and three-way sync to distinguish "omitted in config.toml" from an explicit setting).
+        var chip: String? = null
+        var probeSelector: String? = null
+        var wireProtocol: WireProtocol? = null
+        var speedKhz: Int? = null
+        var connectUnderReset: Boolean? = null
+        var allowEraseAll: Boolean? = null
+        var flashEraseMode: FlashEraseMode? = null
+        var preverify: Boolean? = null
+        var verify: Boolean? = null
+        var catchHardfault: Boolean? = null
+        var catchReset: Boolean? = null
+        var chipDescriptionPath: String? = null
+        val extraTokens = mutableListOf<String>()
+
+        fun consumeValue(flag: String, inlineValue: String?): String? {
+            if (inlineValue != null) return inlineValue
+            val next = words.getOrNull(idx + 1) ?: return null
+            if (next.startsWith("-") && flag !in setOf("--log-format", "--semihosting-file")) return null
+            idx++
+            return next
+        }
+
+        while (idx < words.size) {
+            val token = words[idx]
+            if (token == "--") {
+                extraTokens.addAll(words.subList(idx, words.size))
+                break
+            }
+            val eq = token.indexOf('=')
+            val flag = if (eq > 0 && token.startsWith("--")) token.substring(0, eq) else token
+            val inlineVal = if (eq > 0 && token.startsWith("--")) token.substring(eq + 1) else null
+
+            when (flag) {
+                "--chip" -> consumeValue(flag, inlineVal)?.takeIf { it.isNotBlank() }?.let { chip = it }
+                "--probe" -> consumeValue(flag, inlineVal)?.takeIf { it.isNotBlank() }?.let { probeSelector = it }
+                "--protocol" -> consumeValue(flag, inlineVal)?.let { value ->
+                    WireProtocol.entries.firstOrNull { it.dapValue.equals(value, ignoreCase = true) }?.let { wireProtocol = it }
+                }
+                "--speed" -> consumeValue(flag, inlineVal)?.toIntOrNull()?.takeIf { it > 0 }?.let { speedKhz = it }
+                "--connect-under-reset" -> connectUnderReset = true
+                "--allow-erase-all" -> allowEraseAll = true
+                "--chip-erase" -> flashEraseMode = FlashEraseMode.FULL_CHIP_ERASE
+                "--restore-unwritten" -> flashEraseMode = FlashEraseMode.RESTORE_UNWRITTEN
+                "--preverify" -> preverify = true
+                "--verify" -> verify = true
+                "--catch-hardfault" -> catchHardfault = true
+                "--no-catch-hardfault" -> catchHardfault = false
+                "--catch-reset" -> catchReset = true
+                "--no-catch-reset" -> catchReset = false
+                "--chip-description-path" -> consumeValue(flag, inlineVal)?.takeIf { it.isNotBlank() }?.let { rawPath ->
+                    chipDescriptionPath = resolveRunnerPath(baseDir, rawPath)
+                }
+                "--non-interactive" -> Unit
+                else -> extraTokens.add(token)
+            }
+            idx++
+        }
+
+        return CargoProbeRsRunnerConfig(
+            sourceFile = sourceFile,
+            rawCommand = ParametersListUtil.join(words),
+            chip = chip,
+            probeSelector = probeSelector,
+            wireProtocol = wireProtocol,
+            speedKhz = speedKhz,
+            connectUnderReset = connectUnderReset,
+            allowEraseAll = allowEraseAll,
+            flashEraseMode = flashEraseMode,
+            preverifyBeforeFlashing = preverify,
+            verifyAfterFlashing = verify,
+            catchHardfault = catchHardfault,
+            catchReset = catchReset,
+            chipDescriptionPath = chipDescriptionPath,
+            extraArgs = ParametersListUtil.join(extraTokens)
+        )
+    }
+
+    private fun resolveRunnerPath(baseDir: Path?, rawPath: String): String {
+        val candidate = File(rawPath)
+        if (candidate.isAbsolute || baseDir == null) return rawPath
+        val resolved = resolvePath(baseDir, rawPath) ?: return rawPath
+        return if (Files.exists(resolved)) resolved.toString() else rawPath
+    }
+
     private fun runnerChip(raw: String): String? {
-        val words = if (raw.startsWith("[")) strings(raw)
-            else runnerWord.findAll(string(raw) ?: return null).map { unquote(it.value) }.toList()
+        val words = tokenizeRunner(raw) ?: return null
         val index = words.indexOfFirst { it == "--chip" || it.startsWith("--chip=") }
         if (index < 0) return null
         val chip = if (words[index] == "--chip") words.getOrNull(index + 1) else words[index].substringAfter('=')
