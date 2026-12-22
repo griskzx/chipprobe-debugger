@@ -17,6 +17,14 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.4.0</h3>
+        <ul>
+            <li><b>One-way <code>.cargo/config.toml</code> runner sync &amp; live <code>probe-rs</code> arguments:</b> Automatically import <code>probe-rs</code> <code>runner</code> flags one-way from <code>.cargo/config.toml</code> without modifying project files, and edit arguments in the collapsible <b>Advanced probe-rs options</b> section with bidirectional sync to GUI controls.</li>
+            <li><b>Custom chip YAML &amp; Verify Flash:</b> Pass custom <code>--chip-description-path</code> YAML targets across Run, Debug (DAP), and Flash tools, and compare firmware against on-chip Flash read-only in the new <b>Verify Flash</b> tab.</li>
+            <li><b>Smart Debug &amp; cleaner sidebar:</b> Enable <code>--preverify</code> by default so <b>Debug</b> skips reflashing unchanged firmware, streamline the sidebar toolbar to a single Debug action with <b>Attach Running (No Reset)</b> in the right-click menu, and fix full-row right-click hit detection.</li>
+            <li><b>Embassy stepping &amp; platform fixes:</b> Stop immediately with actionable guidance when PC stalls on <code>noreturn</code> entry wrappers (such as <code>#[embassy_executor::main]</code>) or when an Embassy task yields at <code>.await</code> into executor WFE, emit explicit <code>--no-catch-reset</code>/<code>--no-catch-hardfault</code> flags for <code>probe-rs &gt;= 0.28</code>, and enforce write-safe EDT modality during document saves and launches.</li>
+        </ul>
+
         <h3>0.3.3</h3>
         <ul>
             <li><b>Inline searchable target chip selector:</b> Filter the built-in <code>probe-rs</code> chip catalog live by name or family directly inside the Run/Debug configuration target chip field, with keyboard and mouse selection and without losing focus or caret position when the catalog finishes loading asynchronously.</li>

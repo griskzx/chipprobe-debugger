@@ -2,6 +2,25 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- **One-Way `.cargo/config.toml` Runner Sync & Bidirectional `probe-rs` Arguments:** Automatically parses `probe-rs` `runner` definitions from `.cargo/config.toml` into ChipProbe run configurations one-way (IDE edits never modify `config.toml`), and exposes a collapsible **Advanced probe-rs options** section with a full-width editable `probe-rs arguments` field bidirectionally synced with the GUI target, bus, flashing, exception, and custom chip YAML controls.
+- **Custom Chip Description YAML (`--chip-description-path`):** Supports custom `probe-rs` target YAML files across Run, Debug (DAP `chipDescriptionPath`), Flash, Verify, Erase, Readback, and target diagnostics, bypassing the built-in chip catalog check when a custom YAML is supplied.
+- **Read-Only Verify Flash Tool:** Added a dedicated **Verify Flash** tab to the Flash tools dialog running `probe-rs verify` to compare on-chip Flash against an ELF, BIN, or HEX image without modifying memory.
+
+### Changed
+
+- **Streamlined Smart Debug Workflow:** Enabled `--preverify` (**Skip unchanged regions**) by default so **Debug** automatically compares on-chip Flash with the compiled ELF and skips reflashing when identical. Streamlined the ChipProbe sidebar toolbar to a single smart **Debug** button, moved non-resetting **Attach Running (No Reset)** into the firmware right-click context menu, and added descriptive hover tooltips.
+
+### Fixed
+
+- **Write-Safe EDT Modality for Document Saves & Run Actions:** Replaced `ModalityState.any()` with write-safe EDT modality (`ModalityState.defaultModalityState()` / `TransactionGuard`) across Cargo build document saves and run/debug launchers, preventing `Write-unsafe context!` exceptions in RustRover 2026.3+.
+- **Explicit Exception-Catch Flags for `probe-rs >= 0.28`:** Emits `--no-catch-reset` and `--no-catch-hardfault` when unchecked so disabled exception catches are respected on `probe-rs 0.28+` where catching is enabled by default.
+- **Embassy & `noreturn` Stepping Hardening:** Stops `SourceStepping` and `StepOutPlan` immediately when `probe-rs` halts without advancing PC (such as stepping over `#[embassy_executor::main]` / `DW_AT_noreturn` `__cortex_m_rt_main`) instead of retrying up to 32 times, stops Step Over cleanly when an Embassy async task yields at `.await` into `SyncExecutor::poll` / `Executor::run` WFE (including LTO-inlined executor stacks), and prints actionable console hints.
+- **Full-Row Sidebar Right-Click Selection:** Fixed right-clicking on the blank right half of a ChipProbe explorer row so the firmware context menu (including **Attach Running (No Reset)**) reliably appears.
+
 ## [0.3.3] - 2026-12-22
 
 ### Changed
