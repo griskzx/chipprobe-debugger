@@ -52,7 +52,7 @@ class ProbeRsProjectTaskRunner : ProjectTaskRunner() {
 
         val settings = RunManager.getInstance(project).findSettings(target)
         if (settings != null) {
-            ApplicationManager.getApplication().invokeLater {
+            ApplicationManager.getApplication().invokeLater({
                 if (project.isDisposed) complete(BuildOutcome.ABORTED)
                 else try {
                     ProbeRsExplorerOperations(project).build(settings) { success, cancelled ->
@@ -65,7 +65,7 @@ class ProbeRsProjectTaskRunner : ProjectTaskRunner() {
                 } catch (e: Exception) {
                     promise.setError(e)
                 }
-            }
+            }, ProbeRsCargoBuildRunner.writeSafeModality())
             return promise
         }
 

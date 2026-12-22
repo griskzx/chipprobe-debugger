@@ -3,6 +3,9 @@ package com.probers.debug.run
 import com.intellij.execution.configurations.RuntimeConfigurationError
 import com.intellij.execution.configuration.EnvironmentVariablesTextFieldWithBrowseButton
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.TransactionGuard
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.ui.ValidationInfo
@@ -25,6 +28,8 @@ import com.probers.debug.ui.ChipSearchField
 import com.probers.debug.ui.ProbeRsEraseAndDumpDialog
 import org.jdom.Element
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JLabel
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
@@ -270,5 +275,32 @@ class ProbeRsCargoPreviewTest : BasePlatformTestCase() {
         val applyErr = runCatching { editor.applyTo(config) }.exceptionOrNull()
         assertInstanceOf(applyErr, ConfigurationException::class.java)
         assertEquals(message("cargo.command.run.invalid"), applyErr!!.message)
+    }
+
+    fun testWriteSafeModalityFallsBackFromAnyAndSavesDocumentsFromBackgroundThread() {
+        verifyWriteSafeModalityAndBackgroundSave()
+    }
+
+    private fun verifyWriteSafeModalityAndBackgroundSave() {
+        assertEquals(ModalityState.nonModal(), ProbeRsCargoBuildRunner.writeSafeModality(ModalityState.any()))
+        assertEquals(ModalityState.nonModal(), ProbeRsCargoBuildRunner.writeSafeModality(ModalityState.nonModal()))
+        assertSame(ModalityState.any(), ProbeRsCargoBuildRunner.writeSafeModality(ModalityState.any()) { true })
+
+        val finished = AtomicBoolean(false)
+        val failure = AtomicReference<Throwable?>(null)
+        ApplicationManager.getApplication().executeOnPooledThread {
+            try {
+                ApplicationManager.getApplication().invokeAndWait({
+                    assertTrue(TransactionGuard.getInstance().isWritingAllowed())
+                    FileDocumentManager.getInstance().saveAllDocuments()
+                }, ProbeRsCargoBuildRunner.writeSafeModality(ModalityState.any()))
+            } catch (t: Throwable) {
+                failure.set(t)
+            } finally {
+                finished.set(true)
+            }
+        }
+        PlatformTestUtil.waitWithEventsDispatching("background saveAllDocuments did not finish", { finished.get() }, 10)
+        failure.get()?.let { throw it }
     }
 }

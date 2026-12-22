@@ -82,15 +82,15 @@ class ProbeRsAutoSetupActivity : ProjectActivity {
     override suspend fun execute(project: Project) {
         val dir = project.basePath?.let(Path::of) ?: return
         val app = ApplicationManager.getApplication()
-        app.invokeLater {
+        app.invokeLater({
             if (project.isDisposed) return@invokeLater
             val importer = FirmwareConfigurationImport(project)
             if (importer.shouldDiscoverOnOpen()) app.executeOnPooledThread {
                 if (!project.isDisposed) {
                     val targets = CargoEmbeddedDetector.detectProjects(dir)
-                    app.invokeLater { if (!project.isDisposed) importer.finishFirstOpen(targets) }
+                    app.invokeLater({ if (!project.isDisposed) importer.finishFirstOpen(targets) }, ProbeRsCargoBuildRunner.writeSafeModality())
                 }
             }
-        }
+        }, ProbeRsCargoBuildRunner.writeSafeModality())
     }
 }

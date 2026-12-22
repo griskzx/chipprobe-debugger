@@ -14,7 +14,6 @@ import com.intellij.execution.ui.RunContentDescriptor
 import com.intellij.execution.ui.ConsoleView
 import com.intellij.execution.ui.ConsoleViewContentType
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -93,7 +92,7 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                     // Spawn OS processes on background thread (avoids IntelliJ EDT SlowOperations warnings!)
                     if (environment.executor.id == DefaultDebugExecutor.EXECUTOR_ID) {
                         val spawnedClient = ProbeRsDapClient.spawnProcess(settings)
-                        ApplicationManager.getApplication().invokeLater {
+                        ApplicationManager.getApplication().invokeLater({
                             if (indicator.isCanceled || environment.project.isDisposed) {
                                 Thread({ spawnedClient.close() }, "probe-rs-cleanup").apply { isDaemon = true; start() }
                                 promise.setResult(null)
@@ -115,7 +114,7 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                                 Thread({ spawnedClient.close() }, "probe-rs-cleanup").apply { isDaemon = true; start() }
                                 promise.setError(t)
                             }
-                        }
+                        }, ProbeRsCargoBuildRunner.writeSafeModality())
                     } else {
                         environment.putUserData(GUARDED_SETTINGS, settings)
                         val execRes = try {
@@ -126,7 +125,7 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                         (execRes?.executionConsole as? ConsoleView)?.print(
                             message(if (settings.reflashesOnStart) "tier2.banner.flash" else "tier2.banner.logs") + "\n",
                             ConsoleViewContentType.SYSTEM_OUTPUT)
-                        ApplicationManager.getApplication().invokeLater {
+                        ApplicationManager.getApplication().invokeLater({
                             if (indicator.isCanceled || environment.project.isDisposed) {
                                 execRes?.processHandler?.destroyProcess()
                                 promise.setResult(null)
@@ -140,7 +139,7 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
                             } catch (t: Throwable) {
                                 promise.setError(t)
                             }
-                        }
+                        }, ProbeRsCargoBuildRunner.writeSafeModality())
                     }
                 } catch (t: Throwable) {
                     promise.setError(t)
@@ -154,7 +153,7 @@ class ProbeRsProgramRunner : AsyncProgramRunner<RunnerSettings>() {
     private fun executeCommand(environment: ExecutionEnvironment, state: RunProfileState): Promise<RunContentDescriptor?> {
         val promise = AsyncPromise<RunContentDescriptor?>()
         val app = ApplicationManager.getApplication()
-        val modality = ModalityState.defaultModalityState()
+        val modality = ProbeRsCargoBuildRunner.writeSafeModality()
         app.executeOnPooledThread {
             try {
                 val result = state.execute(environment.executor, this)

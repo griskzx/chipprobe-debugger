@@ -23,6 +23,7 @@ import com.intellij.execution.process.ProcessOutputTypes
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.TransactionGuard
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
@@ -338,6 +339,16 @@ object ProbeRsCargoBuildRunner {
         flashRegions: List<ChipMemoryRegion> = emptyList()
     ): CargoBuildResult = runCargoBuild(project, request, ramRegions, flashRegions, requireArtifact = true)
 
+    /**
+     * Returns a write-safe modality for EDT document/model updates dispatched from background threads.
+     * Background progress indicators or coroutine thread contexts can propagate `ModalityState.any()`,
+     * which `TransactionGuard` rejects for write operations such as `FileDocumentManager.saveAllDocuments()`.
+     */
+    internal fun writeSafeModality(
+        candidate: ModalityState = ModalityState.defaultModalityState(),
+        isWriteSafe: (ModalityState) -> Boolean = { TransactionGuard.getInstance().isWriteSafeModality(it) }
+    ): ModalityState = if (isWriteSafe(candidate)) candidate else ModalityState.nonModal()
+
     private fun runCargoBuild(
         project: Project,
         request: CargoBuildRequest,
@@ -349,13 +360,22 @@ object ProbeRsCargoBuildRunner {
 
         val app = ApplicationManager.getApplication()
         if (app.isDispatchThread) {
-            FileDocumentManager.getInstance().saveAllDocuments()
+            if (TransactionGuard.getInstance().isWritingAllowed()) {
+                FileDocumentManager.getInstance().saveAllDocuments()
+            } else {
+                // Avoid tripping TransactionGuard assertions if invoked from a write-unsafe EDT callback.
+                app.invokeLater({
+                    if (!project.isDisposed) {
+                        FileDocumentManager.getInstance().saveAllDocuments()
+                    }
+                }, ModalityState.nonModal())
+            }
         } else {
             app.invokeAndWait({
                 if (!project.isDisposed) {
                     FileDocumentManager.getInstance().saveAllDocuments()
                 }
-            }, ModalityState.defaultModalityState())
+            }, writeSafeModality())
         }
 
         val buildViewManager = project.getService(BuildViewManager::class.java)
