@@ -2,6 +2,17 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.3.3] - 2026-12-22
+
+### Changed
+
+- **Inline Searchable Target Chip Field:** Replaced the target chip combo box and separate **Find chip** button in Run/Debug configurations with an inline searchable chip selector that filters the built-in `probe-rs` chip catalog live by chip name or family while typing, with keyboard (`Up`/`Down`/`Enter`/`Escape`) and mouse selection.
+
+### Fixed
+
+- **Text Editing & Caret Preservation After Apply:** Preserved cursor position and prevented unwanted text selection or rewinding when `Apply` or `resetFrom` runs across Run/Debug configuration text fields (build command, custom ELF, SVD path, `probe-rs` path, target chip) and **Settings | Tools | ChipProbe Debugger** path inputs (`.env` file and custom `probe-rs` path), including when the chip catalog finishes loading asynchronously mid-keystroke.
+- **Non-Blocking EDT Configuration Validation:** Stopped synchronously loading an uncached `probe-rs` chip catalog on the Swing Event Dispatch Thread during editor snapshots; missing catalogs load asynchronously in the editor while full validation runs on the background runner thread.
+
 ## [0.3.2] - 2026-12-15
 
 ### Added

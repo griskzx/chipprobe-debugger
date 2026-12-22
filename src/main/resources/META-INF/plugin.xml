@@ -17,6 +17,13 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.3.3</h3>
+        <ul>
+            <li><b>Inline searchable target chip selector:</b> Filter the built-in <code>probe-rs</code> chip catalog live by name or family directly inside the Run/Debug configuration target chip field, with keyboard and mouse selection and without losing focus or caret position when the catalog finishes loading asynchronously.</li>
+            <li><b>Preserve text editing after Apply:</b> Keep cursor position and avoid rewinding or selecting unchanged text across Run/Debug configuration inputs and <b>Settings | Tools | ChipProbe Debugger</b> path fields after clicking Apply.</li>
+            <li><b>Non-blocking EDT configuration checks:</b> Defer uncached chip-catalog loading off the EDT during editor snapshots while keeping full validation on the background launch path.</li>
+        </ul>
+
         <h3>0.3.2</h3>
         <ul>
             <li><b>Linker-aware ELF memory table:</b> Parse <code>MEMORY</code> regions from project and build-script linker scripts (including <code>memory.x</code> and <code>flip-link</code> layouts) and render a clean aligned English flash/RAM table after builds.</li>
