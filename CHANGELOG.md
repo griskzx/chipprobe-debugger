@@ -2,6 +2,23 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.5.0] - 2026-12-24
+
+### Added
+
+- **Custom Target Hub for Non-Built-In MCUs:** Manage saved project (`.idea/chipprobe/targets`) and global custom `probe-rs` target YAML collections, import ARM CMSIS-Pack (`.pack`) archives via `target-gen pack`, synthesize complete `ChipFamily` YAMLs from standalone Keil/CMSIS `.FLM` flash algorithms via `target-gen elf`, and pin custom YAML chip variants at the top of the chip search dropdown.
+- **Custom Binary (`.bin`) & Declarative TOML Manifest Flashing:** Added the **Flash image** tab to the Flash Manager dialog and a direct **Flash Custom Image (`.bin` / TOML)…** action in Hardware Tools supporting single `.bin` / `.hex` / `.elf` / `.uf2` images (`--base-address`, `--skip`) as well as ordered multi-image `chipprobe-flash.toml` manifests with relative-path-first resolution, starter template generation, per-row toggles, `max_size` / `end_address` / `range` ceiling validation, and pairwise `.bin` address-overlap checks.
+- **Raw `.bin` Flash Verification:** Extended the **Verify Flash** tab (`probe-rs verify`) with format selection, base address, and `--skip` support for raw binary images.
+- **Modular English & Simplified Chinese Documentation:** Separated `README.md` (English) and `README.zh-CN.md` (Simplified Chinese) into dedicated landing pages linked to mirrored guides under `docs/en/` and `docs/zh-CN/`.
+
+### Changed
+
+- **Safe Sector-Preserving Defaults & Offline Flash Manager:** Defaulted custom image flashing to `--restore-unwritten` so writing small `.bin` regions preserves untouched bytes sharing the same Flash sector; enforced first-step-only `--chip-erase` and final-step-only `--reset` across multi-image batches; deferred debug-probe selection to execution so the Flash Manager can open offline to inspect Flash layouts, generate manifests, and validate addresses.
+
+### Fixed
+
+- **Custom Target YAML Parsing & Dark-Theme UI Polish:** Added zero-indent `serde_yaml` / `target-gen` sequence parsing, writable `!Generic` RAM region recognition, strict `target-gen pack` output filtering in non-empty directories, custom YAML launch-guard support, and JetBrains native `JBSplitter` dividers in the Custom Target Hub.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

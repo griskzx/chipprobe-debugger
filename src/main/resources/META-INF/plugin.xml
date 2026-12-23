@@ -7,16 +7,24 @@
         <p>Build, flash and debug embedded Rust firmware in RustRover and compatible JetBrains IDEs using the <code>probe-rs</code> CLI and DAP server.</p>
         <p><i>Independent community-crafted plugin, unaffiliated with JetBrains or the official probe-rs project.</i></p>
         <ul>
-            <li><b>Find firmware and hardware.</b> Discover binaries across Cargo workspace members using inherited <code>.cargo/config.toml</code> and <code>Embed.toml</code> settings. Select a connected probe and search over 4,300 chip variants by name or family.</li>
+            <li><b>Find firmware and hardware.</b> Discover binaries across Cargo workspace members using inherited <code>.cargo/config.toml</code> and <code>Embed.toml</code> settings. Select a connected probe and search over 4,300 built-in chips or manage custom target YAMLs (CMSIS-Pack / <code>.FLM</code>).</li>
             <li><b>Build from the toolbar.</b> Select a ChipProbe configuration and a <code>dev</code>, <code>release</code> or custom Cargo profile. The Build button and the Cargo Build before-launch task stream compiler output to the Build tool window and report ELF flash and RAM usage.</li>
             <li><b>Share project environment variables.</b> ChipProbe watches project <code>.env</code> files and applies manual entries with higher priority. New IDE terminals, Cargo run configurations, Rust build and lint tools, and Rustfmt can use the same values. Explicit Cargo run-configuration variables take precedence.</li>
-            <li><b>Inspect the MCU connection and manage flash.</b> Inspect the debug bus and confirm a selected MCU with a memory read. Flash firmware, attach to a running target, reset the MCU, erase the whole chip or a selected address range, or export flash contents to a file.</li>
+            <li><b>Inspect the MCU connection and manage flash.</b> Inspect the debug bus and confirm a selected MCU with a memory read. Flash ELF firmware or custom <code>.bin</code>/<code>.hex</code>/<code>.uf2</code> images and TOML manifests, attach to a running target, reset the MCU, erase the chip or an address range, read back flash, or verify flash read-only.</li>
             <li><b>Debug on the target.</b> Set hardware breakpoints and data watchpoints, step through source or disassembly, inspect multicore stacks, and catch Cortex-M HardFault and Reset exceptions. Follow RTT/defmt logs, inspect CMSIS-SVD peripheral registers and watch live memory.</li>
         </ul>
         <p>Use <a href="https://probe.rs">probe-rs</a> version 0.30 or later from your system <code>PATH</code>, or open <b>Settings | Tools | ChipProbe Debugger</b> to download an IDE-managed copy or select a local executable.</p>
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.5.0</h3>
+        <ul>
+            <li><b>Custom Target Hub for non-built-in MCUs:</b> Manage project and global custom <code>probe-rs</code> target YAML collections, import ARM CMSIS-Pack (<code>.pack</code>) archives via <code>target-gen pack</code>, synthesize complete target YAMLs from standalone <code>.FLM</code> flash algorithms via <code>target-gen elf</code>, and pin custom variants at the top of the chip search dropdown.</li>
+            <li><b>Custom <code>.bin</code> &amp; TOML manifest flashing:</b> Added the <b>Flash image</b> tab and <b>Flash Custom Image (.bin / TOML)…</b> hardware action supporting single <code>.bin</code>/<code>.hex</code>/<code>.elf</code>/<code>.uf2</code> images (with <code>--base-address</code> and <code>--skip</code>) and sequential multi-image <code>chipprobe-flash.toml</code> manifests (relative-path-first resolution, starter templates, <code>max_size</code>/overlap guards, default <code>--restore-unwritten</code> sector preservation, first-step-only <code>--chip-erase</code>, and final-step-only <code>--reset</code>).</li>
+            <li><b>Raw <code>.bin</code> verification &amp; offline Flash Manager:</b> Added <code>.bin</code> base-address and <code>--skip</code> support to <b>Verify Flash</b>, and deferred probe selection to execution so the Flash Manager can open offline to inspect Flash layouts and validate ranges.</li>
+            <li><b>YAML parser &amp; documentation updates:</b> Added zero-indent <code>serde_yaml</code> sequence parsing, writable <code>!Generic</code> RAM region support, native <code>JBSplitter</code> dark-theme dividers, and split English and Simplified Chinese documentation into modular guides under <code>docs/en/</code> and <code>docs/zh-CN/</code>.</li>
+        </ul>
+
         <h3>0.4.0</h3>
         <ul>
             <li><b>One-way <code>.cargo/config.toml</code> runner sync &amp; live <code>probe-rs</code> arguments:</b> Automatically import <code>probe-rs</code> <code>runner</code> flags one-way from <code>.cargo/config.toml</code> without modifying project files, and edit arguments in the collapsible <b>Advanced probe-rs options</b> section with bidirectional sync to GUI controls.</li>
