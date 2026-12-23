@@ -520,37 +520,57 @@ object ProbeRsTargetYamlParser {
         for (item in items) {
             if (item.isEmpty()) continue
             val first = item.first().text.trim()
+            val isGeneric = first.startsWith("!Generic", ignoreCase = true)
             val kind = when {
                 first.startsWith("!Nvm", ignoreCase = true) -> "NVM"
                 first.startsWith("!Ram", ignoreCase = true) -> "RAM"
+                isGeneric -> "RAM"
                 else -> null
             } ?: continue
 
             var rangeStart: Long? = null
             var rangeEnd: Long? = null
+            var writeDisabled = false
             var idx = 0
             while (idx < item.size) {
                 val line = item[idx]
                 val (key, value) = splitKeyValue(line.text) ?: run { idx++; continue }
-                if (key == "range") {
-                    val inlineRange = parseInlineRange(value)
-                    if (inlineRange != null) {
-                        rangeStart = inlineRange.first
-                        rangeEnd = inlineRange.second
-                        idx++
-                    } else {
+                when (key) {
+                    "range" -> {
+                        val inlineRange = parseInlineRange(value)
+                        if (inlineRange != null) {
+                            rangeStart = inlineRange.first
+                            rangeEnd = inlineRange.second
+                            idx++
+                        } else {
+                            val end = findBlockEnd(item, idx + 1, line.indent)
+                            val nested = parseStartEndBlock(item.subList(idx + 1, end))
+                            if (nested != null) {
+                                rangeStart = nested.first
+                                rangeEnd = nested.second
+                            }
+                            idx = end
+                        }
+                    }
+                    "access" -> {
                         val end = findBlockEnd(item, idx + 1, line.indent)
-                        val nested = parseStartEndBlock(item.subList(idx + 1, end))
-                        if (nested != null) {
-                            rangeStart = nested.first
-                            rangeEnd = nested.second
+                        if (value.isNotEmpty() && Regex("""\bwrite\s*:\s*false\b""", RegexOption.IGNORE_CASE).containsMatchIn(value)) {
+                            writeDisabled = true
+                        }
+                        for (j in (idx + 1) until end) {
+                            val accessKv = splitKeyValue(item[j].text) ?: continue
+                            if (accessKv.first == "write" && accessKv.second.equals("false", ignoreCase = true)) {
+                                writeDisabled = true
+                            }
                         }
                         idx = end
                     }
-                } else {
-                    idx++
+                    else -> idx++
                 }
             }
+            // target-gen pack emits non-executable SRAM (e.g. CCMRAM / DTCM / IRAM2 with access="rw")
+            // as !Generic without write: false; treat writable !Generic as RAM while skipping read-only ROM.
+            if (isGeneric && writeDisabled) continue
             val start = rangeStart
             val end = rangeEnd
             if (start != null && end != null && end > start) {

@@ -192,7 +192,7 @@ object ProbeRsCustomTargetManager {
             return GenerationResult(false, emptyList(), "", "Cannot create output directory: ${outputDir.path}")
         }
         val beforeSnapshots = listYamlFiles(outputDir).associate {
-            runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) to it.lastModified()
+            runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) to (it.lastModified() to it.length())
         }
         val run = runStreamingProcess(
             args = buildPackArgs(targetGenExecutable, packOrDir, outputDir),
@@ -212,11 +212,15 @@ object ProbeRsCustomTargetManager {
             )
         }
         val allAfter = listYamlFiles(outputDir)
-        val freshFiles = allAfter.filter { file ->
-            val key = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
-            val prev = beforeSnapshots[key]
-            prev == null || file.lastModified() >= prev
-        }.ifEmpty { allAfter }
+        val reportedFiles = extractReportedYamlFiles(run.output, outputDir)
+        val freshFiles = when {
+            reportedFiles.isNotEmpty() -> reportedFiles
+            else -> allAfter.filter { file ->
+                val key = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                val prev = beforeSnapshots[key]
+                prev == null || file.lastModified() > prev.first || file.length() != prev.second
+            }.ifEmpty { allAfter }
+        }
         val entries = freshFiles.mapNotNull { file ->
             ProbeRsTargetYamlParser.parseFile(file)?.let { CustomTargetEntry(file, scope, it) }
         }
@@ -333,6 +337,24 @@ object ProbeRsCustomTargetManager {
             }
         }
         return normFile.path
+    }
+
+    internal fun extractReportedYamlFiles(rawOutput: String, outputDir: File): List<File> {
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<File>()
+        for (rawLine in rawOutput.replace("\r\n", "\n").lines()) {
+            val trimmed = rawLine.trim().trim('"', '\'')
+            if (!trimmed.endsWith(".yaml", ignoreCase = true) && !trimmed.endsWith(".yml", ignoreCase = true)) continue
+            val candidate = File(trimmed)
+            val resolved = if (candidate.isAbsolute) candidate else File(outputDir, trimmed)
+            if (resolved.isFile) {
+                val canonical = runCatching { resolved.canonicalPath }.getOrDefault(resolved.absolutePath)
+                if (seen.add(canonical)) {
+                    result.add(resolved.absoluteFile.normalize())
+                }
+            }
+        }
+        return result
     }
 
     private fun listYamlFiles(dir: File): List<File> {

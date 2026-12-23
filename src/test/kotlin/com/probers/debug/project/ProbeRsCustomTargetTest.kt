@@ -297,6 +297,89 @@ class ProbeRsCustomTargetTest {
     }
 
     @Test
+    fun parsesTargetGenPackGenericWritableRamAndExtractsOnlyReportedPackOutputs() {
+        val packYaml = """
+            name: THD89_Pack
+            generated_from_pack: true
+            pack_file_release: 1.0.0
+            variants:
+            - name: THD89-PACK512
+              cores:
+              - name: main
+                type: armv6m
+              memory_map:
+              - !Nvm
+                name: IROM1
+                range:
+                  start: 0xc000000
+                  end: 0xc080000
+                cores:
+                - main
+                access:
+                  write: false
+                  boot: true
+              - !Ram
+                name: IRAM1
+                range:
+                  start: 0x20000000
+                  end: 0x20002800
+                cores:
+                - main
+              - !Generic
+                name: IRAM2
+                range:
+                  start: 0x20100000
+                  end: 0x20101000
+                cores:
+                - main
+                access:
+                  execute: false
+              - !Generic
+                name: ROM_TABLE
+                range:
+                  start: 0x1fff0000
+                  end: 0x1fff1000
+                access:
+                  write: false
+              flash_algorithms:
+              - thd89_fls
+            flash_algorithms:
+            - name: thd89_fls
+              default: true
+              instructions: ACBwRw==
+        """.trimIndent()
+
+        val outDir = temp.newFolder("pack_out")
+        File(outDir, "AAA_preexisting.yaml").writeText(completeArmYaml)
+        val generatedFile = File(outDir, "THD89_Pack.yaml").apply { writeText(packYaml) }
+
+        val reported = ProbeRsCustomTargetManager.extractReportedYamlFiles(
+            "Generated 1 target definition(s):\n\t${generatedFile.absolutePath}\nFinished in 9.1ms\n",
+            outDir
+        )
+        assertEquals(listOf(generatedFile.absoluteFile.normalize()), reported)
+
+        val parsed = requireNotNull(ProbeRsTargetYamlParser.parseFile(generatedFile))
+        assertTrue(parsed.warningsFor().isEmpty())
+        val info = requireNotNull(parsed.toChipMemoryInfo("THD89-PACK512"))
+        assertEquals(0x80000L, info.totalFlashBytes)
+        // IRAM1 (10 KiB) + writable !Generic IRAM2 (4 KiB); read-only ROM_TABLE is excluded.
+        assertEquals(2, info.ramRegions.size)
+        assertEquals(0x2800L + 0x1000L, info.totalRamBytes)
+
+        // ELF placing a runtime segment in !Generic IRAM2 passes ProbeLaunchGuard cleanly.
+        val iram2Elf = writeMinimalElf(temp.newFile("iram2.elf"), eMachine = 40, paddr = 0x0c000000, vaddr = 0x20100bc0, size = 0x340)
+        ProbeLaunchGuard.validateFirmware(
+            ProbeRsLaunchSettings(
+                chip = "THD89-PACK512",
+                programBinary = iram2Elf.absolutePath,
+                chipDescriptionPath = generatedFile.absolutePath,
+                probeRsExecutable = "/nonexistent/probe-rs"
+            )
+        )
+    }
+
+    @Test
     fun launchGuardValidatesElfAgainstCustomYamlAndNeverBlocksNonStandardYaml() {
         val yamlFile = temp.newFile("my_custom_target.yaml").apply { writeText(completeArmYaml) }
         val validArmElf = writeMinimalElf(temp.newFile("valid_arm.elf"), eMachine = 40, paddr = 0x08000000, vaddr = 0x08000000, size = 0x100)
