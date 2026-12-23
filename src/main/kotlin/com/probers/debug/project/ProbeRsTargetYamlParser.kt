@@ -152,6 +152,8 @@ object ProbeRsTargetYamlParser {
     private val rangeDotPattern = Regex("""^(0x[0-9a-fA-F_]+|\d+)\s*\.\.(=)?\s*(0x[0-9a-fA-F_]+|\d+)$""")
     private val inlineMapStartPattern = Regex("""start\s*:\s*(0x[0-9a-fA-F_]+|\d+)""")
     private val inlineMapEndPattern = Regex("""end\s*:\s*(0x[0-9a-fA-F_]+|\d+)""")
+    private val ansiEscapePattern = Regex("""\u001B\[[0-9;?]*[A-Za-z]""")
+    private val cliStatusNoisePattern = Regex("""^(?:Finished|WARN|ERROR|INFO|DEBUG|TRACE)\b.*""")
 
     /** Parses a `probe-rs` target description YAML file from disk; returns null on read failure. */
     fun parseFile(file: File): ParsedCustomTargetYaml? {
@@ -183,19 +185,19 @@ object ProbeRsTargetYamlParser {
                         i++
                     }
                     "variants" -> {
-                        val blockEnd = findBlockEnd(lines, i + 1, line.indent)
+                        val blockEnd = findSequenceBlockEnd(lines, i + 1, line.indent)
                         variants.addAll(parseVariants(lines.subList(i + 1, blockEnd)))
                         i = blockEnd
                     }
                     "memory_map" -> {
-                        val blockEnd = findBlockEnd(lines, i + 1, line.indent)
+                        val blockEnd = findSequenceBlockEnd(lines, i + 1, line.indent)
                         val (nvm, ram) = parseMemoryMap(lines.subList(i + 1, blockEnd))
                         familyMemoryNvm.addAll(nvm)
                         familyMemoryRam.addAll(ram)
                         i = blockEnd
                     }
                     "flash_algorithms" -> {
-                        val blockEnd = findBlockEnd(lines, i + 1, line.indent)
+                        val blockEnd = findSequenceBlockEnd(lines, i + 1, line.indent)
                         flashAlgorithms.addAll(parseFlashAlgorithms(lines.subList(i + 1, blockEnd)))
                         i = blockEnd
                     }
@@ -225,26 +227,18 @@ object ProbeRsTargetYamlParser {
 
     /**
      * Extracts the `RawFlashAlgorithm` YAML object emitted on stdout by `target-gen elf <flm>`,
-     * ignoring any leading warning/log lines.
+     * supporting both modern `target-gen` `ChipFamily` skeleton YAML output (containing a top-level
+     * `flash_algorithms:` section plus trailing `Finished in ...` status lines) and bare
+     * `RawFlashAlgorithm` YAML fragments.
      */
     fun extractFlashAlgorithmFromTargetGenElf(rawOutput: String): ExtractedFlmAlgorithm? {
-        val rawLines = rawOutput.replace("\r\n", "\n").lines()
-        val startIdx = rawLines.indexOfFirst { line ->
-            val trimmed = line.trimStart()
-            trimmed.startsWith("name:") && !trimmed.startsWith("name: #")
-        }
-        if (startIdx < 0) return null
-        val baseIndent = rawLines[startIdx].indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
-        val yamlLines = rawLines.drop(startIdx)
-            .takeWhile { line ->
-                line.isBlank() || line.startsWith(" ".repeat(baseIndent))
-            }
-            .map { line ->
-                if (line.length >= baseIndent && baseIndent > 0) line.substring(baseIndent) else line
-            }
-            .dropLastWhile { it.isBlank() }
-        if (yamlLines.isEmpty()) return null
-        val block = yamlLines.joinToString("\n")
+        val rawLines = rawOutput
+            .replace(ansiEscapePattern, "")
+            .replace("\r\n", "\n")
+            .lines()
+        val block = extractFirstFlashAlgorithmFromFamilySkeleton(rawLines)
+            ?: extractBareFlashAlgorithmBlock(rawLines)
+            ?: return null
         val wrapped = "flash_algorithms:\n  - " + block.lines().joinToString("\n    ")
         val algo = parse(wrapped).flashAlgorithms.firstOrNull() ?: return null
         if (algo.name.isBlank()) return null
@@ -256,6 +250,105 @@ object ProbeRsTargetYamlParser {
             rawYamlBlock = block
         )
     }
+
+    /**
+     * Extracts the first mapping item from a top-level `flash_algorithms:` sequence in a
+     * `target-gen elf` skeleton `ChipFamily` document, ignoring any variant-level reference list
+     * (`flash_algorithms: [name]`) and trailing CLI status lines (`Finished in 583.5µs`).
+     */
+    private fun extractFirstFlashAlgorithmFromFamilySkeleton(rawLines: List<String>): String? {
+        val sectionIdx = rawLines.indices.firstOrNull { idx ->
+            val line = rawLines[idx]
+            val indent = leadingSpaces(line)
+            val trimmed = line.trim()
+            if (trimmed != "flash_algorithms:") return@firstOrNull false
+            // Confirm the next non-blank line begins a mapping item (not a bare algorithm-name reference).
+            val nextIdx = ((idx + 1) until rawLines.size).firstOrNull { rawLines[it].isNotBlank() } ?: return@firstOrNull false
+            val nextLine = rawLines[nextIdx]
+            val nextIndent = leadingSpaces(nextLine)
+            val nextTrimmed = nextLine.trim()
+            val validSequenceIndent = nextIndent >= indent && isSequenceItem(nextTrimmed)
+            if (!validSequenceIndent) return@firstOrNull false
+            val afterDash = nextTrimmed.removePrefix("-").trimStart()
+            afterDash.isEmpty() || splitKeyValue(afterDash) != null
+        } ?: return null
+
+        val sectionIndent = leadingSpaces(rawLines[sectionIdx])
+        val firstItemIdx = ((sectionIdx + 1) until rawLines.size).firstOrNull { rawLines[it].isNotBlank() } ?: return null
+        val itemIndent = leadingSpaces(rawLines[firstItemIdx])
+        if (itemIndent < sectionIndent || !isSequenceItem(rawLines[firstItemIdx].trim())) return null
+
+        val itemLines = mutableListOf<String>()
+        val firstAfterDash = rawLines[firstItemIdx].substring(itemIndent).removePrefix("-").let {
+            if (it.startsWith(" ")) it.substring(1) else it
+        }
+        val childBaseIndent = if (firstAfterDash.isNotBlank()) {
+            itemLines.add(firstAfterDash.trimEnd())
+            itemIndent + 2
+        } else {
+            val secondIdx = ((firstItemIdx + 1) until rawLines.size).firstOrNull { rawLines[it].isNotBlank() }
+            secondIdx?.let { leadingSpaces(rawLines[it]) } ?: (itemIndent + 2)
+        }
+
+        for (idx in (firstItemIdx + 1) until rawLines.size) {
+            val line = rawLines[idx]
+            if (line.isBlank()) {
+                // Stop if the next non-blank line is CLI status noise or leaves the item block.
+                val lookahead = ((idx + 1) until rawLines.size).firstOrNull { rawLines[it].isNotBlank() } ?: break
+                val nextLine = rawLines[lookahead]
+                val nextIndent = leadingSpaces(nextLine)
+                val nextTrimmed = nextLine.trim()
+                if (nextIndent <= itemIndent || isCliStatusNoise(nextTrimmed)) break
+                itemLines.add("")
+                continue
+            }
+            val indent = leadingSpaces(line)
+            val trimmed = line.trim()
+            if (indent <= itemIndent || isCliStatusNoise(trimmed)) break
+            val stripCount = indent.coerceAtMost(childBaseIndent)
+            itemLines.add(line.substring(stripCount).trimEnd())
+        }
+
+        val cleaned = itemLines.dropWhile { it.isBlank() }.dropLastWhile { it.isBlank() }
+        return cleaned.takeIf { it.isNotEmpty() }?.joinToString("\n")
+    }
+
+    private fun extractBareFlashAlgorithmBlock(rawLines: List<String>): String? {
+        val startIdx = rawLines.indexOfFirst { line ->
+            val trimmed = line.trimStart()
+            trimmed.startsWith("name:") && !trimmed.startsWith("name: #")
+        }
+        if (startIdx < 0) return null
+        val baseIndent = leadingSpaces(rawLines[startIdx])
+        val yamlLines = mutableListOf<String>()
+        for (idx in startIdx until rawLines.size) {
+            val line = rawLines[idx]
+            if (line.isBlank()) {
+                val lookahead = ((idx + 1) until rawLines.size).firstOrNull { rawLines[it].isNotBlank() } ?: break
+                val nextTrimmed = rawLines[lookahead].trim()
+                if (leadingSpaces(rawLines[lookahead]) < baseIndent || isCliStatusNoise(nextTrimmed)) break
+                yamlLines.add("")
+                continue
+            }
+            val indent = leadingSpaces(line)
+            val trimmed = line.trim()
+            if (indent < baseIndent || isCliStatusNoise(trimmed)) break
+            yamlLines.add(if (baseIndent > 0 && line.length >= baseIndent) line.substring(baseIndent).trimEnd() else line.trimEnd())
+        }
+        val cleaned = yamlLines.dropLastWhile { it.isBlank() }
+        return cleaned.takeIf { it.isNotEmpty() }?.joinToString("\n")
+    }
+
+    private fun leadingSpaces(line: String): Int {
+        val idx = line.indexOfFirst { !it.isWhitespace() }
+        return if (idx < 0) line.length else idx
+    }
+
+    private fun isCliStatusNoise(trimmed: String): Boolean =
+        trimmed.isNotEmpty() &&
+            !isSequenceItem(trimmed) &&
+            splitKeyValue(trimmed) == null &&
+            cliStatusNoisePattern.matches(trimmed)
 
     /**
      * Synthesizes a complete `probe-rs` `ChipFamily` YAML document combining user-specified chip
@@ -366,19 +459,19 @@ object ProbeRsTargetYamlParser {
                         idx++
                     }
                     "cores" -> {
-                        val end = findBlockEnd(item, idx + 1, line.indent)
+                        val end = findSequenceBlockEnd(item, idx + 1, line.indent)
                         cores.addAll(parseCores(item.subList(idx + 1, end)))
                         idx = end
                     }
                     "memory_map" -> {
-                        val end = findBlockEnd(item, idx + 1, line.indent)
+                        val end = findSequenceBlockEnd(item, idx + 1, line.indent)
                         val (nvm, ram) = parseMemoryMap(item.subList(idx + 1, end))
                         nvmRegions.addAll(nvm)
                         ramRegions.addAll(ram)
                         idx = end
                     }
                     "flash_algorithms" -> {
-                        val end = findBlockEnd(item, idx + 1, line.indent)
+                        val end = findSequenceBlockEnd(item, idx + 1, line.indent)
                         if (value.startsWith("[") && value.endsWith("]")) {
                             value.removePrefix("[").removeSuffix("]").split(",")
                                 .map { unquote(it.trim()) }
@@ -405,9 +498,11 @@ object ProbeRsTargetYamlParser {
 
     private fun parseCores(lines: List<YamlLine>): List<CustomTargetCore> {
         return splitSequenceItems(lines).mapNotNull { item ->
+            val topIndent = item.firstOrNull()?.indent ?: return@mapNotNull null
             var name = "main"
             var type = ""
             for (line in item) {
+                if (line.indent != topIndent) continue
                 val (key, value) = splitKeyValue(line.text) ?: continue
                 when (key) {
                     "name" -> name = unquote(value).ifEmpty { name }
@@ -553,6 +648,29 @@ object ProbeRsTargetYamlParser {
         }
         return i
     }
+
+    /**
+     * Finds the end of a YAML sequence block belonging to a mapping key at [parentIndent].
+     * Supports both indented sequences (`indent > parentIndent`) and `serde_yaml` / `target-gen`
+     * zero-offset sequences where `- ` items share `indent == parentIndent`.
+     */
+    private fun findSequenceBlockEnd(lines: List<YamlLine>, startIndex: Int, parentIndent: Int): Int {
+        if (startIndex >= lines.size) return startIndex
+        val first = lines[startIndex]
+        val sameIndentItems = first.indent == parentIndent && isSequenceItem(first.text)
+        if (!sameIndentItems && first.indent <= parentIndent) return startIndex
+        var i = startIndex
+        while (i < lines.size) {
+            val line = lines[i]
+            val continues = line.indent > parentIndent ||
+                (sameIndentItems && line.indent == parentIndent && isSequenceItem(line.text))
+            if (!continues) break
+            i++
+        }
+        return i
+    }
+
+    private fun isSequenceItem(text: String): Boolean = text == "-" || text.startsWith("- ")
 
     private fun parseStartEndBlock(lines: List<YamlLine>): Pair<Long, Long>? {
         var start: Long? = null

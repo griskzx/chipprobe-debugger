@@ -157,6 +157,146 @@ class ProbeRsCustomTargetTest {
     }
 
     @Test
+    fun parsesSerdeYamlZeroIndentSequencesAndMultiRamRegions() {
+        val serdeYaml = """
+            # Generated with target-gen 0.31.0
+            name: THD89
+            variants:
+            - name: THD89-E512
+              cores:
+              - name: main
+                type: armv6m
+                core_access_options: !Arm
+                  ap: !v1 0
+              memory_map:
+              - !Nvm
+                name: NVM
+                range: {start: 0x0C000000, end: 0x0C080000}
+                cores: [main]
+                access: {read: true, write: true, execute: true, boot: true}
+              - !Ram
+                name: RAM0
+                range: {start: 0x20000000, end: 0x20002800}
+                cores: [main]
+              - !Ram
+                name: RAM1
+                range: {start: 0x20100000, end: 0x20101000}
+                cores: [main]
+              - !Ram
+                name: RF_RAM
+                range: {start: 0x20200000, end: 0x20200100}
+                cores: [main]
+              flash_algorithms:
+              - thd89_nvm
+            flash_algorithms:
+            - name: thd89_nvm
+              description: THD89 512kB nvm
+              default: true
+              instructions: ACBwRw==
+              flash_properties:
+                address_range:
+                  start: 0xc000000
+                  end: 0xc080000
+                page_size: 0x100
+              cores:
+              - main
+        """.trimIndent()
+
+        val parsed = ProbeRsTargetYamlParser.parse(serdeYaml)
+        assertEquals("THD89", parsed.familyName)
+        assertEquals(listOf("THD89-E512"), parsed.variants.map { it.name })
+        assertEquals(1, parsed.flashAlgorithms.size)
+        assertEquals("thd89_nvm", parsed.flashAlgorithms.single().name)
+        assertTrue("Expected zero warnings for complete serde_yaml target", parsed.warningsFor().isEmpty())
+
+        val info = requireNotNull(parsed.toChipMemoryInfo("THD89-E512"))
+        assertEquals(listOf("main (Armv6m)"), info.cores)
+        assertEquals(0x80000L, info.totalFlashBytes)
+        assertEquals(3, info.ramRegions.size)
+        assertEquals(0x2800L + 0x1000L + 0x100L, info.totalRamBytes)
+    }
+
+    @Test
+    fun extractsFlashAlgorithmFromTargetGenChipFamilySkeletonOutputAndStripsFooter() {
+        val skeletonOutput = """
+            name: <family name>
+            variants:
+            - name: <chip name>
+              cores:
+              - name: main
+                type: armv6m
+                core_access_options: !Arm
+                  ap: !v1 0
+              memory_map:
+              - !Nvm
+                range:
+                  start: 0x0
+                  end: 0x2000
+                cores:
+                - main
+              - !Ram
+                range:
+                  start: 0x10000
+                  end: 0x20000
+                cores:
+                - main
+                access:
+                  boot: true
+              flash_algorithms:
+              - thd89_fls
+            flash_algorithms:
+            - name: thd89_fls
+              description: THD89 512kB nvm
+              default: true
+              instructions: ACBwRw==
+              pc_init: 0x1
+              pc_uninit: 0x5
+              pc_program_page: 0x3b
+              pc_erase_sector: 0xd
+              data_section_offset: 0x94
+              flash_properties:
+                address_range:
+                  start: 0xc000000
+                  end: 0xc080000
+                page_size: 0x100
+                sectors:
+                - size: 0x200
+                  address: 0x0
+              cores:
+              - main
+
+            Finished in 583.5µs
+        """.trimIndent()
+
+        val extracted = requireNotNull(ProbeRsTargetYamlParser.extractFlashAlgorithmFromTargetGenElf(skeletonOutput))
+        assertEquals("thd89_fls", extracted.name)
+        assertEquals(0x0c000000L, extracted.startAddress)
+        assertEquals(0x0c080000L, extracted.endAddress)
+        assertEquals(0x80000L, extracted.sizeBytes)
+        assertEquals(0x100L, extracted.pageSize)
+        assertFalse("Extracted block must not embed ChipFamily variants", extracted.rawYamlBlock.contains("variants:"))
+        assertFalse("Extracted block must not embed CLI footer", extracted.rawYamlBlock.contains("Finished in"))
+
+        val synthesized = ProbeRsTargetYamlParser.synthesizeTargetYaml(
+            chipName = "THD89",
+            familyName = "THD89",
+            coreArch = ProbeRsTargetYamlParser.CustomCoreArchitecture.ARMV6M,
+            flashStart = 0x0C000000L,
+            flashSizeBytes = 0x80000L,
+            ramStart = 0x20000000L,
+            ramSizeBytes = 0x5000L,
+            algorithm = extracted
+        )
+        assertFalse(synthesized.contains("<family name>"))
+        assertFalse(synthesized.contains("Finished in"))
+        val reparsed = ProbeRsTargetYamlParser.parse(synthesized)
+        assertEquals(listOf("THD89"), reparsed.variants.map { it.name })
+        assertEquals(listOf("thd89_fls"), reparsed.variants.single().flashAlgorithmNames)
+        assertEquals(listOf("thd89_fls"), reparsed.flashAlgorithms.map { it.name })
+        assertTrue(reparsed.warningsFor().isEmpty())
+    }
+
+    @Test
     fun launchGuardValidatesElfAgainstCustomYamlAndNeverBlocksNonStandardYaml() {
         val yamlFile = temp.newFile("my_custom_target.yaml").apply { writeText(completeArmYaml) }
         val validArmElf = writeMinimalElf(temp.newFile("valid_arm.elf"), eMachine = 40, paddr = 0x08000000, vaddr = 0x08000000, size = 0x100)
