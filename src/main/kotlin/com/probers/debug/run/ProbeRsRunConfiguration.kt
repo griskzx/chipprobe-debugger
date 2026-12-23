@@ -573,9 +573,18 @@ class ProbeRsRunConfiguration(
         if (canonical != chip) chip = canonical
     }
 
+    internal fun resolvedEffectiveChipDescriptionPath(env: Map<String, String> = resolveEffectiveEnvironment()): String {
+        val explicit = resolvedChipDescriptionPath()
+        if (explicit.isNotEmpty()) return explicit
+        val fromEnv = env["PROBE_RS_CHIP_DESCRIPTION_PATH"]?.trim().orEmpty()
+        if (fromEnv.isEmpty()) return ""
+        val candidate = File(fromEnv)
+        return if (candidate.isAbsolute) candidate.path else effectiveWorkingDirectory().resolve(fromEnv).normalize().path
+    }
+
     internal fun validatedChip(env: Map<String, String> = resolveEffectiveEnvironment()): String {
         if (chip.isBlank()) throw RuntimeConfigurationError(message("chip.required"))
-        val customYaml = resolvedChipDescriptionPath()
+        val customYaml = resolvedEffectiveChipDescriptionPath(env)
         if (customYaml.isNotEmpty()) {
             if (!File(customYaml).isFile) {
                 throw RuntimeConfigurationError(message("chip.yaml.missing", customYaml))

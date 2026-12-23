@@ -163,8 +163,14 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
 
     private fun showFirmwareSize(name: String, elf: File, board: ProbeRsLaunchSettings, builtLayout: LinkerScriptLayout?) {
         val dir = directory(board)
-        val info = ProbeRsHardwareOps.getChipMemoryInfo(board.chip, board.probeRsExecutable, board.envVars,
-            board.passParentEnvs, dir)
+        val info = ProbeRsHardwareOps.getChipMemoryInfo(
+            chipName = board.chip,
+            probeRsExecutable = board.probeRsExecutable,
+            customEnv = board.envVars,
+            passParentEnvs = board.passParentEnvs,
+            baseDir = dir,
+            chipDescriptionPath = board.chipDescriptionPath.takeIf(String::isNotBlank)
+        )
         val candidateLayouts = buildList {
             if (builtLayout != null) add(builtLayout)
             addAll(

@@ -395,7 +395,8 @@ class ProbeRsEraseAndDumpDialog(
                 probeRsExecutable = probeRsExecutable,
                 customEnv = customEnv,
                 passParentEnvs = passParentEnvs,
-                baseDir = workDir
+                baseDir = workDir,
+                chipDescriptionPath = chipDescriptionPath
             )
             ApplicationManager.getApplication().invokeLater({
                 detectLayoutButton.isEnabled = true

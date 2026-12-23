@@ -6,6 +6,7 @@ import com.probers.debug.model.ChipTargetMemoryInfo
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeTargetSniffResult
 import com.probers.debug.model.WireProtocol
+import com.probers.debug.project.ProbeRsTargetYamlParser
 import com.probers.debug.run.ProbeRsRunnerSync
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -147,15 +148,35 @@ object ProbeRsHardwareOps {
         )
     }
 
+    /**
+     * Resolves chip cores and Flash/RAM memory regions.
+     *
+     * When [chipDescriptionPath] (or `PROBE_RS_CHIP_DESCRIPTION_PATH` in [customEnv]) points to an
+     * existing custom target YAML file, parses that YAML directly because `probe-rs chip info`
+     * only inspects the built-in chip registry and does not accept `--chip-description-path`.
+     */
     fun getChipMemoryInfo(
         chipName: String,
         probeRsExecutable: String = "probe-rs",
         customEnv: Map<String, String> = emptyMap(),
         passParentEnvs: Boolean = true,
-        baseDir: File? = null
+        baseDir: File? = null,
+        chipDescriptionPath: String? = null
     ): ChipTargetMemoryInfo? {
         val trimmedChip = chipName.trim()
         if (trimmedChip.isEmpty()) return null
+
+        val effectiveYaml = resolveCustomYamlFile(chipDescriptionPath, customEnv, baseDir)
+        if (effectiveYaml != null) {
+            val yamlCacheKey = "yaml::${effectiveYaml.absolutePath}::${effectiveYaml.lastModified()}::${trimmedChip.lowercase(Locale.ROOT)}"
+            chipMemoryCache[yamlCacheKey]?.let { return it }
+            val parsed = ProbeRsTargetYamlParser.parseFile(effectiveYaml)?.toChipMemoryInfo(trimmedChip)
+            if (parsed != null) {
+                chipMemoryCache[yamlCacheKey] = parsed
+            }
+            return parsed
+        }
+
         val resolvedExe = ProbeRsCliService.resolveExecutable(probeRsExecutable, customEnv, passParentEnvs, baseDir)
         val exeFile = File(resolvedExe)
         if (!exeFile.isAbsolute && exeFile.parent == null) return null
@@ -174,6 +195,19 @@ object ProbeRsHardwareOps {
         val parsed = parseChipMemoryInfo(trimmedChip, outcome.output) ?: return null
         chipMemoryCache[cacheKey] = parsed
         return parsed
+    }
+
+    internal fun resolveCustomYamlFile(
+        chipDescriptionPath: String?,
+        customEnv: Map<String, String>,
+        baseDir: File?
+    ): File? {
+        val raw = chipDescriptionPath?.trim()?.takeIf(String::isNotEmpty)
+            ?: customEnv["PROBE_RS_CHIP_DESCRIPTION_PATH"]?.trim()?.takeIf(String::isNotEmpty)
+            ?: return null
+        val candidate = File(raw)
+        val resolved = if (candidate.isAbsolute || baseDir == null) candidate else baseDir.resolve(raw).normalize()
+        return resolved.takeIf(File::isFile)
     }
 
     /**
@@ -254,7 +288,7 @@ object ProbeRsHardwareOps {
 
         val trimmedChip = chipName.trim()
         val memInfo = if (trimmedChip.isNotEmpty()) {
-            getChipMemoryInfo(trimmedChip, resolvedExe, customEnv, passParentEnvs, baseDir)
+            getChipMemoryInfo(trimmedChip, resolvedExe, customEnv, passParentEnvs, baseDir, chipDescriptionPath)
         } else null
 
         val commonProbeFlags = buildList {

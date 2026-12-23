@@ -304,7 +304,8 @@ object ProbeRsCargoBuildRunner {
                 probeRsExecutable = configuration.probeRsExecutable,
                 customEnv = effectiveEnv,
                 passParentEnvs = configuration.envData.isPassParentEnvs,
-                baseDir = workDirFile
+                baseDir = workDirFile,
+                chipDescriptionPath = configuration.resolvedEffectiveChipDescriptionPath(effectiveEnv)
             )
         }
         val request = CargoBuildRequest(

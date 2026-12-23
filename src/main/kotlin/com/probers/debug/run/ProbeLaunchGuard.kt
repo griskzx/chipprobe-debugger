@@ -62,9 +62,27 @@ internal object ProbeLaunchGuard {
 
     fun validateFirmware(settings: ProbeRsLaunchSettings) {
         val elf = File(settings.programBinary)
-        val chip = ProbeRsHardwareOps.getChipMemoryInfo(settings.chip, settings.probeRsExecutable,
-            settings.envVars, settings.passParentEnvs, directory(settings))
-            ?: throw ExecutionException(message("tier1.chip.info", settings.chip))
+        val baseDir = directory(settings)
+        val customYaml = ProbeRsHardwareOps.resolveCustomYamlFile(
+            chipDescriptionPath = settings.chipDescriptionPath,
+            customEnv = settings.envVars,
+            baseDir = baseDir
+        )
+        val chip = ProbeRsHardwareOps.getChipMemoryInfo(
+            chipName = settings.chip,
+            probeRsExecutable = settings.probeRsExecutable,
+            customEnv = settings.envVars,
+            passParentEnvs = settings.passParentEnvs,
+            baseDir = baseDir,
+            chipDescriptionPath = settings.chipDescriptionPath
+        )
+        if (chip == null) {
+            // When a valid custom target YAML file is supplied but does not expose a standard
+            // variant/memory map (or uses non-standard formatting), defer validation to probe-rs
+            // instead of blocking launch on `probe-rs chip info` (which only checks built-in chips).
+            if (customYaml != null) return
+            throw ExecutionException(message("tier1.chip.info", settings.chip))
+        }
         ElfChipCompatibilityChecker.problem(elf, chip, settings.coreIndex)?.let { throw ExecutionException(it) }
     }
 
