@@ -16,6 +16,7 @@ import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
+import com.intellij.ui.JBSplitter
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.TitledSeparator
 import com.intellij.ui.components.JBLabel
@@ -53,7 +54,6 @@ import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JList
 import javax.swing.JPanel
-import javax.swing.JSplitPane
 import javax.swing.ListSelectionModel
 import javax.swing.event.DocumentEvent
 
@@ -344,8 +344,9 @@ class ProbeRsCustomTargetDialog(
             )
         }
 
-        val split = JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftPane, rightPane).apply {
-            resizeWeight = 0.48
+        val split = JBSplitter(false, 0.48f).apply {
+            firstComponent = leftPane
+            secondComponent = rightPane
             border = JBUI.Borders.empty()
         }
 
