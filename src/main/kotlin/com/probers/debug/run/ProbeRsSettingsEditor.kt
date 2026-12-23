@@ -1293,11 +1293,11 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             editedConfiguration?.resolveEffectiveBinaryPath().orEmpty()
         }.takeIf(String::isNotBlank)
         val resolvedExe = ProbeRsCliService.resolveExecutable(exeToken, env, passParent, workDir)
-        val selected = selectEditorProbe(probe, resolvedExe, env, passParent, workDir) ?: return
+        val initialProbe = projectProbe.effective(probe)
         val dialog = ProbeRsEraseAndDumpDialog(
             project = project,
             initialChip = chip,
-            probeSelector = selected,
+            probeSelector = initialProbe,
             protocol = protocol,
             speedKhz = speed,
             initialConnectUnderReset = underReset,
@@ -1311,16 +1311,15 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         )
         if (!dialog.showAndGet()) return
         val action = dialog.selectedActionResult ?: return
-        val (title, subArgs, tempFile) = when (action) {
-            is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase ->
-                Triple(action.plan.title, action.plan.commandArgs, action.plan.tempPayloadFile)
-            is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback ->
-                Triple(action.title, action.commandArgs, null)
-            is ProbeRsEraseAndDumpDialog.DialogActionResult.Verify ->
-                Triple(action.title, action.commandArgs, null)
+        val tempCleanup = (action as? ProbeRsEraseAndDumpDialog.DialogActionResult.Erase)?.plan?.tempPayloadFile
+        val selected = selectEditorProbe(probe, resolvedExe, env, passParent, workDir)
+        if (selected == null) {
+            tempCleanup?.delete()
+            return
         }
-        try {
-            val cmd = GeneralCommandLine(listOf(resolvedExe) + subArgs)
+        fun makeCmd(subArgs: List<String>): GeneralCommandLine {
+            val guardedArgs = com.probers.debug.cli.ProbeRsHardwareOps.withProbeSelector(subArgs, selected)
+            val cmd = GeneralCommandLine(listOf(resolvedExe) + guardedArgs)
                 .withCharset(StandardCharsets.UTF_8)
                 .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.NONE)
             cmd.environment.putAll(env)
@@ -1328,10 +1327,41 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             if (workDir != null && workDir.isDirectory) {
                 cmd.withWorkDirectory(workDir)
             }
-            ProbeRsCommandRun(title).start(project, cmd, tempFile)
-        } catch (t: Throwable) {
-            tempFile?.delete()
-            Messages.showErrorDialog(project, message("cmd.execution.failed", t.message.orEmpty()), "ChipProbe")
+            return cmd
+        }
+        when (action) {
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.FlashImages -> {
+                try {
+                    val runSteps = action.steps.map { step ->
+                        ProbeRsCommandRun.Step(step.label, makeCmd(step.commandArgs))
+                    }
+                    ProbeRsCommandRun(action.title).startSequence(project, runSteps)
+                } catch (t: Throwable) {
+                    Messages.showErrorDialog(project, message("cmd.execution.failed", t.message.orEmpty()), "ChipProbe")
+                }
+            }
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase -> {
+                try {
+                    ProbeRsCommandRun(action.plan.title).start(project, makeCmd(action.plan.commandArgs), action.plan.tempPayloadFile)
+                } catch (t: Throwable) {
+                    action.plan.tempPayloadFile?.delete()
+                    Messages.showErrorDialog(project, message("cmd.execution.failed", t.message.orEmpty()), "ChipProbe")
+                }
+            }
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback -> {
+                try {
+                    ProbeRsCommandRun(action.title).start(project, makeCmd(action.commandArgs))
+                } catch (t: Throwable) {
+                    Messages.showErrorDialog(project, message("cmd.execution.failed", t.message.orEmpty()), "ChipProbe")
+                }
+            }
+            is ProbeRsEraseAndDumpDialog.DialogActionResult.Verify -> {
+                try {
+                    ProbeRsCommandRun(action.title).start(project, makeCmd(action.commandArgs))
+                } catch (t: Throwable) {
+                    Messages.showErrorDialog(project, message("cmd.execution.failed", t.message.orEmpty()), "ChipProbe")
+                }
+            }
         }
     }
 

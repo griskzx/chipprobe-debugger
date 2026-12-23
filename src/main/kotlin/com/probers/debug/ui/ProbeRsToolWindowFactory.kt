@@ -483,6 +483,7 @@ internal class ProbeRsTargetExplorerPanel(
 
     private fun DefaultActionGroup.addHardwareActions() {
         add(operation("explorer.reset", ProbeIcons.HardwareReset, ProbeRsExplorerAction.RESET, hardware = true))
+        add(operation("explorer.flash.image", ProbeIcons.Flash, ProbeRsExplorerAction.FLASH_IMAGE, hardware = true))
         add(operation("explorer.erase", ProbeIcons.ChipErase, ProbeRsExplorerAction.FLASH_MANAGER, hardware = true))
         add(operation("explorer.sniff", ProbeIcons.UsbProbe, ProbeRsExplorerAction.SNIFF, hardware = true))
         add(operation("explorer.probeInfo", AllIcons.General.Information, ProbeRsExplorerAction.INFO, hardware = true))

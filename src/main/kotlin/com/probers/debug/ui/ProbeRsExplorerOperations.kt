@@ -43,7 +43,7 @@ import javax.swing.Action
 import javax.swing.JComponent
 import javax.swing.JPanel
 
-internal enum class ProbeRsExplorerAction { RUN, DEBUG, ATTACH, ATTACH_LOGS, BUILD, FLASH, SIZE, RESET, FLASH_MANAGER, SNIFF, INFO }
+internal enum class ProbeRsExplorerAction { RUN, DEBUG, ATTACH, ATTACH_LOGS, BUILD, FLASH, SIZE, RESET, FLASH_IMAGE, FLASH_MANAGER, SNIFF, INFO }
 
 internal class ProbeRsExplorerOperations(private val project: Project) {
     private val app get() = ApplicationManager.getApplication()
@@ -69,6 +69,17 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
             }
             ProbeRsExplorerAction.BUILD, ProbeRsExplorerAction.FLASH, ProbeRsExplorerAction.SIZE -> {
                 if (settings != null && config != null) prepareFirmware(action, settings, config)
+            }
+            ProbeRsExplorerAction.FLASH_IMAGE, ProbeRsExplorerAction.FLASH_MANAGER -> {
+                val snapshot = config?.clone() as? ProbeRsRunConfiguration
+                background {
+                    val configured = hardwareSettings(snapshot, probeOverride)
+                    val board = withProbeExecutable(if (snapshot != null && snapshot.chip.isNotBlank())
+                        configured.copy(chip = snapshot.validatedChip(configured.envVars)) else configured)
+                    val effectiveProbe = com.probers.debug.run.ChipProbeProjectProbeService.get(project)
+                        .effective(board.probeSelector)
+                    onUi { hardwareAction(action, board.copy(probeSelector = effectiveProbe)) }
+                }
             }
             else -> {
                 val snapshot = config?.clone() as? ProbeRsRunConfiguration
@@ -252,19 +263,62 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                 board.chip, board.probeSelector, board.wireProtocol, board.speedKhz, board.connectUnderReset,
                 board.probeRsExecutable, board.envVars, board.passParentEnvs, dir,
                 chipDescriptionPath = board.chipDescriptionPath.takeIf(String::isNotBlank))
-            ProbeRsExplorerAction.FLASH_MANAGER -> {
+            ProbeRsExplorerAction.FLASH_IMAGE, ProbeRsExplorerAction.FLASH_MANAGER -> {
+                val initialTab = if (action == ProbeRsExplorerAction.FLASH_IMAGE) {
+                    ProbeRsEraseAndDumpDialog.InitialTab.FLASH
+                } else {
+                    ProbeRsEraseAndDumpDialog.InitialTab.ERASE
+                }
                 val dialog = ProbeRsEraseAndDumpDialog(project, board.chip, board.probeSelector, board.wireProtocol,
                     board.speedKhz, board.connectUnderReset, board.probeRsExecutable, board.envVars, board.passParentEnvs, dir,
                     chipDescriptionPath = board.chipDescriptionPath.takeIf(String::isNotBlank),
                     initialVerifyFirmware = board.programBinary.takeIf(String::isNotBlank),
-                    extraCliArgs = board.probeRsExtraArgs)
+                    extraCliArgs = board.probeRsExtraArgs,
+                    initialTab = initialTab)
                 if (!dialog.showAndGet()) return
-                when (val result = dialog.selectedActionResult) {
-                    is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase ->
-                        showCommand(result.plan.title, board, result.plan.commandArgs, result.plan.tempPayloadFile)
-                    is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback -> showCommand(result.title, board, result.commandArgs)
-                    is ProbeRsEraseAndDumpDialog.DialogActionResult.Verify -> showCommand(result.title, board, result.commandArgs)
-                    null -> Unit
+                val result = dialog.selectedActionResult ?: return
+                val tempCleanup = (result as? ProbeRsEraseAndDumpDialog.DialogActionResult.Erase)?.plan?.tempPayloadFile
+                background {
+                    val guarded = try {
+                        ProbeLaunchGuard.select(project, board)
+                    } catch (e: Exception) {
+                        tempCleanup?.delete()
+                        throw e
+                    }
+                    if (guarded == null) {
+                        tempCleanup?.delete()
+                        return@background
+                    }
+                    val sel = guarded.probeSelector
+                    onUi {
+                        when (result) {
+                            is ProbeRsEraseAndDumpDialog.DialogActionResult.FlashImages -> {
+                                val updatedSteps = result.steps.map { step ->
+                                    step.copy(commandArgs = ProbeRsHardwareOps.withProbeSelector(step.commandArgs, sel))
+                                }
+                                showCommandSequence(result.title, guarded, updatedSteps)
+                            }
+                            is ProbeRsEraseAndDumpDialog.DialogActionResult.Erase ->
+                                showCommand(
+                                    result.plan.title,
+                                    guarded,
+                                    ProbeRsHardwareOps.withProbeSelector(result.plan.commandArgs, sel),
+                                    result.plan.tempPayloadFile
+                                )
+                            is ProbeRsEraseAndDumpDialog.DialogActionResult.Readback ->
+                                showCommand(
+                                    result.title,
+                                    guarded,
+                                    ProbeRsHardwareOps.withProbeSelector(result.commandArgs, sel)
+                                )
+                            is ProbeRsEraseAndDumpDialog.DialogActionResult.Verify ->
+                                showCommand(
+                                    result.title,
+                                    guarded,
+                                    ProbeRsHardwareOps.withProbeSelector(result.commandArgs, sel)
+                                )
+                        }
+                    }
                 }
             }
             ProbeRsExplorerAction.RESET, ProbeRsExplorerAction.INFO -> {
@@ -286,12 +340,27 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
     }
 
     private fun showCommand(title: String, board: ProbeRsLaunchSettings, args: List<String>, cleanup: File? = null) {
+        ProbeRsCommandRun(title).start(project, buildProbeCommand(board, args), cleanup)
+    }
+
+    private fun showCommandSequence(
+        title: String,
+        board: ProbeRsLaunchSettings,
+        steps: List<ProbeRsHardwareOps.CustomFlashStep>
+    ) {
+        val runSteps = steps.map { step ->
+            ProbeRsCommandRun.Step(step.label, buildProbeCommand(board, step.commandArgs))
+        }
+        ProbeRsCommandRun(title).startSequence(project, runSteps)
+    }
+
+    private fun buildProbeCommand(board: ProbeRsLaunchSettings, args: List<String>): GeneralCommandLine {
         val dir = directory(board)
         val command = GeneralCommandLine(listOf(board.probeRsExecutable) + args).withCharset(StandardCharsets.UTF_8)
             .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.NONE)
             .withEnvironment(board.envVars).withEnvironment("CLICOLOR_FORCE", "1")
         if (dir != null) command.withWorkDirectory(dir)
-        ProbeRsCommandRun(title).start(project, command, cleanup)
+        return command
     }
 
     private fun withProbeExecutable(board: ProbeRsLaunchSettings) = board.copy(
