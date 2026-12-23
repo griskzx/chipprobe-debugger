@@ -35,6 +35,7 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.cli.ProbeRsCustomTargetManager
+import com.probers.debug.cli.ProbeRsHardwareOps
 import com.probers.debug.cli.ProbeRsToolchainManager
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
@@ -1318,7 +1319,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             return
         }
         fun makeCmd(subArgs: List<String>): GeneralCommandLine {
-            val guardedArgs = com.probers.debug.cli.ProbeRsHardwareOps.withProbeSelector(subArgs, selected)
+            val guardedArgs = ProbeRsHardwareOps.withProbeSelector(subArgs, selected)
             val cmd = GeneralCommandLine(listOf(resolvedExe) + guardedArgs)
                 .withCharset(StandardCharsets.UTF_8)
                 .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.NONE)

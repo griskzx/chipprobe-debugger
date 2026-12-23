@@ -6,7 +6,6 @@ import com.probers.debug.model.ChipTargetMemoryInfo
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeTargetSniffResult
 import com.probers.debug.model.WireProtocol
-import com.probers.debug.project.ProbeRsFlashManifest
 import com.probers.debug.project.ProbeRsFlashManifest.FlashImageEntry
 import com.probers.debug.project.ProbeRsFlashManifest.FlashImageFormat
 import com.probers.debug.project.ProbeRsTargetYamlParser

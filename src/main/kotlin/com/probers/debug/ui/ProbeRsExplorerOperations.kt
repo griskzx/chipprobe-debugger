@@ -34,6 +34,7 @@ import com.probers.debug.run.ProbeRsCargoBuildRunner
 import com.probers.debug.run.ProbeRsCommandRun
 import com.probers.debug.run.ProbeRsProgramRunner
 import com.probers.debug.run.ProbeRsRunConfiguration
+import com.probers.debug.run.ChipProbeProjectProbeService
 import com.probers.debug.run.ProbeLaunchGuard
 import java.awt.BorderLayout
 import java.awt.Font
@@ -76,7 +77,7 @@ internal class ProbeRsExplorerOperations(private val project: Project) {
                     val configured = hardwareSettings(snapshot, probeOverride)
                     val board = withProbeExecutable(if (snapshot != null && snapshot.chip.isNotBlank())
                         configured.copy(chip = snapshot.validatedChip(configured.envVars)) else configured)
-                    val effectiveProbe = com.probers.debug.run.ChipProbeProjectProbeService.get(project)
+                    val effectiveProbe = ChipProbeProjectProbeService.get(project)
                         .effective(board.probeSelector)
                     onUi { hardwareAction(action, board.copy(probeSelector = effectiveProbe)) }
                 }
