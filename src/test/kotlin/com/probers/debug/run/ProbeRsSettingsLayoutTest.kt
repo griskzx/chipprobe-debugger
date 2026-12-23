@@ -68,9 +68,10 @@ class ProbeRsSettingsLayoutTest {
             fun msg(key: String) = bundle.getString(key)
 
             val chipCombo = ComboBox(arrayOf("STM32G071GB")).apply { prototypeDisplayValue = "STM32H743ZITx_CM7_EXAMPLE" }
+            val customBtn = JButton(msg("custom.target.open.button"))
             val sniffBtn = JButton(msg("cmd.chip.connection"))
             val autoFill = ActionLink(msg("cmd.autofill")) {}
-            val chipRow = chipSelectionRow(chipCombo, sniffBtn, autoFill, JBLabel())
+            val chipRow = chipSelectionRow(chipCombo, sniffBtn, autoFill, JBLabel(), customBtn, JBLabel())
 
             val modeCombo = ComboBox(arrayOf(msg("cmd.mode.launch"), msg("cmd.mode.attach")))
             val protocolCombo = ComboBox(WireProtocol.entries.toTypedArray())
@@ -109,6 +110,7 @@ class ProbeRsSettingsLayoutTest {
 
             // Every left-aligned row starts at exact x = 0 (no FlowLayout leading gap drift)
             assertEquals("chipCombo left ($locale)", 0, chipCombo.x)
+            assertTrue("chipCombo width stays usable next to Custom/Check/Auto-fill ($locale): ${chipCombo.width}", chipCombo.width >= 150)
             assertEquals("modeCombo left ($locale)", 0, modeCombo.x)
             assertEquals("flashCheck left ($locale)", 0, flashCheck.x)
             assertEquals("preverifyCheck left ($locale)", 0, preverifyCheck.x)

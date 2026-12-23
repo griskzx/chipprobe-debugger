@@ -30,6 +30,7 @@ import javax.swing.event.DocumentEvent
 internal class ChipSearchField(private val reload: () -> Unit = {}) : ExtendableTextField() {
     private var popup: JBPopup? = null
     private var catalog = emptyList<ProbeChipTarget>()
+    private var customTargets = emptyList<ProbeChipTarget>()
     private var loading = true
     private var updating = false
     private var browseAll = false
@@ -98,12 +99,32 @@ internal class ChipSearchField(private val reload: () -> Unit = {}) : Extendable
         if (popup?.isVisible == true) showResults()
     }
 
-    internal fun matches(): List<ProbeChipTarget> =
-        if (browseAll) catalog else ProbeRsCliService.searchChipTargets(text, catalog, limit = 0)
+    /**
+     * Prepends variants parsed from an active custom target YAML ahead of the built-in catalog so
+     * custom chip names are immediately searchable and selectable from the normal Target Chip box.
+     */
+    fun setCustomTargets(chips: List<ProbeChipTarget>) {
+        customTargets = chips
+        if (chips.isNotEmpty()) loading = false
+        if (popup?.isVisible == true) showResults()
+    }
+
+    private fun combinedCatalog(): List<ProbeChipTarget> {
+        if (customTargets.isEmpty()) return catalog
+        if (catalog.isEmpty()) return customTargets
+        val customNames = customTargets.mapTo(HashSet()) { it.name.lowercase() }
+        return customTargets + catalog.filterNot { it.name.lowercase() in customNames }
+    }
+
+    internal fun matches(): List<ProbeChipTarget> {
+        val all = combinedCatalog()
+        return if (browseAll) all else ProbeRsCliService.searchChipTargets(text, all, limit = 0)
+    }
 
     private fun browse() {
-        browseAll = text.isBlank() || ProbeRsCliService.canonicalChip(text, catalog) != null || matches().isEmpty()
-        if (catalog.isEmpty()) {
+        val all = combinedCatalog()
+        browseAll = text.isBlank() || ProbeRsCliService.canonicalChip(text, all) != null || matches().isEmpty()
+        if (all.isEmpty()) {
             loading = true
             reload()
         }
@@ -112,10 +133,11 @@ internal class ChipSearchField(private val reload: () -> Unit = {}) : Extendable
 
     private fun showResults() {
         if (!isShowing || !hasFocus()) return
+        val all = combinedCatalog()
         val chips = matches()
         results.emptyText.text = message(when {
             loading -> "chip.loading"
-            catalog.isEmpty() -> "cmd.chip.unavailable"
+            all.isEmpty() -> "cmd.chip.unavailable"
             else -> "cmd.chip.no.matches"
         })
         results.fixedCellWidth = width.coerceAtLeast(JBUI.scale(320)) - JBUI.scale(24)

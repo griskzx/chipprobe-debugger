@@ -34,6 +34,7 @@ import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.probers.debug.cli.ProbeRsCliService
+import com.probers.debug.cli.ProbeRsCustomTargetManager
 import com.probers.debug.cli.ProbeRsToolchainManager
 import com.probers.debug.env.ChipProbeProjectEnvService
 import com.probers.debug.icons.ProbeIcons
@@ -46,7 +47,9 @@ import com.probers.debug.model.ProbeInfo
 import com.probers.debug.model.RttDataFormat
 import com.probers.debug.model.WireProtocol
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.project.ProbeRsTargetYamlParser
 import com.probers.debug.ui.ChipProbeSettingsConfigurable
+import com.probers.debug.ui.ProbeRsCustomTargetDialog
 import com.probers.debug.ui.ProbeRsEraseAndDumpDialog
 import com.probers.debug.ui.ProbeRsHardwareDialogs
 import com.intellij.execution.configurations.GeneralCommandLine
@@ -132,19 +135,33 @@ internal fun chipSelectionRow(
     chipCombo: JComponent,
     sniffButton: JComponent,
     autoFillLink: JComponent,
-    errorLabel: JComponent
+    errorLabel: JComponent,
+    customTargetButton: JComponent? = null,
+    customBanner: JComponent? = null
 ): JPanel {
     val minHeight = chipCombo.minimumSize?.height ?: chipCombo.preferredSize?.height ?: JBUI.scale(28)
     chipCombo.minimumSize = Dimension(JBUI.scale(150), minHeight)
-    val actions = rightAlignedActionStrip(
-        sniffButton to 0,
-        autoFillLink to 10
-    )
+    val actionPairs = buildList {
+        if (customTargetButton != null) add(customTargetButton to 0)
+        add(sniffButton to if (customTargetButton != null) 4 else 0)
+        add(autoFillLink to 10)
+    }.toTypedArray()
+    val actions = rightAlignedActionStrip(*actionPairs)
+    val southPanel: JComponent = if (customBanner != null) {
+        JPanel(BorderLayout(0, JBUI.scale(2))).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty()
+            add(customBanner, BorderLayout.NORTH)
+            add(errorLabel, BorderLayout.SOUTH)
+        }
+    } else {
+        errorLabel
+    }
     return JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
         border = JBUI.Borders.empty()
         add(chipCombo, BorderLayout.CENTER)
         add(actions, BorderLayout.EAST)
-        add(errorLabel, BorderLayout.SOUTH)
+        add(southPanel, BorderLayout.SOUTH)
     }
 }
 
@@ -521,6 +538,20 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
     private val rttFormatCombo = ComboBox(RttDataFormat.entries.toTypedArray()).apply { formatItems { it.displayName } }
     private val rttTimestampCheck = JBCheckBox(message("cmd.rtt.timestamp"), true)
 
+    private val customTargetButton = JButton(message("custom.target.open.button"), ProbeIcons.Mcu).apply {
+        toolTipText = message("custom.target.open.tip")
+        addActionListener { openCustomTargetDialog() }
+    }
+    private val customYamlBadgeLabel = JBLabel().apply {
+        foreground = UIUtil.getContextHelpForeground()
+        icon = ProbeIcons.Mcu
+    }
+    private lateinit var clearCustomYamlLink: ActionLink
+    private lateinit var customYamlBannerRow: JPanel
+    private val manageCustomYamlButton = JButton(message("custom.target.manage.button"), ProbeIcons.Mcu).apply {
+        toolTipText = message("custom.target.open.tip")
+        addActionListener { openCustomTargetDialog() }
+    }
     private val chipYamlField = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(
             project,
@@ -563,7 +594,27 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             toolTipText = message("cmd.autofill.tip")
         }
 
-        val chipRow = chipSelectionRow(chipEditorField, sniffMcuButton, autoFillLink, chipErrorLabel)
+        clearCustomYamlLink = ActionLink(message("custom.target.clear")) {
+            chipYamlField.text = ""
+        }.apply {
+            toolTipText = message("custom.target.clear.tip")
+        }
+        customYamlBannerRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.emptyTop(3)
+            add(customYamlBadgeLabel, BorderLayout.CENTER)
+            add(clearCustomYamlLink, BorderLayout.EAST)
+            isVisible = false
+        }
+
+        val chipRow = chipSelectionRow(
+            chipCombo = chipEditorField,
+            sniffButton = sniffMcuButton,
+            autoFillLink = autoFillLink,
+            errorLabel = chipErrorLabel,
+            customTargetButton = customTargetButton,
+            customBanner = customYamlBannerRow
+        )
 
         val wireRow = wireOptionsRow(
             modeCombo = modeCombo,
@@ -589,6 +640,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         })
         chipEditorField.addFocusListener(object : java.awt.event.FocusAdapter() {
             override fun focusLost(e: java.awt.event.FocusEvent) {
+                if (resolvedEditorChipYamlPath().isNotEmpty()) return
                 val name = ProbeRsCliService.canonicalChip(chipEditorField.text, cachedChipTargets)
                 if (currentCatalog && name != null && name != chipEditorField.text) chipEditorField.setChip(name)
             }
@@ -605,7 +657,11 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
         }
         workDirField.textField.document.addDocumentListener(toolchainChanged)
         probeExeField.textField.document.addDocumentListener(toolchainChanged)
-        envComponent.addChangeListener { refreshCatalogSoon() }
+        envComponent.addChangeListener {
+            refreshCatalogSoon()
+            refreshCustomYamlTargets()
+            updateChipError()
+        }
         project.messageBus.connect(this).subscribe(ExecutionTargetManager.TOPIC, object : ExecutionTargetListener {
             override fun activeTargetChanged(newTarget: ExecutionTarget) {
                 runOnEdtModalSafe { updatePreviewProfile(newTarget) }
@@ -660,8 +716,13 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             add(runnerSyncStatusLabel, BorderLayout.CENTER)
             add(runnerSyncActionLink, BorderLayout.EAST)
         }
+        val chipYamlRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+            border = JBUI.Borders.empty()
+            add(chipYamlField, BorderLayout.CENTER)
+            add(manageCustomYamlButton, BorderLayout.EAST)
+        }
         advancedContentPanel = FormBuilder.createFormBuilder()
-            .addLabeledComponent(message("cmd.advanced.yaml.label"), chipYamlField)
+            .addLabeledComponent(message("cmd.advanced.yaml.label"), chipYamlRow)
             .addLabeledComponent(message("cmd.advanced.extra.label"), fullWidthTextFieldRow(probeRsArgsField))
             .addComponent(runnerSyncRow)
             .panel.apply {
@@ -678,6 +739,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
         chipYamlField.textField.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
+                refreshCustomYamlTargets()
                 updateChipError()
                 onGuiOptionChanged()
             }
@@ -774,10 +836,111 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
 
     private fun resolvedEditorChipYamlPath(): String {
         val raw = chipYamlField.text.trim()
-        if (raw.isEmpty()) return ""
         val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
-            .takeIf { it.isNotEmpty() }?.let(::File) ?: return raw
-        return workDir.resolve(raw).normalize().path
+            .takeIf { it.isNotEmpty() }?.let(::File)
+        if (raw.isNotEmpty()) {
+            return if (File(raw).isAbsolute || workDir == null) raw else workDir.resolve(raw).normalize().path
+        }
+        val fromEnv = envComponent.envData.envs["PROBE_RS_CHIP_DESCRIPTION_PATH"]?.trim().orEmpty()
+        if (fromEnv.isEmpty()) return ""
+        return if (File(fromEnv).isAbsolute || workDir == null) fromEnv else workDir.resolve(fromEnv).normalize().path
+    }
+
+    private fun openCustomTargetDialog() {
+        val workDir = workDirField.text.trim().ifEmpty { project.basePath.orEmpty() }
+            .takeIf { it.isNotEmpty() }?.let(::File)
+        val projectDir = project.basePath?.let(::File)
+        val binary = commandBinary()
+        val passParent = envComponent.isPassParentEnvs
+        val files = (envComponent.envFilePaths + listOfNotNull(envComponent.envData.environmentFile)).distinct()
+        val overrides = HashMap(envComponent.envs)
+        val globalSvc = runCatching { project.getService(ChipProbeProjectEnvService::class.java) }.getOrNull()
+        val pkgDir = resolveEditorPackageDir(workDir, binary)
+        val env = ProbeRsCliService.resolveProjectEnvironment(
+            baseDir = workDir,
+            projectDir = projectDir,
+            binaryName = binary,
+            envFilePaths = files,
+            userEnvs = overrides,
+            passParentEnvs = passParent,
+            ignoreDotEnvDiscovery = globalSvc?.isIgnoringDotEnv() == true,
+            globalIdeOverlay = globalSvc?.resolveIdeOverlay(projectDir, pkgDir).orEmpty()
+        )
+        val dialog = ProbeRsCustomTargetDialog(
+            project = project,
+            workDir = workDir,
+            initialChipName = chipEditorField.text.trim(),
+            initialYamlPath = resolvedEditorChipYamlPath(),
+            customEnv = env,
+            passParentEnvs = passParent
+        )
+        if (!dialog.showAndGet()) return
+        val selection = dialog.selectedTarget ?: return
+        val storedYamlPath = ProbeRsCustomTargetManager.formatStoredPath(selection.yamlFile, workDir)
+        resettingEditor = true
+        try {
+            chipYamlField.text = storedYamlPath
+            chipEditorField.setChip(selection.chipName)
+            chipEditorField.setCustomTargets(selection.parsed.toChipTargets(message("custom.target.badge.tag")))
+        } finally {
+            resettingEditor = false
+        }
+        refreshCustomYamlTargets()
+        syncGuiToArgsField(preserveFocusText = false)
+        updateChipError()
+        updateRunnerSyncStatus()
+    }
+
+    private fun refreshCustomYamlTargets() {
+        val resolved = resolvedEditorChipYamlPath()
+        if (resolved.isEmpty()) {
+            chipEditorField.setCustomTargets(emptyList())
+            if (::customYamlBannerRow.isInitialized) {
+                customYamlBannerRow.isVisible = false
+            }
+            return
+        }
+        val yamlFile = File(resolved)
+        if (!yamlFile.isFile) {
+            chipEditorField.setCustomTargets(emptyList())
+            if (::customYamlBannerRow.isInitialized) {
+                customYamlBadgeLabel.icon = AllIcons.General.Warning
+                customYamlBadgeLabel.text = message("custom.target.banner.missing", yamlFile.name)
+                customYamlBadgeLabel.toolTipText = yamlFile.path
+                customYamlBannerRow.isVisible = true
+            }
+            return
+        }
+        val parsed = ProbeRsTargetYamlParser.parseFile(yamlFile)
+        if (parsed != null) {
+            chipEditorField.setCustomTargets(parsed.toChipTargets(message("custom.target.badge.tag")))
+            if (::customYamlBannerRow.isInitialized) {
+                val activeVariant = parsed.findVariant(chipEditorField.text)
+                val warnings = parsed.warningsFor(activeVariant)
+                customYamlBadgeLabel.icon = if (warnings.isEmpty()) ProbeIcons.Mcu else AllIcons.General.Warning
+                customYamlBadgeLabel.text = if (parsed.variants.isNotEmpty()) {
+                    message("custom.target.banner.loaded", yamlFile.name, parsed.variants.size)
+                } else {
+                    message("custom.target.banner.file", yamlFile.name)
+                }
+                customYamlBadgeLabel.toolTipText = buildString {
+                    append(yamlFile.path)
+                    if (warnings.isNotEmpty()) {
+                        append(" — ")
+                        append(warnings.joinToString(", "))
+                    }
+                }
+                customYamlBannerRow.isVisible = true
+            }
+        } else {
+            chipEditorField.setCustomTargets(emptyList())
+            if (::customYamlBannerRow.isInitialized) {
+                customYamlBadgeLabel.icon = AllIcons.General.Warning
+                customYamlBadgeLabel.text = message("custom.target.banner.file", yamlFile.name)
+                customYamlBadgeLabel.toolTipText = yamlFile.path
+                customYamlBannerRow.isVisible = true
+            }
+        }
     }
 
     private fun onGuiOptionChanged() {
@@ -1416,6 +1579,7 @@ class ProbeRsSettingsEditor(private val project: Project) : SettingsEditor<Probe
             resettingEditor = false
         }
         syncGuiToArgsField(preserveFocusText = true)
+        refreshCustomYamlTargets()
         updateChipError()
         updateRunnerSyncStatus()
 
