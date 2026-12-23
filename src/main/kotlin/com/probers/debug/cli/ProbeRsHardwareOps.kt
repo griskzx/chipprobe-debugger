@@ -6,8 +6,12 @@ import com.probers.debug.model.ChipTargetMemoryInfo
 import com.probers.debug.model.FlashEraseMode
 import com.probers.debug.model.ProbeTargetSniffResult
 import com.probers.debug.model.WireProtocol
+import com.probers.debug.project.ProbeRsFlashManifest
+import com.probers.debug.project.ProbeRsFlashManifest.FlashImageEntry
+import com.probers.debug.project.ProbeRsFlashManifest.FlashImageFormat
 import com.probers.debug.project.ProbeRsTargetYamlParser
 import com.probers.debug.run.ProbeRsRunnerSync
+import com.intellij.util.execution.ParametersListUtil
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -48,6 +52,22 @@ object ProbeRsHardwareOps {
         val commandArgs: List<String>,
         val tempPayloadFile: File? = null,
         val description: String
+    )
+
+    data class CustomFlashStep(
+        val label: String,
+        val imageFile: File,
+        val format: FlashImageFormat,
+        val baseAddress: Long?,
+        val commandArgs: List<String>
+    )
+
+    private val OVERRIDDEN_CUSTOM_FLASH_NO_VAL_FLAGS = setOf(
+        "--chip-erase", "--restore-unwritten", "--preverify", "--verify",
+        "--reset", "--allow-erase-all", "--connect-under-reset"
+    )
+    private val OVERRIDDEN_CUSTOM_IMAGE_VAL_FLAGS = setOf(
+        "--binary-format", "--base-address", "--skip"
     )
 
     private data class CliExecOutcome(
@@ -508,9 +528,196 @@ object ProbeRsHardwareOps {
     }
 
     /**
+     * Builds CLI arguments for `probe-rs download` for a custom firmware/data image (`.bin`, `.hex`,
+     * `.elf`, or `.uf2`). Automatically emits `--binary-format`, `--base-address`, and `--skip` for
+     * raw binary images and strips conflicting image/erase flags from `extraArgs`.
+     */
+    fun buildCustomImageDownloadArgs(
+        chip: String,
+        imagePath: String,
+        format: FlashImageFormat = FlashImageFormat.AUTO,
+        baseAddress: Long? = null,
+        skipBytes: Long = 0L,
+        probeSelector: String? = null,
+        protocol: WireProtocol = WireProtocol.SWD,
+        speedKhz: Int = 4000,
+        connectUnderReset: Boolean = false,
+        eraseMode: FlashEraseMode = FlashEraseMode.RESTORE_UNWRITTEN,
+        preverify: Boolean = false,
+        verify: Boolean = true,
+        allowEraseAll: Boolean = false,
+        resetAfter: Boolean = false,
+        chipDescriptionPath: String? = null,
+        extraArgs: String = ""
+    ): List<String> {
+        val trimmedChip = chip.trim()
+        require(trimmedChip.isNotEmpty()) { message("chip.required") }
+        val trimmedPath = imagePath.trim()
+        require(trimmedPath.isNotEmpty()) { message("hw.flash.choose.file") }
+
+        val effectiveFormat = FlashImageFormat.resolveEffective(format, trimmedPath)
+        if (effectiveFormat == FlashImageFormat.BIN) {
+            require(baseAddress != null && baseAddress >= 0L) {
+                message("hw.flash.bin.address.required", File(trimmedPath).name.ifEmpty { trimmedPath })
+            }
+            require(skipBytes >= 0L) {
+                message("hw.flash.skip.negative")
+            }
+        }
+
+        val sanitizedExtra = stripFlags(
+            extraArgs,
+            noValFlags = OVERRIDDEN_CUSTOM_FLASH_NO_VAL_FLAGS,
+            withValFlags = OVERRIDDEN_CUSTOM_IMAGE_VAL_FLAGS
+        )
+
+        return buildList {
+            add("download")
+            add("--chip")
+            add(trimmedChip)
+            if (!chipDescriptionPath.isNullOrBlank()) {
+                add("--chip-description-path")
+                add(chipDescriptionPath.trim())
+            }
+            add("--protocol")
+            add(protocol.dapValue.lowercase(Locale.ROOT))
+            if (speedKhz > 0) {
+                add("--speed")
+                add(speedKhz.toString())
+            }
+            if (!probeSelector.isNullOrBlank()) {
+                add("--probe")
+                add(probeSelector.trim())
+            }
+            if (connectUnderReset) {
+                add("--connect-under-reset")
+            }
+            if (allowEraseAll) {
+                add("--allow-erase-all")
+            }
+            when (eraseMode) {
+                FlashEraseMode.FULL_CHIP_ERASE -> add("--chip-erase")
+                FlashEraseMode.RESTORE_UNWRITTEN -> add("--restore-unwritten")
+                FlashEraseMode.SECTOR_ERASE -> Unit
+            }
+            if (preverify) {
+                add("--preverify")
+            }
+            if (verify) {
+                add("--verify")
+            }
+            if (resetAfter) {
+                add("--reset")
+            }
+            when (effectiveFormat) {
+                FlashImageFormat.BIN -> {
+                    add("--binary-format")
+                    add("bin")
+                    add("--base-address")
+                    add("0x%08X".format(baseAddress!!))
+                    if (skipBytes > 0L) {
+                        add("--skip")
+                        add(skipBytes.toString())
+                    }
+                }
+                FlashImageFormat.HEX -> {
+                    add("--binary-format")
+                    add("hex")
+                }
+                FlashImageFormat.UF2 -> {
+                    add("--binary-format")
+                    add("uf2")
+                }
+                FlashImageFormat.ELF -> {
+                    if (format == FlashImageFormat.ELF) {
+                        add("--binary-format")
+                        add("elf")
+                    }
+                }
+                FlashImageFormat.AUTO -> Unit
+            }
+            ProbeRsRunnerSync.appendFilteredExtraArgs(
+                dest = this,
+                subcommand = "download",
+                rawExtraArgs = sanitizedExtra,
+                hasChipDescriptionPath = !chipDescriptionPath.isNullOrBlank()
+            )
+            add(trimmedPath)
+        }
+    }
+
+    /**
+     * Builds an ordered sequence of `probe-rs download` steps for one or more custom images.
+     *
+     * Safety invariants across multi-image batches:
+     * - When [eraseMode] is [FlashEraseMode.FULL_CHIP_ERASE], only the first step receives
+     *   `--chip-erase`; subsequent steps fall back to `--restore-unwritten` so earlier images are
+     *   never wiped.
+     * - When [resetAfter] is true, only the final step receives `--reset`.
+     */
+    fun buildCustomFlashBatchPlan(
+        chip: String,
+        entries: List<FlashImageEntry>,
+        probeSelector: String? = null,
+        protocol: WireProtocol = WireProtocol.SWD,
+        speedKhz: Int = 4000,
+        connectUnderReset: Boolean = false,
+        eraseMode: FlashEraseMode = FlashEraseMode.RESTORE_UNWRITTEN,
+        preverify: Boolean = false,
+        verify: Boolean = true,
+        allowEraseAll: Boolean = false,
+        resetAfter: Boolean = true,
+        chipDescriptionPath: String? = null,
+        extraArgs: String = ""
+    ): List<CustomFlashStep> {
+        val enabled = entries.filter { it.enabled }
+        require(enabled.isNotEmpty()) { message("hw.flash.none.selected") }
+        return enabled.mapIndexed { index, entry ->
+            val stepErase = if (eraseMode == FlashEraseMode.FULL_CHIP_ERASE && index > 0) {
+                FlashEraseMode.RESTORE_UNWRITTEN
+            } else {
+                eraseMode
+            }
+            val stepReset = resetAfter && index == enabled.lastIndex
+            val effectiveFormat = entry.effectiveFormat
+            val label = if (effectiveFormat == FlashImageFormat.BIN && entry.baseAddress != null) {
+                "${entry.displayName} @ 0x%08X".format(entry.baseAddress)
+            } else {
+                entry.displayName
+            }
+            val args = buildCustomImageDownloadArgs(
+                chip = chip,
+                imagePath = entry.resolvedFile.absolutePath,
+                format = entry.format,
+                baseAddress = entry.baseAddress,
+                skipBytes = entry.skipBytes,
+                probeSelector = probeSelector,
+                protocol = protocol,
+                speedKhz = speedKhz,
+                connectUnderReset = connectUnderReset,
+                eraseMode = stepErase,
+                preverify = preverify,
+                verify = verify,
+                allowEraseAll = allowEraseAll,
+                resetAfter = stepReset,
+                chipDescriptionPath = chipDescriptionPath,
+                extraArgs = extraArgs
+            )
+            CustomFlashStep(
+                label = label,
+                imageFile = entry.resolvedFile,
+                format = effectiveFormat,
+                baseAddress = if (effectiveFormat == FlashImageFormat.BIN) entry.baseAddress else null,
+                commandArgs = args
+            )
+        }
+    }
+
+    /**
      * Builds CLI arguments for `probe-rs verify` to compare a firmware image against on-chip Flash
-     * without erasing or writing target memory. Incompatible flash-write and run-only flags in
-     * `extraArgs` are filtered out automatically.
+     * without erasing or writing target memory. Supports ELF, Intel HEX, UF2, and raw `.bin`
+     * images (with `--base-address` and optional `--skip`). Incompatible flash-write and run-only
+     * flags in `extraArgs` are filtered out automatically.
      */
     fun buildFlashVerifyArgs(
         chip: String,
@@ -520,11 +727,29 @@ object ProbeRsHardwareOps {
         speedKhz: Int = 4000,
         connectUnderReset: Boolean = false,
         chipDescriptionPath: String? = null,
-        extraArgs: String = ""
+        extraArgs: String = "",
+        binaryFormat: FlashImageFormat = FlashImageFormat.AUTO,
+        baseAddress: Long? = null,
+        skipBytes: Long = 0L
     ): List<String> {
         val trimmedChip = chip.trim()
         require(trimmedChip.isNotEmpty()) { message("chip.required") }
-        require(firmwarePath.isNotBlank()) { message("hw.verify.choose") }
+        val trimmedPath = firmwarePath.trim()
+        require(trimmedPath.isNotEmpty()) { message("hw.verify.choose") }
+        val effectiveFormat = FlashImageFormat.resolveEffective(binaryFormat, trimmedPath)
+        if (effectiveFormat == FlashImageFormat.BIN) {
+            require(baseAddress != null && baseAddress >= 0L) {
+                message("hw.flash.bin.address.required", File(trimmedPath).name.ifEmpty { trimmedPath })
+            }
+            require(skipBytes >= 0L) {
+                message("hw.flash.skip.negative")
+            }
+        }
+        val sanitizedExtra = stripFlags(
+            extraArgs,
+            noValFlags = emptySet(),
+            withValFlags = OVERRIDDEN_CUSTOM_IMAGE_VAL_FLAGS
+        )
         return buildList {
             add("verify")
             add("--chip")
@@ -546,13 +771,77 @@ object ProbeRsHardwareOps {
             if (connectUnderReset) {
                 add("--connect-under-reset")
             }
+            when (effectiveFormat) {
+                FlashImageFormat.BIN -> {
+                    add("--binary-format")
+                    add("bin")
+                    add("--base-address")
+                    add("0x%08X".format(baseAddress!!))
+                    if (skipBytes > 0L) {
+                        add("--skip")
+                        add(skipBytes.toString())
+                    }
+                }
+                FlashImageFormat.HEX -> {
+                    add("--binary-format")
+                    add("hex")
+                }
+                FlashImageFormat.UF2 -> {
+                    add("--binary-format")
+                    add("uf2")
+                }
+                FlashImageFormat.ELF -> {
+                    if (binaryFormat == FlashImageFormat.ELF) {
+                        add("--binary-format")
+                        add("elf")
+                    }
+                }
+                FlashImageFormat.AUTO -> Unit
+            }
             ProbeRsRunnerSync.appendFilteredExtraArgs(
                 dest = this,
                 subcommand = "verify",
-                rawExtraArgs = extraArgs,
+                rawExtraArgs = sanitizedExtra,
                 hasChipDescriptionPath = !chipDescriptionPath.isNullOrBlank()
             )
-            add(firmwarePath.trim())
+            add(trimmedPath)
+        }
+    }
+
+    private fun stripFlags(rawArgs: String, noValFlags: Set<String>, withValFlags: Set<String>): String {
+        val tokens = ParametersListUtil.parse(rawArgs.trim())
+        if (tokens.isEmpty()) return ""
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < tokens.size) {
+            val token = tokens[i]
+            val eq = token.indexOf('=')
+            val flag = if (eq > 0 && token.startsWith("--")) token.substring(0, eq) else token
+            when {
+                flag in noValFlags -> i++
+                flag in withValFlags -> i += if (eq > 0) 1 else 2
+                else -> {
+                    out.add(token)
+                    i++
+                }
+            }
+        }
+        return ParametersListUtil.join(out)
+    }
+
+    /**
+     * Injects `--probe <probeSelector>` immediately after the `probe-rs` subcommand when no
+     * `--probe` flag is already present and [probeSelector] is non-blank.
+     */
+    fun withProbeSelector(args: List<String>, probeSelector: String): List<String> {
+        val selector = probeSelector.trim()
+        if (selector.isEmpty() || args.isEmpty()) return args
+        if (args.any { it == "--probe" || it.startsWith("--probe=") }) return args
+        return buildList(args.size + 2) {
+            add(args.first())
+            add("--probe")
+            add(selector)
+            addAll(args.drop(1))
         }
     }
 
