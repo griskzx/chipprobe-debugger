@@ -11,6 +11,7 @@ import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.util.execution.ParametersListUtil
 import com.probers.debug.model.EmbeddedCargoProject
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.project.ChipProbeProjectActivation
 import java.nio.file.Path
 
 internal data class CargoImportTarget(val pkg: EmbeddedCargoProject, val bin: String) {
@@ -86,10 +87,11 @@ class ProbeRsAutoSetupActivity : ProjectActivity {
             if (project.isDisposed) return@invokeLater
             val importer = FirmwareConfigurationImport(project)
             if (importer.shouldDiscoverOnOpen()) app.executeOnPooledThread {
-                if (!project.isDisposed) {
-                    val targets = CargoEmbeddedDetector.detectProjects(dir)
-                    app.invokeLater({ if (!project.isDisposed) importer.finishFirstOpen(targets) }, ProbeRsCargoBuildRunner.writeSafeModality())
-                }
+                if (project.isDisposed) return@executeOnPooledThread
+                // Avoid spawning `cargo metadata` or writing workspace flags for non-embedded projects.
+                if (!ChipProbeProjectActivation.isActiveInBackground(project)) return@executeOnPooledThread
+                val targets = CargoEmbeddedDetector.detectProjects(dir)
+                app.invokeLater({ if (!project.isDisposed) importer.finishFirstOpen(targets) }, ProbeRsCargoBuildRunner.writeSafeModality())
             }
         }, ProbeRsCargoBuildRunner.writeSafeModality())
     }

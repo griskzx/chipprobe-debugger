@@ -26,6 +26,7 @@ import com.intellij.ui.ColoredTreeCellRenderer
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.EmbeddedCargoProject
 import com.probers.debug.model.ProbeInfo
+import com.probers.debug.project.ChipProbeProjectActivation
 import com.probers.debug.run.ProbeRsCargoBuildBeforeRunTask
 import com.probers.debug.run.ProbeRsConfigurationType
 import com.probers.debug.run.ProbeRsRunConfiguration
@@ -323,6 +324,18 @@ class ProbeRsExplorerRunManagerTest : BasePlatformTestCase() {
             assertTrue(panel.contextActions().childActionsOrStubs.any { it.templatePresentation.text == "Import Cargo Targets…" })
         } finally {
             settings.select(old)
+        }
+    }
+
+    fun testSidebarStaysDormantUntilUserInvokesAnAction() {
+        ChipProbeProjectActivation.resetActivationForTest(project)
+        try {
+            assertFalse(ChipProbeProjectActivation.isActiveFast(project))
+            click("explorer.reset")
+            assertTrue(ChipProbeProjectActivation.isActiveFast(project))
+            assertEquals(Triple(ProbeRsExplorerAction.RESET, null, null), calls.last())
+        } finally {
+            ChipProbeProjectActivation.resetActivationForTest(project)
         }
     }
 }

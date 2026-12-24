@@ -42,6 +42,15 @@ object CargoEmbeddedDetector {
     fun detectProjects(workspaceRoot: Path): List<EmbeddedCargoProject> =
         detectProjects(workspaceRoot, CargoMetadata::read)
 
+    /**
+     * Fast, subprocess-free check that inspects only `Cargo.toml`, `.cargo/config.toml`,
+     * `Embed.toml`, `memory.x`, and binary source headers to decide whether `workspaceRoot`
+     * contains any embedded Rust firmware target. Used by startup gates so plain host Rust
+     * projects never spawn `cargo metadata`.
+     */
+    fun hasEmbeddedProjectFast(workspaceRoot: Path): Boolean =
+        detectProjects(workspaceRoot) { null }.isNotEmpty()
+
     internal fun detectProjects(workspaceRoot: Path, metadataReader: (Path) -> CargoMetadata?): List<EmbeddedCargoProject> {
         val root = workspaceRoot.toAbsolutePath().normalize()
         if (!Files.isDirectory(root)) return emptyList()

@@ -11,6 +11,7 @@ import com.intellij.execution.RunnerAndConfigurationSettings
 import com.intellij.execution.configurations.RunConfiguration
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
+import com.probers.debug.project.ChipProbeProjectActivation
 import javax.swing.Icon
 
 /**
@@ -79,7 +80,16 @@ class ProbeRsProfileExecutionTargetListener(private val project: Project) : Exec
  */
 class ProbeRsProfileRunManagerListener(private val project: Project) : RunManagerListener {
 
+    override fun runConfigurationAdded(settings: RunnerAndConfigurationSettings) {
+        if (settings.configuration is ProbeRsRunConfiguration) {
+            ChipProbeProjectActivation.markUserActivated(project)
+        }
+    }
+
     override fun runConfigurationSelected(settings: RunnerAndConfigurationSettings?) {
+        if (settings?.configuration is ProbeRsRunConfiguration) {
+            ChipProbeProjectActivation.markUserActivated(project)
+        }
         syncToolbarTarget(settings)
     }
 

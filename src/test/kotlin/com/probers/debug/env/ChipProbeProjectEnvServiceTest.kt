@@ -1,6 +1,7 @@
 package com.probers.debug.env
 
 import com.intellij.util.xmlb.XmlSerializer
+import com.probers.debug.project.CargoEmbeddedDetector
 import org.jdom.Element
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -149,5 +150,67 @@ class ChipProbeProjectEnvServiceTest {
         writeTerminalGuide(root, mapOf("SECRET" to "test"))
         assertFalse(Files.isSymbolicLink(script))
         assertEquals("keep this", Files.readString(outside))
+    }
+
+    @Test
+    fun skipsWritingTerminalGuideDirectoryWhenEnvIsEmptyAndNoPriorFilesExist() {
+        val root = folder.newFolder("plain-rust")
+        assertFalse(shouldWriteTerminalGuide(root, emptyMap(), explicitRequest = false))
+        assertFalse(root.resolve(".idea/chipprobe").exists())
+
+        // Explicit user request ("View environment guide") is still honored.
+        assertTrue(shouldWriteTerminalGuide(root, emptyMap(), explicitRequest = true))
+
+        // Non-empty env triggers writing, and later emptying the env still writes to wipe old secrets.
+        assertTrue(shouldWriteTerminalGuide(root, mapOf("DEFMT_LOG" to "info")))
+        writeTerminalGuide(root, mapOf("DEFMT_LOG" to "info"))
+        assertTrue(root.resolve(".idea/chipprobe/chipprobe-env.sh").isFile)
+        assertTrue(shouldWriteTerminalGuide(root, emptyMap(), explicitRequest = false))
+    }
+
+    @Test
+    fun fastEmbeddedDetectorIgnoresHostAndNonMcuCrossProjectsWhileDetectingMixedEmbeddedWorkspaces() {
+        // 1. Plain host Rust project (even with .env) must not activate ChipProbe.
+        val hostProject = folder.newFolder("dududu")
+        hostProject.resolve("Cargo.toml").writeText("[package]\nname = \"dududu\"\nversion = \"0.1.0\"\n")
+        hostProject.resolve("src").apply { mkdir() }.resolve("main.rs").writeText("fn main() { println!(\"hi\"); }\n")
+        hostProject.resolve(".env").writeText("DATABASE_URL=postgres://localhost/app\n")
+        assertFalse(CargoEmbeddedDetector.hasEmbeddedProjectFast(hostProject.toPath()))
+
+        // 2. Non-MCU cross-compile targets (Linux ARM64 / WASM) must not activate ChipProbe.
+        val linuxCross = folder.newFolder("linux-cross")
+        linuxCross.resolve("Cargo.toml").writeText("[package]\nname = \"cli\"\nversion = \"0.1.0\"\n")
+        linuxCross.resolve("src").apply { mkdir() }.resolve("main.rs").writeText("fn main() {}\n")
+        linuxCross.resolve(".cargo").apply { mkdir() }
+            .resolve("config.toml").writeText("[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n")
+        assertFalse(CargoEmbeddedDetector.hasEmbeddedProjectFast(linuxCross.toPath()))
+
+        val wasmCross = folder.newFolder("wasm-cross")
+        wasmCross.resolve("Cargo.toml").writeText("[package]\nname = \"web\"\nversion = \"0.1.0\"\n")
+        wasmCross.resolve("src").apply { mkdir() }.resolve("main.rs").writeText("fn main() {}\n")
+        wasmCross.resolve(".cargo").apply { mkdir() }
+            .resolve("config.toml").writeText("[build]\ntarget = \"wasm32-unknown-unknown\"\n")
+        assertFalse(CargoEmbeddedDetector.hasEmbeddedProjectFast(wasmCross.toPath()))
+
+        // 3. Bare-metal MCU target triple activates ChipProbe.
+        val bareMetal = folder.newFolder("mcu-single")
+        bareMetal.resolve("Cargo.toml").writeText("[package]\nname = \"blink\"\nversion = \"0.1.0\"\n")
+        bareMetal.resolve("src").apply { mkdir() }.resolve("main.rs").writeText("#![no_std]\n#![no_main]\n")
+        bareMetal.resolve(".cargo").apply { mkdir() }
+            .resolve("config.toml").writeText("[build]\ntarget = \"thumbv6m-none-eabi\"\n")
+        assertTrue(CargoEmbeddedDetector.hasEmbeddedProjectFast(bareMetal.toPath()))
+
+        // 4. Mixed workspace WITHOUT root [build] target still activates via embedded member signals.
+        val mixedWs = folder.newFolder("mixed-ws")
+        mixedWs.resolve("Cargo.toml").writeText("[workspace]\nmembers = [\"xtask\", \"firmware\"]\n")
+        val xtask = mixedWs.resolve("xtask").apply { mkdir() }
+        xtask.resolve("Cargo.toml").writeText("[package]\nname = \"xtask\"\nversion = \"0.1.0\"\n")
+        xtask.resolve("src").apply { mkdir() }.resolve("main.rs").writeText("use std::env;\nfn main() {}\n")
+        val fw = mixedWs.resolve("firmware").apply { mkdir() }
+        fw.resolve("Cargo.toml").writeText(
+            "[package]\nname = \"firmware\"\nversion = \"0.1.0\"\n[dependencies]\ncortex-m-rt = \"0.7\"\n"
+        )
+        fw.resolve("src").apply { mkdir() }.resolve("main.rs").writeText("#![no_std]\n#![no_main]\n")
+        assertTrue(CargoEmbeddedDetector.hasEmbeddedProjectFast(mixedWs.toPath()))
     }
 }

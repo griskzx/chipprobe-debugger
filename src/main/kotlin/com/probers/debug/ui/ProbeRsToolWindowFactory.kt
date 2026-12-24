@@ -41,6 +41,7 @@ import com.probers.debug.icons.ProbeIcons
 import com.probers.debug.model.DebugSessionMode
 import com.probers.debug.model.ProbeInfo
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.project.ChipProbeProjectActivation
 import com.probers.debug.run.ProbeRsCargoBuildRunner
 import com.probers.debug.run.ProbeRsConfigurationType
 import com.probers.debug.run.ProbeRsRunConfiguration
@@ -69,7 +70,16 @@ class ProbeRsToolWindowFactory : ToolWindowFactory {
         val content = ContentFactory.getInstance().createContent(explorer, null, false)
         content.setDisposer(explorer)
         toolWindow.contentManager.addContent(content)
-        explorer.refreshAll()
+        // Merely opening/misclicking the sidebar on a non-embedded project must stay dormant
+        // (no automatic USB probe scan and no project activation) until the user invokes an action.
+        ApplicationManager.getApplication().executeOnPooledThread {
+            if (project.isDisposed) return@executeOnPooledThread
+            if (ChipProbeProjectActivation.isActiveInBackground(project)) {
+                ApplicationManager.getApplication().invokeLater {
+                    if (!project.isDisposed) explorer.refreshAll()
+                }
+            }
+        }
     }
 }
 
@@ -388,6 +398,7 @@ internal class ProbeRsTargetExplorerPanel(
         icon: Icon,
         enabled: (ActionState) -> Boolean = { true },
         tipKey: String? = null,
+        activatesProject: Boolean = true,
         handler: () -> Unit
     ): AnAction =
         object : DumbAwareAction(message(key), tipKey?.let(::message), icon) {
@@ -398,7 +409,12 @@ internal class ProbeRsTargetExplorerPanel(
                 e.presentation.isEnabled = enabled(actionState)
             }
             override fun actionPerformed(e: AnActionEvent) {
-                if (!disposed && !project.isDisposed && enabled(readActionState())) handler()
+                if (!disposed && !project.isDisposed && enabled(readActionState())) {
+                    if (activatesProject) {
+                        ChipProbeProjectActivation.markUserActivated(project)
+                    }
+                    handler()
+                }
             }
         }
 
@@ -464,7 +480,8 @@ internal class ProbeRsTargetExplorerPanel(
     }
 
     private fun DefaultActionGroup.addSettings() {
-        add(action("explorer.settings", AllIcons.Actions.Properties) {
+        // Opening Settings alone is read-only inspection; saving changes marks activation in the env service.
+        add(action("explorer.settings", AllIcons.Actions.Properties, activatesProject = false) {
             ChipProbeSettingsConfigurable.openSettingsDialog(project)
         })
     }
@@ -498,6 +515,7 @@ internal class ProbeRsTargetExplorerPanel(
     ) = action(title, icon, { state -> hardware || state.hasConfiguration }, tipKey) { dispatch(kind) }
 
     private fun dispatch(kind: ProbeRsExplorerAction) {
+        ChipProbeProjectActivation.markUserActivated(project)
         when (val item = selection()) {
             is RunnerAndConfigurationSettings -> if (manager.hasSettings(item)) perform(kind, item, null)
             else -> perform(kind, null, (item as? ProbeInfo)?.probeSelector)

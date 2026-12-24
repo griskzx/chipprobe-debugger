@@ -22,6 +22,7 @@ import com.intellij.openapi.vfs.newvfs.events.VFileMoveEvent
 import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.probers.debug.cli.ProbeRsCliService
 import com.probers.debug.project.CargoEmbeddedDetector
+import com.probers.debug.project.ChipProbeProjectActivation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -128,7 +129,7 @@ class ChipProbeProjectEnvService(
 ) : PersistentStateComponent<ChipProbeEnvState>, Disposable {
     private val log = Logger.getInstance(ChipProbeProjectEnvService::class.java)
     @Volatile private var settings = ChipProbeEnvState()
-    private data class RefreshRequest(val revision: Long, val modality: ModalityState)
+    private data class RefreshRequest(val revision: Long, val modality: ModalityState, val requireGuide: Boolean = false)
     private val refreshRequests = Channel<RefreshRequest>(Channel.CONFLATED)
     private val guideRequests = Channel<Pair<RefreshRequest, Map<String, String>>>(Channel.CONFLATED)
     private val firstSync = CompletableDeferred<Unit>()
@@ -151,7 +152,8 @@ class ChipProbeProjectEnvService(
             for ((request, env) in guideRequests) {
                 if (!isCurrent(request)) continue
                 val guide = try {
-                    root?.let { writeTerminalGuide(it, env) }
+                    root?.takeIf { shouldWriteTerminalGuide(it, env, request.requireGuide) }
+                        ?.let { writeTerminalGuide(it, env) }
                 } catch (_: IOException) {
                     log.warn("Could not write the ChipProbe terminal environment guide")
                     null
@@ -203,7 +205,17 @@ class ChipProbeProjectEnvService(
     @Synchronized
     override fun loadState(state: ChipProbeEnvState) {
         settings = state.copy()
-        refresh()
+        if (hasExplicitConfigurationOrManagedState()) {
+            refresh()
+        }
+    }
+
+    /** True when the user saved explicit ChipProbe env settings or previous target keys need syncing/cleanup. */
+    fun hasExplicitConfigurationOrManagedState(): Boolean {
+        val snapshot = settings
+        return snapshot.dotEnvFilePath.isNotBlank() ||
+            snapshot.manualEnvs.isNotEmpty() ||
+            snapshot.managedKeysByTarget.values.any { it.isNotEmpty() }
     }
 
     fun isIgnoringDotEnv(): Boolean = false
@@ -231,18 +243,22 @@ class ChipProbeProjectEnvService(
             dotEnvFilePath = dotEnvFilePath, manualEnvs = manualEnvs.toMap(),
             showTerminalGuideNotice = showTerminalGuideNotice
         )
+        if (dotEnvFilePath.isNotBlank() || manualEnvs.isNotEmpty()) {
+            ChipProbeProjectActivation.markUserActivated(project)
+        }
         refresh()
     }
 
     /** Coalesce saves and terminal starts. Guide callbacks run on the EDT after the latest refresh. */
     @Synchronized
-    fun refresh(onReady: ((File) -> Unit)? = null) {
+    fun refresh(requireGuide: Boolean = false, onReady: ((File) -> Unit)? = null) {
         if (disposed) return
         if (onReady != null) guideCallbacks.add(onReady)
-        refreshRequests.trySend(newRefreshRequest())
+        refreshRequests.trySend(newRefreshRequest(requireGuide))
     }
 
-    private fun newRefreshRequest(): RefreshRequest = RefreshRequest(++revision, ModalityState.defaultModalityState())
+    private fun newRefreshRequest(requireGuide: Boolean = false): RefreshRequest =
+        RefreshRequest(++revision, ModalityState.defaultModalityState(), requireGuide)
 
     internal fun filesChanged(events: List<VFileEvent>) {
         val projectRoot = root ?: return
@@ -310,6 +326,9 @@ private fun VFileEvent.affectsEnvironment(projectRoot: File, watchedFiles: Set<P
 
 class ChipProbeEnvStartupActivity : ProjectActivity {
     override suspend fun execute(project: Project) {
+        // Stay completely dormant on non-embedded projects unless the user explicitly opted in.
+        val active = withContext(Dispatchers.IO) { ChipProbeProjectActivation.isActiveInBackground(project) }
+        if (!active) return
         project.getService(ChipProbeProjectEnvService::class.java).syncAtStartup()
     }
 }
@@ -317,8 +336,45 @@ class ChipProbeEnvStartupActivity : ProjectActivity {
 /** Registered on the project bus for VirtualFileManager.VFS_CHANGES. Startup reads any earlier changes. */
 class ChipProbeEnvFileListener(private val project: Project) : BulkFileListener {
     override fun after(events: List<VFileEvent>) {
+        if (events.any(::isEmbeddedProjectMarkerEvent)) {
+            ChipProbeProjectActivation.invalidateEmbeddedCache(project)
+        }
+        if (!ChipProbeProjectActivation.isActiveFast(project)) return
         project.getServiceIfCreated(ChipProbeProjectEnvService::class.java)?.filesChanged(events)
     }
+}
+
+private fun isEmbeddedProjectMarkerEvent(event: VFileEvent): Boolean {
+    fun matches(path: String): Boolean {
+        val normalized = path.replace('\\', '/')
+        return normalized.endsWith("/Cargo.toml") ||
+            normalized.endsWith("/.cargo/config.toml") ||
+            normalized.endsWith("/.cargo/config") ||
+            normalized.endsWith("/Embed.toml")
+    }
+    return when (event) {
+        is VFileMoveEvent -> matches(event.oldPath) || matches(event.newPath)
+        is VFilePropertyChangeEvent -> matches(event.oldPath) || matches(event.newPath)
+        else -> matches(event.path)
+    }
+}
+
+/**
+ * Decides whether `.idea/chipprobe/` should be written to disk.
+ *
+ * Avoids polluting projects with an empty `.idea/chipprobe/` directory when no environment
+ * variables are active, while still rewriting existing files to wipe previously exported secrets
+ * after variables are removed or when the user explicitly opens the guide.
+ */
+internal fun shouldWriteTerminalGuide(
+    projectRoot: File,
+    env: Map<String, String>,
+    explicitRequest: Boolean = false
+): Boolean {
+    if (explicitRequest || env.isNotEmpty()) return true
+    val dir = projectRoot.toPath().resolve(".idea").resolve("chipprobe")
+    return Files.isRegularFile(dir.resolve("chipprobe-env.sh"), NOFOLLOW_LINKS) ||
+        Files.isRegularFile(dir.resolve("terminal-env-guide.md"), NOFOLLOW_LINKS)
 }
 
 internal fun writeTerminalGuide(projectRoot: File, env: Map<String, String>): File {

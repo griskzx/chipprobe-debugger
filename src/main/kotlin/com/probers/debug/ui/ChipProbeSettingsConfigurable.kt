@@ -150,7 +150,7 @@ class ChipProbeSettingsConfigurable(private val project: Project) : SearchableCo
 
         val openGuideLink = ActionLink(message("settings.env.guide")) {
             val svc = project.getService(ChipProbeProjectEnvService::class.java)
-            svc.refresh { guideFile ->
+            svc.refresh(requireGuide = true) { guideFile ->
                 val vf = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(guideFile)
                 if (vf != null) {
                     OpenFileDescriptor(project, vf).navigate(true)

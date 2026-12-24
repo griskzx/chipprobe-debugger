@@ -18,7 +18,10 @@ import com.intellij.ui.content.Content
 import com.intellij.ui.content.ContentManager
 import com.intellij.ui.content.ContentManagerEvent
 import com.intellij.ui.content.ContentManagerListener
+import com.probers.debug.project.ChipProbeProjectActivation
 import com.probers.debug.ui.ChipProbeSettingsConfigurable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.plugins.terminal.TerminalProjectOptionsProvider
 import org.jetbrains.plugins.terminal.TerminalToolWindowManager
 import java.io.File
@@ -38,6 +41,8 @@ class ChipProbeTerminalEnvBridge : ChipProbeEnvSyncTarget {
 
 class ChipProbeTerminalStartupActivity : ProjectActivity {
     override suspend fun execute(project: Project) {
+        val active = withContext(Dispatchers.IO) { ChipProbeProjectActivation.isActiveInBackground(project) }
+        if (!active) return
         val sessions = project.getService(ChipProbeTerminalSessions::class.java)
         ApplicationManager.getApplication().invokeLater {
             if (project.isDisposed) return@invokeLater
@@ -48,7 +53,7 @@ class ChipProbeTerminalStartupActivity : ProjectActivity {
 
 class ChipProbeTerminalWindowListener : ToolWindowManagerListener {
     override fun toolWindowShown(toolWindow: ToolWindow) {
-        if (toolWindow.id == "Terminal") {
+        if (toolWindow.id == "Terminal" && ChipProbeProjectActivation.isActiveFast(toolWindow.project)) {
             toolWindow.project.getService(ChipProbeTerminalSessions::class.java).observe(toolWindow.contentManager)
         }
     }
@@ -82,6 +87,7 @@ internal class ChipProbeTerminalSessions(private val project: Project) : Disposa
     }
 
     private fun onSession(session: Any) {
+        if (!ChipProbeProjectActivation.isActiveFast(project)) return
         if (!seen.add(session)) return
         val previousKeys = service.managedKeysForTarget("terminal")
         service.refresh { guide ->

@@ -5,6 +5,7 @@ import com.intellij.execution.configurations.RunnerSettings
 import com.intellij.execution.process.ProcessHandler
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.openapi.project.Project
+import com.probers.debug.project.ChipProbeProjectActivation
 import org.rust.cargo.project.settings.RsExternalLinterProjectSettingsService
 import org.rust.cargo.project.settings.RustProjectSettingsService
 import org.rust.cargo.project.settings.RustfmtProjectSettingsService
@@ -55,6 +56,8 @@ class ChipProbeCargoRunEnvExtension : CargoCommandConfigurationExtension() {
         context: ConfigurationExtensionContext
     ) {
         val project = configuration.project
+        // Never inject `.env` variables into native Cargo runs on non-embedded projects.
+        if (!ChipProbeProjectActivation.isActiveInBackground(project)) return
         val projectDir = project.basePath?.let(::File)
         val workDir = configuration.workingDirectory?.takeIf { it.isNotBlank() }?.let {
             projectDir?.resolve(it) ?: File(it)
