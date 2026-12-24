@@ -2,6 +2,14 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.5.1] - 2026-12-24
+
+### Fixed
+
+- **Dormant Mode on Non-Embedded Projects:** Added a unified lazy project activation gate (`ChipProbeProjectActivation`) backed by subprocess-free TOML inspection (`CargoEmbeddedDetector.hasEmbeddedProjectFast`). Plain host Rust crates and non-MCU cross-compile projects (such as Linux ARM64 or WebAssembly) stay completely untouched on startup — no `cargo metadata` subprocesses, no terminal listeners, no `.env` injection into official Cargo runs, and no `.idea/chipprobe/` directory creation — until the user explicitly invokes a ChipProbe action.
+- **Misclick-Safe Sidebar & Lazy `.idea/chipprobe/` Creation:** Merely opening or clicking the ChipProbe sidebar icon no longer activates the plugin or runs an automatic USB probe scan on non-embedded projects; activation waits until the user triggers a concrete toolbar or context-menu action, adds a ChipProbe configuration, or saves ChipProbe environment settings. Even on embedded projects, `.idea/chipprobe/` is created only when effective environment variables are non-empty, an existing script needs clearing, or the user explicitly opens the terminal environment guide.
+- **Cross-Platform Flash Manifest Paths & Table Header:** Normalized Windows-style backslash relative paths in `chipprobe-flash.toml` manifests on POSIX platforms and populated the manifest enabled-column header (`On` / `启用`) across both English and Simplified Chinese bundles.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

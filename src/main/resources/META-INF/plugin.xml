@@ -17,6 +17,13 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.5.1</h3>
+        <ul>
+            <li><b>Zero-footprint dormancy on non-embedded projects:</b> Stay completely idle on plain host Rust and non-MCU cross-compile projects — no <code>cargo metadata</code> spawns, no terminal hooks, no <code>.env</code> injection into official Cargo runs, and no <code>.idea/chipprobe/</code> creation — until an embedded Rust target is detected or you explicitly invoke a ChipProbe action.</li>
+            <li><b>Misclick-safe sidebar &amp; lazy <code>.idea/chipprobe/</code> writes:</b> Merely clicking the ChipProbe sidebar icon no longer activates the plugin or scans USB probes on non-embedded projects, and <code>.idea/chipprobe/</code> is only created when active environment variables exist, a prior script needs clearing, or the environment guide is opened.</li>
+            <li><b>Cross-platform Flash manifest fixes:</b> Normalize Windows-style backslash relative paths inside <code>chipprobe-flash.toml</code> on Linux/macOS and populate the manifest checkbox column header in English and Simplified Chinese.</li>
+        </ul>
+
         <h3>0.5.0</h3>
         <ul>
             <li><b>Custom Target Hub for non-built-in MCUs:</b> Manage project and global custom <code>probe-rs</code> target YAML collections, import ARM CMSIS-Pack (<code>.pack</code>) archives via <code>target-gen pack</code>, synthesize complete target YAMLs from standalone <code>.FLM</code> flash algorithms via <code>target-gen elf</code>, and pin custom variants at the top of the chip search dropdown.</li>
