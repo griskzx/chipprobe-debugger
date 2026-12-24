@@ -119,16 +119,18 @@ object ProbeRsFlashManifest {
      */
     fun resolveImagePath(rawPath: String, manifestDir: File?, workDir: File? = null): File {
         val trimmed = rawPath.trim()
-        val direct = File(trimmed)
+        // Normalize Windows-style backslashes in manifest paths so cross-platform TOML manifests resolve on POSIX.
+        val platformPath = if (File.separatorChar == '/') trimmed.replace('\\', '/') else trimmed
+        val direct = File(platformPath)
         if (direct.isAbsolute) return direct.normalize()
         if (manifestDir != null) {
-            val fromManifest = manifestDir.resolve(trimmed).normalize()
+            val fromManifest = manifestDir.resolve(platformPath).normalize()
             if (fromManifest.isFile || workDir == null) return fromManifest
-            val fromWork = workDir.resolve(trimmed).normalize()
+            val fromWork = workDir.resolve(platformPath).normalize()
             if (fromWork.isFile) return fromWork
             return fromManifest
         }
-        return if (workDir != null) workDir.resolve(trimmed).normalize() else direct.normalize()
+        return if (workDir != null) workDir.resolve(platformPath).normalize() else direct.normalize()
     }
 
     /**
