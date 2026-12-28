@@ -2,6 +2,18 @@
 
 # ChipProbe Debugger Changelog
 
+## [0.5.2] - 2026-12-28
+
+### Changed
+
+- **Just My Code Default Stepping (Step Over & Step Into):** Both **Step Over (F8)** and **Step Into (F7)** now skip Rust stdlib (`core`/`std`) and third-party dependency crates by default so stepping stays focused on your project code and shows call results directly. Replaced the Settings checkbox with an opt-in **Allow stepping into third-party crates and Rust stdlib** option (unchecked by default, backward-compatible with existing `chipprobe-stepping.xml` persistence), while preserving **Force Step Into (`Alt+Shift+F7`)**, explicit library breakpoints, HardFault/Panic inspection, and paused **Frames** navigation into library source.
+
+### Fixed
+
+- **Prevent F7 Overshoot Across Subsequent User Calls on `probe-rs 0.32`:** After escaping a skipped library/stdlib callee back to the user's call-site line, inspect disassembled instructions remaining on the same source line before continuing — re-issuing `stepIn` only when a nested call remains on that line (e.g., `user_fn(dep().inner())`), and issuing `next` otherwise to avoid `probe-rs 0.32`'s inclusive `pc..=target_pc` single-step overshoot across the next line's user call.
+- **Cargo 1.101 `trim-paths` External Path Classification:** Extended `RustStackPolicy` to recognize Cargo `trim-paths = "object"` remapped external prefixes (`/cargo/registry/src/`, `/cargo/git/checkouts/`, `/cargo/build-dir/`, `index.crates.io-<hash>/`).
+- **English Run Configuration Ampersand Labels & Layout Test Isolation:** Wrapped `FormBuilder` labels in `ProbeRsSettingsEditor` with `JBLabel` so `Session & wire` and `Reset & exceptions` render literal `&` instead of Swing mnemonic underscores, and migrated `ProbeRsSettingsLayoutTest` to `BasePlatformTestCase` to remove test-order dependency.
+
 ## [0.5.1] - 2026-12-24
 
 ### Fixed
