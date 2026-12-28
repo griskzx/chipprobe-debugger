@@ -122,6 +122,12 @@ class ChipProbeSettingsLayoutTest : BasePlatformTestCase() {
                     val haltCheck = checks.single { it.text == haltLabel }
                     assertFalse("Reset-halt checkbox must have explanatory tooltip ($lang)", haltCheck.toolTipText.isNullOrBlank())
 
+                    if (lang == ChipProbeLanguage.ENGLISH) {
+                        val labels = descendants(panel).filterIsInstance<JLabel>().mapNotNull { it.text }.toSet()
+                        assertTrue("Session & wire label must keep literal '&'", "Session & wire" in labels)
+                        assertTrue("Reset & exceptions label must keep literal '&'", "Reset & exceptions" in labels)
+                    }
+
                     val faultCheck = checks.single { it.text == message("cmd.reset.hardfault") }
                     val rttCheck = checks.single { it.text == message("cmd.rtt.enable") }
                     val flashCheck = checks.single { it.text == message("cmd.flash.enable") }

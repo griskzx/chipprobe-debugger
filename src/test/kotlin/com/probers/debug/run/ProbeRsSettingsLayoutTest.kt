@@ -1,28 +1,25 @@
 package com.probers.debug.run
 
 import com.intellij.openapi.ui.ComboBox
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.fields.ExpandableTextField
-import com.probers.debug.model.DebugSessionMode
-import com.probers.debug.model.FlashEraseMode
-import com.probers.debug.model.RttDataFormat
 import com.probers.debug.model.WireProtocol
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
-import org.junit.Test
 import java.awt.Container
 import java.util.Locale
 import java.util.ResourceBundle
 import javax.swing.JButton
 import javax.swing.JSpinner
 import javax.swing.SpinnerNumberModel
-import javax.swing.SwingUtilities
 
-class ProbeRsSettingsLayoutTest {
-    @Test
-    fun longCommandFitsNextToTheProfileOnOneRow() {
+/**
+ * Verifies run-configuration row alignment and sizing. Extends [BasePlatformTestCase] because
+ * `ExpandableTextField` requires an initialized IntelliJ Application even when run in isolation.
+ */
+class ProbeRsSettingsLayoutTest : BasePlatformTestCase() {
+    fun testLongCommandFitsNextToTheProfileOnOneRow() {
         val command = ExpandableTextField().apply { columns = 20 }
         val profile = JBLabel("dev")
         val fields = cargoBuildFields(command, profile)
@@ -39,8 +36,7 @@ class ProbeRsSettingsLayoutTest {
         }
     }
 
-    @Test
-    fun probeRowKeepsActionButtonsVisibleOnNarrowDialogs() {
+    fun testProbeRowKeepsActionButtonsVisibleOnNarrowDialogs() {
         val combo = ComboBox(arrayOf("Follow project default  STLink V2-1  [0483:374b:066DFF485756785187072928]")).apply {
             prototypeDisplayValue = "0483:374b:066DFF4857567851"
         }
@@ -61,8 +57,7 @@ class ProbeRsSettingsLayoutTest {
         }
     }
 
-    @Test
-    fun editorRowsAlignFlushLeftAndFitWithoutOverflowInEnglishAndChinese() = SwingUtilities.invokeAndWait {
+    fun testEditorRowsAlignFlushLeftAndFitWithoutOverflowInEnglishAndChinese() {
         for (locale in listOf(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE)) {
             val bundle = ResourceBundle.getBundle("messages.ChipProbeBundle", locale)
             fun msg(key: String) = bundle.getString(key)
@@ -143,8 +138,7 @@ class ProbeRsSettingsLayoutTest {
         }
     }
 
-    @Test
-    fun compactToolchainSummaryStripsCommitSuffixAndPreservesPath() {
+    fun testCompactToolchainSummaryStripsCommitSuffixAndPreservesPath() {
         assertEquals(
             "probe-rs 0.32.0 — /home/syz/.cargo/bin/probe-rs",
             formatCompactToolchainSummary(
