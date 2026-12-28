@@ -10,7 +10,7 @@ ChipProbe integrates directly with JetBrains `XDebugger` (compatible with 2026.3
 - **Smart Stepping**:
   - DWARF v2–v5 + ARM/Thumb-2 fast inline **Step Over (F8)** jumps cleanly across heavily LTO-inlined HAL/library calls in a single step.
   - Virtual inline **Step Into (F7)** and statement-level **Force Step Into (`Alt+Shift+F7`)** separate source stepping from **Step Instruction** in Disassembly.
-  - Configurable library/unmapped frame filter under **Settings | Tools | ChipProbe Debugger**, plus RustRover's native **Hide Frames from Libraries** toggle.
+  - Just My Code by default: both **Step Over (F8)** and **Step Into (F7)** skip third-party crates and Rust stdlib unless **Allow stepping into third-party crates and Rust stdlib** is enabled under **Settings | Tools | ChipProbe Debugger**, while paused **Frames** inspection and RustRover's native **Hide Frames from Libraries** toggle remain available.
 - **Exception Catching**: Independently toggle Cortex-M **HardFault** and **Reset** vector catching in Run/Debug configurations.
 - **Embedded Debug Tabs**:
   - **`RTT / defmt`**: Multi-channel log viewer, severity filtering, keyword search, clickable `file:line` navigation, and downlink input.

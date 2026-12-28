@@ -1,5 +1,6 @@
 package com.probers.debug.xdebug
 
+import com.probers.debug.dap.DapDisassembledInstruction
 import com.probers.debug.dap.DapSource
 import com.probers.debug.dap.DapStackFrame
 import com.probers.debug.dap.DapStoppedEvent
@@ -27,10 +28,15 @@ class SourceSteppingTest {
             assertEquals(kind, controller.consumeLastCompletedStep())
         }
         assertEquals(listOf(SourceStep.FORCE_INTO, SourceStep.INSTRUCTION), sent)
-        for (kind in listOf(SourceStep.INTO, SourceStep.FORCE_INTO, SourceStep.INSTRUCTION)) {
+        for (kind in listOf(SourceStep.FORCE_INTO, SourceStep.INSTRUCTION)) {
             assertFalse(SourceStepping.preferUserAtStop(true, kind, step, stdlib, false))
         }
+        // Under Just My Code, Step Into from user code prefers the user frame over inlined external code,
+        // whereas Step Into started inside an external library preserves the raw library frame.
+        assertTrue(SourceStepping.preferUserAtStop(true, SourceStep.INTO, step, stdlib, false, completedOriginIsUser = true))
+        assertFalse(SourceStepping.preferUserAtStop(true, SourceStep.INTO, step, stdlib, false, completedOriginIsUser = false))
         assertFalse(SourceStepping.preferUserAtStop(false, SourceStep.OVER, step, stdlib, false))
+        assertFalse(SourceStepping.preferUserAtStop(false, SourceStep.INTO, step, stdlib, false))
         assertFalse(SourceStepping.preferUserAtStop(true, null, step.copy(reason = "exception"), stdlib, false))
         assertFalse(SourceStepping.preferUserAtStop(true, null, step.copy(text = "HardFault"), stdlib, false))
         val breakpoint = step.copy(reason = "breakpoint")
@@ -383,5 +389,172 @@ class SourceSteppingTest {
         val yieldedFrames = listOf(queueHelper, syncPoll, execRun)
         assertFalse(controller.stopped(step, yieldedFrames, yieldedFrames.map(resolver::source), userBreakpoint = false))
         assertEquals(listOf(SourceStep.OVER), sent)
+    }
+
+    @Test
+    fun stepIntoSkipsThirdPartyAndStdlibCallsUnderJustMyCodeAndEntersUserFunctions() {
+        val sent = mutableListOf<SourceStep>()
+        val escapes = mutableListOf<List<DapStackFrame>>()
+        val controller = SourceStepping(
+            send = { kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            onFailure = { _, error -> throw AssertionError(error) },
+            onEscapePhysicalCallee = { _, frames -> escapes.add(frames) }
+        )
+        val workspace = temporary.newFolder("jmc_ws")
+        val appFile = workspace.resolve("src/main.rs").apply { parentFile.mkdirs(); writeText("// app\n") }
+        val userHelperFile = workspace.resolve("src/modem.rs").apply { parentFile.mkdirs(); writeText("// modem\n") }
+        val depDir = temporary.newFolder(".cargo", "registry", "src", "idx", "embassy-stm32-0.6.0", "src")
+        val depFile = depDir.resolve("usart.rs").apply { writeText("// dep\n") }
+        val depInlineFile = depDir.resolve("primask.rs").apply { writeText("// inline dep\n") }
+        val resolver = RustSourceResolver(workspace.path)
+
+        val main25 = DapStackFrame(1, "main", DapSource(path = appFile.path), 25, instructionPointerReference = "0x08001000")
+        val main25AfterHal = main25.copy(id = 2, instructionPointerReference = "0x08001008")
+        val main26 = main25.copy(id = 3, line = 26, instructionPointerReference = "0x08001020")
+        val main27 = main25.copy(id = 4, line = 27, instructionPointerReference = "0x08001030")
+        val halRead = DapStackFrame(10, "embassy_stm32::usart::read", DapSource(path = depFile.path), 88, instructionPointerReference = "0x08002000")
+        val depInline = DapStackFrame(11, "primask::read #[inline]", DapSource(path = depInlineFile.path), 14, instructionPointerReference = "0x08001022")
+        val userProcess = DapStackFrame(12, "modem::process", DapSource(path = userHelperFile.path), 12, instructionPointerReference = "0x08001200")
+        val origin25 = StepOrigin(main25, isUser = true, physicalFrameName = "main", physicalDepth = 1)
+
+        // 1. F7 on `modem::process(embassy_stm32::usart::read())`: escapes third-party callee,
+        //    re-issues Step Into on the same user line, and stops inside `modem::process`.
+        controller.start(SourceStep.INTO, 1, filtering = true, origin = origin25, initialFrames = listOf(main25))
+        val inHal = listOf(halRead, main25)
+        assertTrue(controller.stopped(step, inHal, inHal.map(resolver::source), userBreakpoint = false))
+        assertEquals(1, escapes.size)
+        val backAt25 = listOf(main25AfterHal)
+        assertTrue(controller.stopped(step.copy(reason = "breakpoint"), backAt25, backAt25.map(resolver::source), userBreakpoint = false, fromCalleeEscape = true))
+        assertEquals(listOf(SourceStep.INTO, SourceStep.INTO), sent)
+        val inUserProcess = listOf(userProcess, main25AfterHal)
+        assertFalse(controller.stopped(step, inUserProcess, inUserProcess.map(resolver::source), userBreakpoint = false))
+
+        // 2. F7 on an inlined third-party call skips it and lands on the next user line.
+        sent.clear()
+        val origin26 = StepOrigin(main26, isUser = true, physicalFrameName = "main", physicalDepth = 1)
+        controller.start(SourceStep.INTO, 1, filtering = true, origin = origin26, initialFrames = listOf(main26))
+        val inDepInline = listOf(depInline, main26)
+        assertTrue(controller.stopped(step, inDepInline, inDepInline.map(resolver::source), userBreakpoint = false))
+        assertEquals(listOf(SourceStep.INTO, SourceStep.OVER), sent)
+        val at27 = listOf(main27)
+        assertFalse(controller.stopped(step, at27, at27.map(resolver::source), userBreakpoint = false))
+
+        // 3. When user checks "Allow stepping into third-party crates and Rust stdlib" (filtering = false),
+        //    F7 stops directly inside the third-party crate without escaping.
+        sent.clear()
+        escapes.clear()
+        controller.start(SourceStep.INTO, 1, filtering = false, origin = origin25, initialFrames = listOf(main25))
+        assertFalse(controller.stopped(step, inHal, inHal.map(resolver::source), userBreakpoint = false))
+        assertTrue(escapes.isEmpty())
+
+        // 4. Virtual inline Step Into skips third-party inline frames under Just My Code,
+        //    while Force Step Into (skipLibraries = false) enters them directly.
+        val depInlineOverUser = listOf(depInline, main26)
+        val depInlineSources = depInlineOverUser.map(resolver::source)
+        assertNull(SourceStepping.virtualInlineStepIntoIndex(depInlineOverUser, depInlineSources, selectedFrameId = main26.id, skipLibraries = true))
+        assertEquals(0, SourceStepping.virtualInlineStepIntoIndex(depInlineOverUser, depInlineSources, selectedFrameId = main26.id, skipLibraries = false))
+
+        // 5. Starting F7 explicitly inside a third-party crate (e.g., after Force Step Into or a
+        //    library breakpoint) still steps within external crates while skipping Rust stdlib.
+        sent.clear()
+        val depOrigin = StepOrigin(halRead, isUser = false, physicalFrameName = halRead.name, physicalDepth = 2)
+        controller.start(SourceStep.INTO, 1, filtering = true, origin = depOrigin, initialFrames = inHal)
+        val nextHalLine = listOf(halRead.copy(id = 13, line = 89, instructionPointerReference = "0x08002004"), main25)
+        assertFalse(controller.stopped(step, nextHalLine, nextHalLine.map(resolver::source), userBreakpoint = false))
+    }
+
+    @Test
+    fun postEscapeStepIntoUsesOverWhenNoCallRemainsOnLineToAvoidProbeRsOvershoot() {
+        val mainSrc = DapSource(name = "main.rs", path = "/tmp/askja/src/main.rs")
+
+        // Real STM32G071 capture — line 24 (`count = core::cmp::min(upper, 250);`):
+        // only two `str` instructions remain before line 25 (`count = user_fn(count);`).
+        val line24Tail = listOf(
+            DapDisassembledInstruction("0x08000208", "03 91", "str  r1, [sp, #0xc]", location = mainSrc, line = 24),
+            DapDisassembledInstruction("0x0800020A", "02 90", "str  r0, [sp, #8]"),
+            DapDisassembledInstruction("0x0800020C", "03 99", "ldr  r1, [sp, #0xc]", location = mainSrc, line = 25),
+            DapDisassembledInstruction("0x0800020E", "02 98", "ldr  r0, [sp, #8]"),
+            DapDisassembledInstruction("0x08000210", "00 F0 04 F8", "bl  #0x800021c", location = mainSrc, line = 25)
+        )
+        assertFalse(SourceStepping.hasRemainingCallOnSameLine(line24Tail, 0x08000208L, mainSrc.path, 24))
+
+        // Real STM32G071 capture — line 18 (`let skipped = over.as_ticks();`):
+        // only `str` instructions remain before line 19 (`let adjusted = user_fn(skipped);`).
+        val line18Tail = listOf(
+            DapDisassembledInstruction("0x0800011A", "09 91", "str  r1, [sp, #0x24]"),
+            DapDisassembledInstruction("0x0800011C", "08 90", "str  r0, [sp, #0x20]"),
+            DapDisassembledInstruction("0x0800011E", "00 F0 17 F8", "bl  #0x8000150", location = mainSrc, line = 19)
+        )
+        assertFalse(SourceStepping.hasRemainingCallOnSameLine(line18Tail, 0x0800011AL, mainSrc.path, 18))
+
+        // Real STM32G071 capture — line 22 (`count = user_fn(Duration::from_ticks(enabled).as_ticks());`):
+        // nested calls remain on the SAME line 22 after escaping `from_ticks` and `as_ticks`.
+        val line22Nested = listOf(
+            DapDisassembledInstruction("0x0800013C", "07 91", "str  r1, [sp, #0x1c]"),
+            DapDisassembledInstruction("0x0800013E", "06 90", "str  r0, [sp, #0x18]"),
+            DapDisassembledInstruction("0x08000140", "06 A8", "add  r0, sp, #0x18"),
+            DapDisassembledInstruction("0x08000142", "00 F0 8A F9", "bl  #0x800045a", location = mainSrc, line = 22),
+            DapDisassembledInstruction("0x08000146", "00 F0 03 F8", "bl  #0x8000150", location = mainSrc, line = 22),
+            DapDisassembledInstruction("0x0800014E", "DB E7", "b  #0x8000108", location = mainSrc, line = 16)
+        )
+        assertTrue(SourceStepping.hasRemainingCallOnSameLine(line22Nested, 0x0800013CL, mainSrc.path, 22))
+        assertTrue(SourceStepping.hasRemainingCallOnSameLine(line22Nested, 0x08000146L, mainSrc.path, 22))
+
+        // Conditional ARM branches (`ble`/`blt`) and RISC-V `jal zero` must not be misread as calls;
+        // RISC-V `jal ra` / `call` must be recognized as calls.
+        assertFalse(
+            SourceStepping.hasRemainingCallOnSameLine(
+                listOf(
+                    DapDisassembledInstruction("0x08000300", null, "ble  #0x8000320", location = mainSrc, line = 30),
+                    DapDisassembledInstruction("0x08000302", null, "blt  #0x8000324"),
+                    DapDisassembledInstruction("0x08000304", null, "jal  zero, 0x8000328"),
+                    DapDisassembledInstruction("0x08000308", null, "bx   lr")
+                ),
+                0x08000300L, mainSrc.path, 30
+            )
+        )
+        assertTrue(
+            SourceStepping.hasRemainingCallOnSameLine(
+                listOf(
+                    DapDisassembledInstruction("0x42000100", null, "mv   a0, s0", location = mainSrc, line = 30),
+                    DapDisassembledInstruction("0x42000104", null, "jal  ra, 0x42000200")
+                ),
+                0x42000100L, mainSrc.path, 30
+            )
+        )
+
+        // End-to-end controller test: escaping `core::cmp::min` on line 24 dispatches OVER (not INTO)
+        // when the post-escape resolver reports no remaining call on line 24.
+        val workspace = temporary.newFolder("core_step_ws")
+        val appFile = workspace.resolve("src/main.rs").apply { parentFile.mkdirs(); writeText("// app\n") }
+        val sent = mutableListOf<SourceStep>()
+        val escapes = mutableListOf<List<DapStackFrame>>()
+        val controller = SourceStepping(
+            send = { kind, _ -> sent.add(kind); CompletableFuture.completedFuture(Unit) },
+            onFailure = { _, error -> throw AssertionError(error) },
+            onEscapePhysicalCallee = { _, frames -> escapes.add(frames) },
+            onContinueAfterCalleeEscape = { _, frame, decide ->
+                val pc = StepOutPlan.codeAddress(frame.instructionPointerReference)!!
+                val hasCall = SourceStepping.hasRemainingCallOnSameLine(line24Tail, pc, mainSrc.path, frame.line)
+                decide(if (hasCall) SourceStep.INTO else SourceStep.OVER)
+                true
+            }
+        )
+        val resolver = RustSourceResolver(workspace.path)
+        val line24Start = DapStackFrame(1, "__cortex_m_rt_main", DapSource(path = appFile.path), 24, instructionPointerReference = "0x08000202")
+        val line24Return = line24Start.copy(id = 2, instructionPointerReference = "0x08000208")
+        val line25Start = line24Start.copy(id = 3, line = 25, instructionPointerReference = "0x0800020c")
+        val coreMin = DapStackFrame(10, "core::cmp::min<u64>", DapSource(path = "/rustc/4fe83d837/library/core/src/cmp.rs"), 1653, instructionPointerReference = "0x0800011c")
+        val origin24 = StepOrigin(line24Start, isUser = true, physicalFrameName = "__cortex_m_rt_main", physicalDepth = 1)
+
+        controller.start(SourceStep.INTO, 1, filtering = true, origin = origin24, initialFrames = listOf(line24Start))
+        val inCoreMin = listOf(coreMin, line24Start)
+        assertTrue(controller.stopped(step, inCoreMin, inCoreMin.map(resolver::source), userBreakpoint = false))
+        assertEquals(1, escapes.size)
+        val atReturn24 = listOf(line24Return)
+        assertTrue(controller.stopped(step.copy(reason = "breakpoint"), atReturn24, atReturn24.map(resolver::source), userBreakpoint = false, fromCalleeEscape = true))
+        assertEquals(listOf(SourceStep.INTO, SourceStep.OVER), sent)
+        val atLine25 = listOf(line25Start)
+        assertFalse(controller.stopped(step, atLine25, atLine25.map(resolver::source), userBreakpoint = false))
     }
 }

@@ -7,11 +7,13 @@ import com.probers.debug.i18n.ChipProbeBundle.message
 import com.probers.debug.i18n.ChipProbeLanguage
 import com.probers.debug.i18n.ChipProbeLanguageSettings
 import com.probers.debug.run.ProbeRsSettingsEditor
+import com.probers.debug.xdebug.ChipProbeSteppingSettings
 import java.awt.Component
 import java.awt.Container
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JLabel
+import javax.swing.JTextArea
 import javax.swing.JTextField
 import javax.swing.SwingUtilities
 
@@ -58,6 +60,44 @@ class ChipProbeSettingsLayoutTest : BasePlatformTestCase() {
         } finally {
             settings.disposeUIResources()
             languages.select(initial)
+        }
+    }
+
+    fun testStepIntoLibrariesOptionDefaultsUncheckedAndSyncsWithSteppingSettings() {
+        val languages = ApplicationManager.getApplication().getService(ChipProbeLanguageSettings::class.java)
+        val stepping = ChipProbeSteppingSettings.get()
+        val initialLang = languages.language
+        val initialSkip = stepping.skipLibraryFrames
+        val settings = ChipProbeSettingsConfigurable(project)
+        try {
+            stepping.skipLibraryFrames = true
+            languages.select(ChipProbeLanguage.ENGLISH)
+            val panel = settings.createComponent()
+            val check = descendants(panel).filterIsInstance<JCheckBox>()
+                .single { it.text == message("tier3.step.filter") }
+            val help = descendants(panel).filterIsInstance<JTextArea>()
+                .single { it.text == message("tier3.step.filter.help") }
+            assertFalse("Stepping into libraries must default to unchecked (Just My Code)", check.isSelected)
+            assertFalse(settings.isModified)
+
+            check.isSelected = true
+            assertTrue(settings.isModified)
+            settings.apply()
+            assertFalse(stepping.skipLibraryFrames)
+            assertTrue(stepping.stepIntoLibraries)
+            assertFalse(settings.isModified)
+
+            languages.select(ChipProbeLanguage.SIMPLIFIED_CHINESE)
+            assertEquals(message("tier3.step.filter"), check.text)
+            assertEquals(message("tier3.step.filter.help"), help.text)
+
+            check.isSelected = false
+            settings.reset()
+            assertTrue(check.isSelected)
+        } finally {
+            settings.disposeUIResources()
+            stepping.skipLibraryFrames = initialSkip
+            languages.select(initialLang)
         }
     }
 

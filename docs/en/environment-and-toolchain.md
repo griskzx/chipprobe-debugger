@@ -45,5 +45,5 @@ New terminal tabs receive updated variables automatically. For an already-open P
 
 ## Stepping & Language Settings
 
-- **Skip Rust stdlib, dependency crates (Step Over), and unmapped frames while stepping**: Enabled by default for clean user-code stepping; uncheck to step directly into standard library / dependency internals.
+- **Allow stepping into third-party crates and Rust stdlib**: Unchecked by default (Just My Code) so both **Step Over (`F8`)** and **Step Into (`F7`)** stay inside your project code and show library call results without diving into dependencies or `core`/`std`. Check it whenever you want to step through crate internals, or use **Force Step Into (`Alt+Shift+F7`)** for a one-off step in. Clicking library frames in the **Frames** stack view when paused or on HardFault/Panic remains available regardless of this option.
 - **Plugin Language**: Switch between **Follow IDE**, **English**, and **简体中文**. Applying the change updates the ChipProbe sidebar and menus immediately.

@@ -1,5 +1,6 @@
 package com.probers.debug.xdebug
 
+import com.probers.debug.dap.DapDisassembledInstruction
 import com.probers.debug.dap.DapStackFrame
 import com.probers.debug.dap.DapStoppedEvent
 import com.probers.debug.i18n.ChipProbeBundle.message
@@ -26,7 +27,8 @@ internal class SourceStepping(
     private val onEscapePhysicalCallee: ((Int, List<DapStackFrame>) -> Unit)? = null,
     private val onEscapeInlineCallee: ((Int, List<DapStackFrame>, StepOrigin, () -> Unit) -> Boolean)? = null,
     private val onFilterLimitReached: ((SourceStep, Int) -> Unit)? = null,
-    private val onStalled: ((SourceStep, DapStackFrame?) -> Unit)? = null
+    private val onStalled: ((SourceStep, DapStackFrame?) -> Unit)? = null,
+    private val onContinueAfterCalleeEscape: ((Int, DapStackFrame, (SourceStep) -> Unit) -> Boolean)? = null
 ) {
     private data class Active(
         val step: SourceStep,
@@ -161,7 +163,9 @@ internal class SourceStepping(
         val topSource = sources.firstOrNull()
         val topIsToolchain = RustStackPolicy.isToolchain(top.source?.path)
         val topIsExternal = RustStackPolicy.isExternalLibrary(top.source?.path)
-        val preferUser = plan.step == SourceStep.OVER && plan.origin.isUser
+        // Under Just My Code, both Step Over and Step Into project inlined external frames
+        // onto the enclosing user line so dependency/stdlib code is skipped transparently.
+        val preferUser = (plan.step == SourceStep.OVER || plan.step == SourceStep.INTO) && plan.origin.isUser
         val visibleIdx = RustStackPolicy.preferredFrame(frames, sources, preferUserOverInlineExternal = preferUser)
         val visible = frames.getOrNull(visibleIdx)
         val visibleSource = sources.getOrNull(visibleIdx)
@@ -209,7 +213,32 @@ internal class SourceStepping(
                     }
                 }
             }
-            SourceStep.INTO -> topSource != null && top.line > 0 && !topIsToolchain
+            SourceStep.INTO -> {
+                if (plan.origin.isUser) {
+                    if (RustStackPolicy.isAtExecutorWait(frames)) {
+                        true
+                    } else if (unmappedInSamePhysical || (enteredPhysicalCallee && topSource?.user != true)) {
+                        false
+                    } else {
+                        // Stop inside entered user functions (including inlined helpers and single-line
+                        // recursive callees) while skipping inlined or physical library code.
+                        val enteredUserCallee = enteredPhysicalCallee && topSource?.user == true
+                        visibleSource?.user == true && visible != null && visible.line > 0 &&
+                            (!sameVisibleLine || enteredUserCallee)
+                    }
+                } else {
+                    val originPath = originFrame?.source?.path
+                    if (originPath != null && !RustStackPolicy.isToolchain(originPath)) {
+                        // User explicitly started stepping inside a mapped third-party crate (e.g. via
+                        // Force Step Into, a library breakpoint, or clicking a frame): keep stepping
+                        // within external crates while still skipping Rust stdlib.
+                        topSource != null && top.line > 0 && !topIsToolchain
+                    } else {
+                        (visibleSource?.user == true && visible != null && visible.line > 0) ||
+                            (topSource != null && top.line > 0 && !topIsExternal)
+                    }
+                }
+            }
             else -> true
         }
 
@@ -242,8 +271,11 @@ internal class SourceStepping(
         }
 
         // Escape an accidentally entered non-inline callee (physical frame) via safe return breakpoint
-        // when possible; over an inline expansion, jump past large inlined calls via DWARF CFG exits.
-        if (!RustStackPolicy.isInline(top) && (enteredPhysicalCallee || plan.step == SourceStep.INTO)) {
+        // when possible; never step out of the user's own frame after returning to the origin line.
+        val escapeNonInlineCallee = !RustStackPolicy.isInline(top) &&
+            (enteredPhysicalCallee || (plan.step == SourceStep.INTO && topSource?.user != true &&
+                (plan.origin.physicalFrameName == null || top.name != plan.origin.physicalFrameName)))
+        if (escapeNonInlineCallee) {
             if (onEscapePhysicalCallee != null && StepOutPlan.forPhysicalCallee(plan.thread, frames) != null) {
                 plan.sent++
                 plan.awaitingCalleeEscape = true
@@ -258,6 +290,28 @@ internal class SourceStepping(
             RustStackPolicy.isInline(top) && topSource?.user != true &&
             sameVisibleLine && tryInlineEscape(plan, frames)
         ) {
+            return true
+        }
+        // After escaping a skipped library callee back to the same user statement, only re-issue
+        // Step Into when another call remains on that same source line (e.g. `user_fn(dep())`).
+        // probe-rs 0.32's IntoStatement uses an inclusive `pc..=target_pc` single-step loop that
+        // overshoots the next statement's first instruction when no call remains on the current line;
+        // issuing OverStatement (`next`) instead lands cleanly on the next user line.
+        if (plan.step == SourceStep.INTO && expectedEscapeReturn &&
+            topSource?.user == true && sameVisibleLine
+        ) {
+            val resolver = onContinueAfterCalleeEscape
+            if (resolver != null) {
+                val handled = resolver(plan.thread, top) { chosenStep ->
+                    synchronized(this) {
+                        if (active === plan) {
+                            issue(plan, chosenStep)
+                        }
+                    }
+                }
+                if (handled) return true
+            }
+            issue(plan, SourceStep.INTO)
             return true
         }
         issue(plan, SourceStep.OVER)
@@ -309,10 +363,26 @@ internal class SourceStepping(
             event.reason.equals("exception", true) ||
                 listOfNotNull(event.description, event.text, top?.name).any(fault::containsMatchIn)
 
-        fun preferUserAtStop(skipLibraries: Boolean, completed: SourceStep?, event: DapStoppedEvent,
-                             top: DapStackFrame?, externalBreakpoint: Boolean): Boolean =
-            skipLibraries && completed != SourceStep.INTO && completed != SourceStep.FORCE_INTO &&
-                completed != SourceStep.INSTRUCTION && !isFault(event, top) && !externalBreakpoint
+        /**
+         * Decides whether an inlined external/stdlib top frame should be projected onto its enclosing
+         * user frame when publishing a stop. Under Just My Code (`skipLibraries = true`), both Step
+         * Over and user-origin Step Into stay on user code; Force Step Into, instruction stepping,
+         * faults, explicit library breakpoints, and steps initiated inside a library keep raw frames.
+         */
+        fun preferUserAtStop(
+            skipLibraries: Boolean,
+            completed: SourceStep?,
+            event: DapStoppedEvent,
+            top: DapStackFrame?,
+            externalBreakpoint: Boolean,
+            completedOriginIsUser: Boolean = true
+        ): Boolean =
+            skipLibraries &&
+                completed != SourceStep.FORCE_INTO &&
+                completed != SourceStep.INSTRUCTION &&
+                !(completed == SourceStep.INTO && !completedOriginIsUser) &&
+                !isFault(event, top) &&
+                !externalBreakpoint
 
         /**
          * When F7 (Step Into) enters a new physical function whose first post-prologue instruction
@@ -323,7 +393,8 @@ internal class SourceStepping(
         fun physicalEntryFrameIndex(
             completed: CompletedStep?,
             frames: List<DapStackFrame>,
-            sources: List<RustSourceResolver.Source?>
+            sources: List<RustSourceResolver.Source?>,
+            skipLibraries: Boolean = true
         ): Int? {
             if (completed == null || completed.step != SourceStep.INTO) return null
             val top = frames.firstOrNull() ?: return null
@@ -337,13 +408,20 @@ internal class SourceStepping(
             val entered = frames[physicalIdx]
             if (origin.physicalFrameName != null && entered.name == origin.physicalFrameName) return null
             val enteredSource = sources.getOrNull(physicalIdx) ?: return null
-            return if (entered.line > 0 && !RustStackPolicy.isToolchain(enteredSource.file.path)) physicalIdx else null
+            if (entered.line <= 0) return null
+            return if (skipLibraries && origin.isUser) {
+                if (enteredSource.user) physicalIdx else null
+            } else {
+                if (!RustStackPolicy.isToolchain(enteredSource.file.path)) physicalIdx else null
+            }
         }
 
         /**
          * When paused at a virtually promoted caller frame above one or more inlined callees at
          * the exact same PC, pressing F7 / Force Step Into steps one inline frame deeper without
-         * advancing the MCU past the inlined callee's entry statement.
+         * advancing the MCU past the inlined callee's entry statement. When [skipLibraries] is
+         * enabled from a user frame, non-user inline frames (third-party crates and stdlib) are
+         * skipped so F7 stays in user code.
          */
         fun virtualInlineStepIntoIndex(
             frames: List<DapStackFrame>,
@@ -356,17 +434,73 @@ internal class SourceStepping(
             for (i in 0 until selectedIdx) {
                 if (!RustStackPolicy.isInline(frames[i])) return null
             }
+            val selectedIsUser = sources.getOrNull(selectedIdx)?.user == true
             for (candidate in (selectedIdx - 1) downTo 0) {
                 val frame = frames[candidate]
                 val src = sources.getOrNull(candidate) ?: continue
                 if (frame.line <= 0) continue
-                if (skipLibraries && RustStackPolicy.isToolchain(src.file.path)) continue
+                if (skipLibraries) {
+                    if (selectedIsUser && !src.user) continue
+                    if (!selectedIsUser && RustStackPolicy.isToolchain(src.file.path)) continue
+                }
                 return candidate
             }
             return null
         }
 
         private val stopPc = Regex("0x[0-9a-f]+", RegexOption.IGNORE_CASE)
+        // Matches ARM/Thumb calls (`bl`, `blx`, `bl.w`, `blx.w`) and RISC-V calls (`call`, `c.jal`,
+        // `c.jalr`, `jal/jalr` targeting link register `ra`/`x1`), excluding conditional branches
+        // (`ble`/`blt`/`bls`) and plain jumps (`jal zero, ...`).
+        private val callInstruction = Regex(
+            """^\s*(?:blx?(?:\.[wn])?\s+|call\s+|c\.jalr?\s+|jalr?\s+(?:ra|x1)\b|jalr?\s+[^\s,]+\s*$)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val unconditionalExitInstruction = Regex(
+            """^\s*(?:b(?:\.[wn])?\s+|bx\s+lr\b|ret\b|pop(?:\.w)?\s+\{[^}]*\bpc\b|j\s+|jr\s+)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Inspects disassembled instructions starting at [currentPc] to decide whether another
+         * subroutine call still remains on `[originPath]:[originLine]` before control advances to
+         * a different source line or leaves the linear block.
+         */
+        internal fun hasRemainingCallOnSameLine(
+            instructions: List<DapDisassembledInstruction>,
+            currentPc: Long,
+            originPath: String?,
+            originLine: Int
+        ): Boolean {
+            if (instructions.isEmpty() || originLine < 1) return false
+            val normalizedOrigin = normalizePathForCompare(originPath)
+            var started = false
+            for (inst in instructions) {
+                val addr = StepOutPlan.codeAddress(inst.address)
+                if (!started) {
+                    if (addr != null && addr < currentPc) continue
+                    started = true
+                }
+                val instLine = inst.line
+                val instPath = normalizePathForCompare(inst.location?.path)
+                val differentFile = instPath != null && normalizedOrigin != null && instPath != normalizedOrigin
+                val differentLine = instLine != null && instLine > 0 && instLine != originLine
+                if (differentFile || differentLine) {
+                    return false
+                }
+                val text = inst.instruction.trim()
+                if (callInstruction.containsMatchIn(text)) {
+                    return true
+                }
+                if (unconditionalExitInstruction.containsMatchIn(text)) {
+                    return false
+                }
+            }
+            return false
+        }
+
+        private fun normalizePathForCompare(path: String?): String? =
+            path?.takeIf(String::isNotBlank)?.replace('\\', '/')?.lowercase()
     }
 }
 

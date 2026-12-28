@@ -10,7 +10,7 @@ ChipProbe 深度集成 JetBrains 原生 `XDebugger`（兼容 2026.3+ Split Debug
 - **智能单步体验**：
   - 内置轻量 DWARF v2–v5 与 ARM/Thumb-2 控制流出口分析，**步过（F8）** 可单步越过高度内联的 HAL/依赖库函数。
   - 支持虚拟内联 **步入（F7）**、语句级 **强制步入（`Alt+Shift+F7`）** 以及反汇编视图中的 **汇编指令单步（Step Instruction）**。
-  - 支持在 **Settings | Tools | ChipProbe Debugger** 中开关标准库/外部依赖过滤，并兼容 RustRover 原生 **隐藏库调用帧** 按钮。
+  - 默认启用仅项目代码步进（Just My Code）：**步过（F8）**与**步入（F7）**均自动跳过第三方库与 Rust 标准库；如需进入库源码可在 **Settings | Tools | ChipProbe Debugger** 勾选 **允许步入第三方库与 Rust 标准库**（暂停后仍可在调用栈点击查看库帧，并兼容 RustRover 原生 **隐藏库调用帧** 按钮）。
 - **异常捕获**：可在运行配置中独立勾选捕获 Cortex-M `HardFault` 与 `Reset`，在异常入口自动暂停。
 - **三大嵌入式专属视图**：
   - **`RTT / defmt`**：多通道日志、级别过滤、关键词搜索、源码 `file:line` 点击跳转与下行指令输入。

@@ -6,7 +6,9 @@ import java.io.File
 
 internal object RustStackPolicy {
     private val toolchainPath = Regex("""^(?:[A-Z]:)?/rustc/[^/]+/|(?:^|/)(?:rustc/[^/]+/library/|rustlib/src/rust/library/|intellij-rust/stdlib(?:-local-copy)?/[^/]+/)""", RegexOption.IGNORE_CASE)
-    private val dependencyOrGeneratedPath = Regex("""(?:^|/)(?:\.cargo/(?:registry/src|git/checkouts)/|target/(?:[^/]+/)*build/(?:[^/]+/){1,2}out/)""", RegexOption.IGNORE_CASE)
+    // Match both standard Cargo cache/build paths and Cargo trim-paths remapped prefixes
+    // (/cargo/registry/src, /cargo/git/checkouts, /cargo/build-dir, index.crates.io-<hash>).
+    private val dependencyOrGeneratedPath = Regex("""(?:^|/)(?:\.?cargo/(?:registry/src|git/checkouts|build-dir)/|index\.crates\.io-[0-9a-f]+/|target/(?:[^/]+/)*build/(?:[^/]+/){1,2}out/)""", RegexOption.IGNORE_CASE)
     private val numericMacros = Regex("""/core/src/num/[^/]+_macros\.rs$""", RegexOption.IGNORE_CASE)
     private val macroDefinition = Regex("""\bmacro_rules\s*!|\bmacro\s+\w+""")
     private val summaryTokens = Regex(""""(?:\\.|[^"\\])*"|(?:\\r\\n|\\n|\\t|\s)+""")

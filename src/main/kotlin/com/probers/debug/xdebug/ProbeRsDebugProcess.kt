@@ -132,7 +132,7 @@ class ProbeRsDebugProcess(
     }, onEscapeInlineCallee = { tid, frames, _, onFallback ->
         tryStartInlineEscape(tid, frames, onFallback)
     }, onFilterLimitReached = { step, count ->
-        if (step == SourceStep.OVER && !stoppedFlag.get()) {
+        if ((step == SourceStep.OVER || step == SourceStep.INTO) && !stoppedFlag.get()) {
             val hint = message("tier3.step.limit", count)
             session.consoleView?.print(hint + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
                 ?: printConsole(hint + "\n", ProcessOutputTypes.SYSTEM)
@@ -152,6 +152,25 @@ class ProbeRsDebugProcess(
             session.consoleView?.print(hint + "\n", ConsoleViewContentType.SYSTEM_OUTPUT)
                 ?: printConsole(hint + "\n", ProcessOutputTypes.SYSTEM)
         }
+    }, onContinueAfterCalleeEscape = { _, frame, decide ->
+        val pcRef = frame.instructionPointerReference?.takeIf { it.isNotBlank() }
+        val pc = StepOutPlan.codeAddress(pcRef)
+        if (!dapClient.capabilities.supportsDisassembleRequest || pcRef == null || pc == null) {
+            decide(SourceStep.OVER)
+        } else {
+            dapClient.disassemble(pcRef, instructionCount = 24, instructionOffset = 0)
+                .whenComplete { instructions, err ->
+                    val hasCall = err == null && instructions != null &&
+                        SourceStepping.hasRemainingCallOnSameLine(
+                            instructions = instructions,
+                            currentPc = pc,
+                            originPath = frame.source?.path,
+                            originLine = frame.line
+                        )
+                    decide(if (hasCall) SourceStep.INTO else SourceStep.OVER)
+                }
+        }
+        true
     })
     @Volatile
     private var reportedExitCode: Int = 0
@@ -628,9 +647,17 @@ class ProbeRsDebugProcess(
                         frame.line in verifiedLines[path].orEmpty() || (pc != null && pc in verifiedAddresses[path].orEmpty())
                     }
                 }
-            val forcedPromotedIndex = SourceStepping.physicalEntryFrameIndex(completed, trace.stackFrames, sources)
+            val skipLibraries = ChipProbeSteppingSettings.get().skipLibraryFrames
+            val forcedPromotedIndex = SourceStepping.physicalEntryFrameIndex(
+                completed, trace.stackFrames, sources, skipLibraries = skipLibraries
+            )
             val preferUserOverInlineExternal = SourceStepping.preferUserAtStop(
-                ChipProbeSteppingSettings.get().skipLibraryFrames, completedStep, event, actualTop, externalBreakpoint
+                skipLibraries = skipLibraries,
+                completed = completedStep,
+                event = event,
+                top = actualTop,
+                externalBreakpoint = externalBreakpoint,
+                completedOriginIsUser = completed?.origin?.isUser ?: true
             )
             val ctx = ProbeRsSuspendContext(
                 dapClient = dapClient,

@@ -140,6 +140,11 @@ class RustStackPolicyTest {
         assertTrue(RustStackPolicy.isDependencyOrGenerated("""C:\Users\dev\.cargo\git\checkouts\embassy-123\src\lib.rs"""))
         assertTrue(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/firmware/target/thumbv6m-none-eabi/release/build/embassy-stm32/abc/out/_generated.rs"))
         assertTrue(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/firmware/target/thumbv6m-none-eabi/debug/build/embassy-stm32-abc123/out/_generated.rs"))
+        // Cargo 1.101 trim-paths = "object" remapped prefixes
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("/cargo/registry/src/index.crates.io-1949/embassy-stm32-0.6.0/src/usart/mod.rs"))
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("/cargo/git/checkouts/embassy-123/src/lib.rs"))
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("/cargo/build-dir/thumbv6m-none-eabi/release/build/embassy-stm32/out/_generated.rs"))
+        assertTrue(RustStackPolicy.isDependencyOrGenerated("index.crates.io-6f17d22bba15001f/cortex-m-0.7.10/src/register/primask.rs"))
         assertFalse(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/firmware/src/bin/app.rs"))
         assertFalse(RustStackPolicy.isDependencyOrGenerated("/home/user/proj/shared/src/modem.rs"))
     }
